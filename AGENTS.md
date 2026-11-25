@@ -55,3 +55,7 @@
   - 触及已有 ADR 领域的 PR，必须核对是否与 [.agents/docs/adr/README.md](.agents/docs/adr/README.md) 冲突；
   - 实现 `Pending` ADR 的 PR，必须同步翻状态并更新术语、用户与踩坑文档；
   - 推翻旧决定须就地修订旧文。
+
+## 前端与 UI 约定
+
+- 无障碍（a11y）：本项目不做无障碍要求（不强制 WCAG 对比度、ARIA 语义/读屏适配、高对比度模式或 axe 门禁）；编写文档、UI 规范、审查或测试时均忽略无障碍相关要求。
