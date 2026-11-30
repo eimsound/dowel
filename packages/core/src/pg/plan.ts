@@ -70,6 +70,72 @@ const sameSeqOpts = (a: SequenceOptions, b: SequenceOptions): boolean =>
     a.cache === b.cache &&
     a.cycle === b.cycle);
 
+const PG_SEQ_TYPE_LIMITS: Readonly<Record<SequenceOptions['type'], readonly [bigint, bigint]>> = {
+  smallint: [-32768n, 32767n],
+  integer: [-2147483648n, 2147483647n],
+  bigint: [-9223372036854775808n, 9223372036854775807n],
+};
+
+const parseSeqBigInt = (s: string | null): bigint | null => {
+  if (s === null) return null;
+  const trimmed = s.trim();
+  if (!/^[+-]?\d+$/.test(trimmed)) return null;
+  return BigInt(trimmed);
+};
+
+const isDescSeq = (o: SequenceOptions): boolean => {
+  const inc = parseSeqBigInt(o.increment);
+  return inc !== null ? inc < 0n : o.increment.trim().startsWith('-');
+};
+
+const pgSeqEffectiveBounds = (
+  o: SequenceOptions,
+): { effMin: bigint; effMax: bigint; effStart: bigint; typeMin: bigint; typeMax: bigint } | null => {
+  const [typeMin, typeMax] = PG_SEQ_TYPE_LIMITS[o.type];
+  const desc = isDescSeq(o);
+  const effMin = o.min === null ? (desc ? typeMin : 1n) : parseSeqBigInt(o.min);
+  const effMax = o.max === null ? (desc ? -1n : typeMax) : parseSeqBigInt(o.max);
+  if (effMin === null || effMax === null) return null;
+  const effStart = o.start === null ? (desc ? effMax : effMin) : parseSeqBigInt(o.start);
+  if (effStart === null) return null;
+  return { effMin, effMax, effStart, typeMin, typeMax };
+};
+
+/**
+ * PostgreSQL 在执行不含 RESTART 的 ALTER SEQUENCE / ALTER COLUMN ... SET 时，
+ * 会校验序列当前值（未推进序列即旧 seqstart）落在新 [seqmin, seqmax] 内；
+ * 为守住绝不静默发射 RESTART 的安全底线，凡目标有效范围排除原有效起始值一律在规划期抛 PlanError。
+ */
+const assertPgSeqBoundsAllowStart = (
+  from: SequenceOptions,
+  to: SequenceOptions,
+  targetLabel: string,
+  kind: 'sequence' | 'identity',
+): void => {
+  const fromBounds = pgSeqEffectiveBounds(from);
+  const toBounds = pgSeqEffectiveBounds(to);
+  if (!fromBounds || !toBounds) return;
+  const clampMin = toBounds.effMin > toBounds.typeMin ? toBounds.effMin : toBounds.typeMin;
+  const clampMax = toBounds.effMax < toBounds.typeMax ? toBounds.effMax : toBounds.typeMax;
+  const [checkMin, checkMax] =
+    clampMin <= clampMax ? [clampMin, clampMax] : [toBounds.typeMin, toBounds.typeMax];
+  if (fromBounds.effStart < checkMin || fromBounds.effStart > checkMax) {
+    const recreateHint = kind === 'identity' ? '先移除并重建该列的 IDENTITY 定义' : '删除并重建该序列';
+    throw new PlanError(
+      `${targetLabel} 的原有效起始值 ${fromBounds.effStart} 落在目标有效范围 [${checkMin}, ${checkMax}] 之外：` +
+        `PostgreSQL 在不执行 RESTART 的情况下会拒绝将范围收紧到未推进序列当前值（last_value）之外，` +
+        `而 Dowel 绝不静默生成会重置线上计数器的 RESTART。` +
+        `请调整目标范围使原有效起始值保持在范围内；若确需改变范围起点，请先${recreateHint}，或在确认线上数据安全后手工执行 RESTART`,
+    );
+  }
+};
+
+const identitySeqOpts = (col: Column, opts: SequenceOptions): SequenceOptions => {
+  const colType =
+    col.type === 'smallint' || col.type === 'integer' || col.type === 'bigint' ? col.type : opts.type;
+  return colType === opts.type ? opts : { ...opts, type: colType };
+};
+
 const sameDefault = (a: Column['default'], b: Column['default']): boolean => {
   if (a === b) return true;
   if (!a || !b) return false;
@@ -771,8 +837,7 @@ const planWithIndexes = (
         ? c.default.expr
         : `nextval(${literal(qname(cur, get(cur, c.default.nextval, 'sequence')))}::regclass)`;
   /** PG 的默认起始值：升序取 min（缺省 1），降序取 max（缺省 -1），与类型无关 */
-  const defaultSeqStart = (o: SequenceOptions): string =>
-    o.increment.trim().startsWith('-') ? (o.max ?? '-1') : (o.min ?? '1');
+  const defaultSeqStart = (o: SequenceOptions): string => (isDescSeq(o) ? (o.max ?? '-1') : (o.min ?? '1'));
   /**
    * ALTER 序列时要写的 START WITH（null 表示不写）。PG 省略 START WITH 时保留旧 seqstart，
    * 不会按新的 min/max/递增方向重算默认值：旧值落在新范围外直接报错，落在范围内也会读回成显式 start。
@@ -781,7 +846,11 @@ const planWithIndexes = (
   const alterSeqStart = (from: SequenceOptions, to: SequenceOptions): string | null => {
     if (to.start !== null) return to.start;
     const target = defaultSeqStart(to);
-    return (from.start ?? defaultSeqStart(from)) === target ? null : target;
+    const fromEff = from.start ?? defaultSeqStart(from);
+    const fromVal = parseSeqBigInt(fromEff);
+    const targetVal = parseSeqBigInt(target);
+    if (fromVal !== null && targetVal !== null) return fromVal === targetVal ? null : target;
+    return fromEff === target ? null : target;
   };
   const seqOptions = (o: SequenceOptions, withType: boolean, start = o.start): string => {
     const p: string[] = [];
@@ -2299,6 +2368,7 @@ const planWithIndexes = (
     if (!inFrom(o.id)) continue;
     const c = get(cur, o.id, 'sequence');
     if (sameSeqOpts(c.options, o.options)) continue;
+    assertPgSeqBoundsAllowStart(c.options, o.options, `序列 ${qname(cur, c)}`, 'sequence');
     emit(
       'alterSequence',
       o.id,
@@ -2755,18 +2825,28 @@ const planWithIndexes = (
     }
     if (c.identity.always !== o.identity.always)
       emit('alterIdentity', o.id, `${A(c)} SET GENERATED ${o.identity.always ? 'ALWAYS' : 'BY DEFAULT'}`);
-    if (!same(c.identity.options, o.identity.options)) {
-      const p = o.identity.options;
-      const sets = [
-        `SET INCREMENT BY ${p.increment}`,
-        p.min === null ? 'SET NO MINVALUE' : `SET MINVALUE ${p.min}`,
-        p.max === null ? 'SET NO MAXVALUE' : `SET MAXVALUE ${p.max}`,
-        `SET CACHE ${p.cache}`,
-        p.cycle ? 'SET CYCLE' : 'SET NO CYCLE',
-      ];
-      const start = alterSeqStart(c.identity.options, p);
-      if (start !== null) sets.push(`SET START WITH ${start}`);
-      emit('alterIdentity', o.id, `${A(c)} ${sets.join(' ')}`);
+    const fromIdentityOpts = inFrom(o.id) ? identitySeqOpts(was(o), c.identity.options) : c.identity.options;
+    const toIdentityOpts = identitySeqOpts(o, o.identity.options);
+    if (!sameSeqOpts(fromIdentityOpts, toIdentityOpts)) {
+      assertPgSeqBoundsAllowStart(
+        fromIdentityOpts,
+        toIdentityOpts,
+        `列 ${T(c.parent)}.${C(c.id)} 的 IDENTITY 序列 ${ident(c.identity.sequenceName)}`,
+        'identity',
+      );
+      if (!sameSeqOpts(c.identity.options, o.identity.options)) {
+        const p = o.identity.options;
+        const sets = [
+          `SET INCREMENT BY ${p.increment}`,
+          p.min === null ? 'SET NO MINVALUE' : `SET MINVALUE ${p.min}`,
+          p.max === null ? 'SET NO MAXVALUE' : `SET MAXVALUE ${p.max}`,
+          `SET CACHE ${p.cache}`,
+          p.cycle ? 'SET CYCLE' : 'SET NO CYCLE',
+        ];
+        const start = alterSeqStart(c.identity.options, p);
+        if (start !== null) sets.push(`SET START WITH ${start}`);
+        emit('alterIdentity', o.id, `${A(c)} ${sets.join(' ')}`);
+      }
     }
     c.identity = clone(o.identity);
   }
