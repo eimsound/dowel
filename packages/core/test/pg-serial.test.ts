@@ -22,9 +22,11 @@ import {
   PG_SERIAL_BASE,
   PG_SERIAL_KINDS,
   pgSerialOf,
+  PlanError,
   plan,
   planPaste,
   renameColumn,
+  renameSequence,
   renameTable,
   runMacro,
   runMutator,
@@ -32,6 +34,7 @@ import {
   type SequenceOptions,
   serializeClipboard,
   setColumnType,
+  setComment,
   setDefault,
   setIdentity,
   setNotNull,
@@ -427,25 +430,27 @@ describe('PG 规划器：serial DDL 与 alterSequence START WITH 修复', () => 
     expect(migSteps.find((s) => s.kind === 'alterType')?.sql).toContain('TYPE bigint');
   });
 
-  test('alterSequence 当目标 start 为 null 且原 start 非空或类型变化时输出 START WITH', () => {
+  test('alterSequence 当目标 start 为 null 且原 start 非空或类型变化时输出 START WITH（不发射 RESTART）', () => {
     const base = emptyModel('pg');
     const s = createSchema(base, 'public', 's1');
     createSequence(
       base,
       s,
       'big_s',
-      { type: 'bigint', start: '1000000000000', increment: '1', min: null, max: null },
+      { type: 'bigint', start: '100', increment: '1', min: null, max: null },
       'q1',
     );
 
-    // 缩窄 bigint → integer 且 start 归 null：必须发射 START WITH 1，否则 PG 保留超大 seqstart 报错
+    // 缩窄 bigint → integer（原 start 在 int32 内）且 start 归 null：必须发射 START WITH 1，绝不发射 RESTART
     const shrunk = structuredClone(base);
     const qs = shrunk.objects.q1 as Sequence;
     qs.options.type = 'integer';
     qs.options.start = null;
-    expect(plan(base, shrunk).map((st) => st.sql)).toEqual([
+    const shrunkSteps = plan(base, shrunk).map((st) => st.sql);
+    expect(shrunkSteps).toEqual([
       'ALTER SEQUENCE public.big_s AS integer INCREMENT BY 1 NO MINVALUE NO MAXVALUE START WITH 1 CACHE 1 NO CYCLE',
     ]);
+    expect(shrunkSteps[0]).not.toContain('RESTART');
 
     // 同类型仅清空 start：有 min 时输出 START WITH <min>
     const sameTypeWithMin = emptyModel('pg');
@@ -453,7 +458,9 @@ describe('PG 规划器：serial DDL 与 alterSequence START WITH 修复', () => 
     createSequence(sameTypeWithMin, s2, 'min_s', { type: 'integer', min: '10', start: '50' }, 'q2');
     const clearedStart = structuredClone(sameTypeWithMin);
     (clearedStart.objects.q2 as Sequence).options.start = null;
-    expect(plan(sameTypeWithMin, clearedStart)[0]!.sql).toContain('MINVALUE 10 NO MAXVALUE START WITH 10');
+    const clearedSql = plan(sameTypeWithMin, clearedStart)[0]!.sql;
+    expect(clearedSql).toContain('MINVALUE 10 NO MAXVALUE START WITH 10');
+    expect(clearedSql).not.toContain('RESTART');
 
     // 降序序列：输出 START WITH -1（或有 max 时 START WITH <max>）
     const descFrom = emptyModel('pg');
@@ -462,7 +469,9 @@ describe('PG 规划器：serial DDL 与 alterSequence START WITH 修复', () => 
     const descTo = structuredClone(descFrom);
     (descTo.objects.q3 as Sequence).options.type = 'integer';
     (descTo.objects.q3 as Sequence).options.start = null;
-    expect(plan(descFrom, descTo)[0]!.sql).toContain('START WITH -1');
+    const descSql = plan(descFrom, descTo)[0]!.sql;
+    expect(descSql).toContain('START WITH -1');
+    expect(descSql).not.toContain('RESTART');
 
     const descMaxFrom = emptyModel('pg');
     const s3b = createSchema(descMaxFrom, 'public', 's1');
@@ -486,7 +495,7 @@ describe('PG 规划器：serial DDL 与 alterSequence START WITH 修复', () => 
     expect(plan(cacheFrom, cacheTo)[0]!.sql).not.toContain('START WITH');
   });
 
-  // PG 省略 START WITH 会保留旧 seqstart：前后 start 都为 null 时，min/max/递增方向改变默认起始值也必须补发
+  // PG 省略 START WITH 会保留旧 seqstart：前后 start 都为 null 时，原有效起始值仍在新范围内的修改需按目标默认值补发 START WITH
   const alterSeqSql = (opts: Partial<SequenceOptions>, patch: Partial<SequenceOptions>): string => {
     const from = emptyModel('pg');
     createSequence(from, createSchema(from, 'public', 's1'), 'x', { type: 'integer', ...opts }, 'q');
@@ -498,18 +507,14 @@ describe('PG 规划器：serial DDL 与 alterSequence START WITH 修复', () => 
   };
 
   test.each<[string, Partial<SequenceOptions>, Partial<SequenceOptions>, string | null]>([
-    ['升序 min null → 10', {}, { min: '10' }, '10'],
     ['升序 min 10 → null', { min: '10' }, { min: null }, '1'],
-    ['递增方向 1 → -1', {}, { increment: '-1' }, '-1'],
-    ['递增方向 -1 → 1', { increment: '-1' }, { increment: '1' }, '1'],
     ['递增方向翻转且有显式 min/max', { min: '-100', max: '100' }, { increment: '-1' }, '100'],
-    ['降序 max -5 → -20', { increment: '-1', max: '-5' }, { max: '-20' }, '-20'],
     ['降序 max -5 → null', { increment: '-1', max: '-5' }, { max: null }, '-1'],
     ['显式 start 清空为 null', { min: '10', start: '50' }, { start: null }, '10'],
     ['显式 start 清空且恰好等于默认值', { start: '1' }, { start: null, cache: '5' }, null],
     [
-      'bigint → integer 缩窄且显式 start 清空',
-      { type: 'bigint', start: '5000000000' },
+      'bigint → integer 安全缩窄（start 在范围内）且显式 start 清空',
+      { type: 'bigint', start: '500' },
       { type: 'integer', start: null },
       '1',
     ],
@@ -517,26 +522,382 @@ describe('PG 规划器：serial DDL 与 alterSequence START WITH 修复', () => 
     ['升序 max 变化不影响默认起始值', {}, { max: '1000' }, null],
     ['降序 min 变化不影响默认起始值', { increment: '-1' }, { min: '-1000' }, null],
     ['同方向改步长', {}, { increment: '5' }, null],
-    ['目标显式 start 原样输出', {}, { min: '10', start: '20' }, '20'],
+    ['目标显式 start 原样输出（原起点仍在新范围内）', { start: '30' }, { min: '10', start: '20' }, '20'],
   ])('alterSequence START WITH：%s', (_, opts, patch, start) => {
     const sql = alterSeqSql(opts, patch);
+    expect(sql).not.toContain('RESTART');
     if (start === null) expect(sql).not.toContain('START WITH');
     else expect(sql).toContain(` START WITH ${start} CACHE`);
   });
 
-  test('identity 列改选项同样按有效起始值补发 SET START WITH', () => {
-    const { m: from, t } = setupPg();
-    const cid = addColumn(from, t, { id: 'c1', name: 'id', type: 'integer', notNull: true });
-    setIdentity(from, cid, { always: false });
-    const alterIdentity = (patch: Partial<SequenceOptions>) => {
+  test('identity 列改选项同样按有效起始值补发 SET START WITH（不发射 RESTART）', () => {
+    const alterIdentity = (init: Partial<SequenceOptions>, patch: Partial<SequenceOptions>) => {
+      const { m: from, t } = setupPg();
+      const cid = addColumn(from, t, {
+        id: 'c1',
+        name: 'id',
+        type: 'integer',
+        notNull: true,
+        identity: { always: false, options: init },
+      });
       const to = structuredClone(from);
       Object.assign(col(to, cid).identity!.options, patch);
-      return plan(from, to).find((st) => st.kind === 'alterIdentity')!.sql;
+      const sql = plan(from, to).find((st) => st.kind === 'alterIdentity')!.sql;
+      expect(sql).not.toContain('RESTART');
+      return sql;
     };
-    expect(alterIdentity({ min: '10' })).toContain('SET MINVALUE 10');
-    expect(alterIdentity({ min: '10' })).toContain('SET START WITH 10');
-    expect(alterIdentity({ increment: '-1' })).toContain('SET START WITH -1');
-    expect(alterIdentity({ cache: '10' })).not.toContain('START WITH');
+
+    const sMin = alterIdentity({ min: '-100', max: '100', start: '50' }, { min: '10', start: null });
+    expect(sMin).toContain('SET MINVALUE 10');
+    expect(sMin).toContain('SET START WITH 10');
+
+    const sKeepStart = alterIdentity({ min: '-100', max: '100', start: '50' }, { min: '10' });
+    expect(sKeepStart).toContain('SET MINVALUE 10');
+    expect(sKeepStart).toContain('SET START WITH 50');
+
+    const sClearMin = alterIdentity({ min: '10' }, { min: null });
+    expect(sClearMin).toContain('SET NO MINVALUE');
+    expect(sClearMin).toContain('SET START WITH 1');
+
+    const sFlip = alterIdentity({ min: '-100', max: '100' }, { increment: '-1' });
+    expect(sFlip).toContain('SET START WITH 100');
+
+    const sClearStart = alterIdentity({ min: '10', start: '50' }, { start: null });
+    expect(sClearStart).toContain('SET START WITH 10');
+
+    expect(alterIdentity({}, { cache: '10' })).not.toContain('START WITH');
+  });
+});
+
+describe('PG 规划器：ALTER SEQUENCE 范围收紧越界拦截（#173）', () => {
+  const planErr = (fn: () => unknown): PlanError => {
+    try {
+      fn();
+    } catch (e) {
+      expect(e).toBeInstanceOf(PlanError);
+      return e as PlanError;
+    }
+    throw new Error('预期抛出 PlanError');
+  };
+
+  const seqPair = (fromOpts: Partial<SequenceOptions>, toOpts: Partial<SequenceOptions>) => {
+    const from = emptyModel('pg');
+    createSequence(from, createSchema(from, 'public', 's1'), 'x', { type: 'integer', ...fromOpts }, 'q');
+    const to = structuredClone(from);
+    Object.assign((to.objects.q as Sequence).options, toOpts);
+    return { from, to };
+  };
+
+  test.each<[string, Partial<SequenceOptions>, Partial<SequenceOptions>, string, string]>([
+    ['#1 升序收紧下界：min null → 10', {}, { min: '10' }, '1', '[10, 2147483647]'],
+    ['#1b 升序收紧下界即使目标显式指定 start', {}, { min: '10', start: '20' }, '1', '[10, 2147483647]'],
+    [
+      '#2 降序收紧上界：max -5 → -20',
+      { increment: '-1', max: '-5' },
+      { max: '-20' },
+      '-5',
+      '[-2147483648, -20]',
+    ],
+    ['#3a 改变递增方向：1 → -1（默认 min/max）', {}, { increment: '-1' }, '1', '[-2147483648, -1]'],
+    [
+      '#3b 改变递增方向：-1 → 1（默认 min/max）',
+      { increment: '-1' },
+      { increment: '1' },
+      '-1',
+      '[1, 2147483647]',
+    ],
+    [
+      '#4a 缩窄 bigint → integer（正值超 int32 上限）',
+      { type: 'bigint', start: '5000000000' },
+      { type: 'integer', start: null },
+      '5000000000',
+      '[1, 2147483647]',
+    ],
+    [
+      '#4b 缩窄 bigint → integer（负值超 int32 下限）',
+      { type: 'bigint', increment: '-1', start: '-5000000000' },
+      { type: 'integer', start: null },
+      '-5000000000',
+      '[-2147483648, -1]',
+    ],
+    [
+      '#4c 缩窄 integer → smallint（正值超 int16 上限）',
+      { type: 'integer', start: '32768' },
+      { type: 'smallint', start: null },
+      '32768',
+      '[1, 32767]',
+    ],
+    [
+      '#4d 缩窄 integer → smallint（负值超 int16 下限）',
+      { type: 'integer', increment: '-1', start: '-32769' },
+      { type: 'smallint', start: null },
+      '-32769',
+      '[-32768, -1]',
+    ],
+    ['升序收紧上界越过原显式 start', { start: '100' }, { max: '50', start: '10' }, '100', '[1, 50]'],
+    [
+      '降序收紧下界越过原显式 start',
+      { increment: '-1', start: '-100' },
+      { min: '-50', start: '-10' },
+      '-100',
+      '[-50, -1]',
+    ],
+  ])('独立序列越界抛出 PlanError：%s', (_, fromOpts, toOpts, expectedStart, expectedRange) => {
+    const { from, to } = seqPair(fromOpts, toOpts);
+    const err = planErr(() => plan(from, to));
+    expect(err.message).toContain('public.x');
+    expect(err.message).toContain(expectedStart);
+    expect(err.message).toContain(expectedRange);
+    expect(err.message).toContain('RESTART');
+    expect(err.message).toContain('last_value');
+    expect(err.message).toContain('删除并重建该序列');
+  });
+
+  test('serial 归属序列同样拦截 4 类越界（含 setColumnType 缩窄与直接改归属序列选项）', () => {
+    // 4a: bigserial (start: 5000000000) → serial
+    const { m: mBig, t: tBig } = setupPg();
+    const idBig = addColumn(mBig, tBig, { id: 'c1', name: 'id', type: 'bigserial' });
+    pgSerialOf(mBig, col(mBig, idBig))!.sequence.options.start = '5000000000';
+    const mBigToSerial = structuredClone(mBig);
+    setColumnType(mBigToSerial, idBig, 'serial');
+    const errBig = planErr(() => plan(mBig, mBigToSerial));
+    expect(errBig.message).toContain('public.t_id_seq');
+    expect(errBig.message).toContain('5000000000');
+    expect(errBig.message).toContain('[1, 2147483647]');
+
+    // 4b: serial (start: 50000) → smallserial
+    const { m: mInt, t: tInt } = setupPg();
+    const idInt = addColumn(mInt, tInt, { id: 'c1', name: 'id', type: 'serial' });
+    pgSerialOf(mInt, col(mInt, idInt))!.sequence.options.start = '50000';
+    const mIntToSmall = structuredClone(mInt);
+    setColumnType(mIntToSmall, idInt, 'smallserial');
+    expect(planErr(() => plan(mInt, mIntToSmall)).message).toContain('[1, 32767]');
+
+    // 4c: bigserial (min: -50000, start: -100) → smallserial（裁剪后 min 归 null → 默认 [1, 32767]，排除 -100）
+    const { m: mNeg, t: tNeg } = setupPg();
+    const idNeg = addColumn(mNeg, tNeg, { id: 'c1', name: 'id', type: 'bigserial' });
+    const negSeq = pgSerialOf(mNeg, col(mNeg, idNeg))!.sequence;
+    negSeq.options.min = '-50000';
+    negSeq.options.start = '-100';
+    const mNegToSmall = structuredClone(mNeg);
+    setColumnType(mNegToSmall, idNeg, 'smallserial');
+    const errNeg = planErr(() => plan(mNeg, mNegToSmall));
+    expect(errNeg.message).toContain('-100');
+    expect(errNeg.message).toContain('[1, 32767]');
+
+    // 安全对比 1: bigserial (start: 100) → serial（在 int32 范围内）正常生成 START WITH 1，不发射 RESTART
+    const { m: mSafe, t: tSafe } = setupPg();
+    const idSafe = addColumn(mSafe, tSafe, { id: 'c1', name: 'id', type: 'bigserial' });
+    pgSerialOf(mSafe, col(mSafe, idSafe))!.sequence.options.start = '100';
+    const mSafeToSerial = structuredClone(mSafe);
+    setColumnType(mSafeToSerial, idSafe, 'serial');
+    const safeSteps = plan(mSafe, mSafeToSerial);
+    expect(safeSteps.find((s) => s.kind === 'alterSequence')?.sql).toContain('START WITH 1');
+    expect(safeSteps.map((s) => s.sql).join('\n')).not.toContain('RESTART');
+
+    // 安全对比 2: bigserial (start: 5000000000) 改为普通 integer（不动归属序列本身）正常规划
+    const mPlain = structuredClone(mBig);
+    setColumnType(mPlain, idBig, 'integer');
+    expect(plan(mBig, mPlain).map((s) => s.kind)).toEqual(['dropDefault', 'alterType', 'setDefault']);
+
+    // 归属序列直接收紧 min / max / 反转方向均抛 PlanError
+    const { m: mOpts, t: tOpts } = setupPg();
+    const idOpts = addColumn(mOpts, tOpts, { id: 'c1', name: 'id', type: 'serial' });
+    const ownedSeqId = pgSerialOf(mOpts, col(mOpts, idOpts))!.sequence.id;
+    const mMin = structuredClone(mOpts);
+    (mMin.objects[ownedSeqId] as Sequence).options.min = '10';
+    expect(() => plan(mOpts, mMin)).toThrow(PlanError);
+
+    const mFlip = structuredClone(mOpts);
+    (mFlip.objects[ownedSeqId] as Sequence).options.increment = '-1';
+    expect(() => plan(mOpts, mFlip)).toThrow(PlanError);
+
+    const mDesc = structuredClone(mOpts);
+    (mDesc.objects[ownedSeqId] as Sequence).options.increment = '-1';
+    (mDesc.objects[ownedSeqId] as Sequence).options.max = '-5';
+    const mDescTight = structuredClone(mDesc);
+    (mDescTight.objects[ownedSeqId] as Sequence).options.max = '-20';
+    expect(() => plan(mDesc, mDescTight)).toThrow(PlanError);
+  });
+
+  test('IDENTITY 列同样拦截 4 类越界（含手工/编辑器未同步 options.type 的缩窄）', () => {
+    const makeIdModel = (colType: 'bigint' | 'integer', opts: Partial<SequenceOptions> = {}) => {
+      const { m, t } = setupPg();
+      const cid = addColumn(m, t, {
+        id: 'c1',
+        name: 'id',
+        type: colType,
+        notNull: true,
+        identity: { always: false, options: opts },
+      });
+      return { m, cid };
+    };
+
+    // #1 升序 min null → 10
+    const { m: m1, cid: c1 } = makeIdModel('integer');
+    const m1Min = structuredClone(m1);
+    col(m1Min, c1).identity!.options.min = '10';
+    const errId = planErr(() => plan(m1, m1Min));
+    expect(errId.message).toContain('IDENTITY');
+    expect(errId.message).toContain('t_id_seq');
+    expect(errId.message).toContain('先移除并重建该列的 IDENTITY 定义');
+    expect(errId.message).toContain('RESTART');
+
+    // #2 降序 max -5 → -20
+    const { m: m2, cid: c2 } = makeIdModel('integer', { increment: '-1', max: '-5' });
+    const m2Tight = structuredClone(m2);
+    col(m2Tight, c2).identity!.options.max = '-20';
+    expect(planErr(() => plan(m2, m2Tight)).message).toContain('[-2147483648, -20]');
+
+    // #3 递增方向 1 → -1 与 -1 → 1
+    const m1Flip = structuredClone(m1);
+    col(m1Flip, c1).identity!.options.increment = '-1';
+    expect(() => plan(m1, m1Flip)).toThrow(PlanError);
+    const { m: m3, cid: c3 } = makeIdModel('integer', { increment: '-1' });
+    const m3Flip = structuredClone(m3);
+    col(m3Flip, c3).identity!.options.increment = '1';
+    expect(() => plan(m3, m3Flip)).toThrow(PlanError);
+
+    // #4a bigint IDENTITY (start: 5000000000) → setColumnType(..., 'integer')（无论目标 start 是否清空）
+    const { m: m4, cid: c4 } = makeIdModel('bigint', { start: '5000000000' });
+    const m4KeepStart = structuredClone(m4);
+    setColumnType(m4KeepStart, c4, 'integer');
+    expect(planErr(() => plan(m4, m4KeepStart)).message).toContain('[1, 2147483647]');
+
+    const m4ClearStart = structuredClone(m4KeepStart);
+    col(m4ClearStart, c4).identity!.options.start = null;
+    expect(planErr(() => plan(m4, m4ClearStart)).message).toContain('5000000000');
+
+    // #4b 即使目标列的 identity.options.type 未同步改写（仍留 'bigint'），按目标列类型也必须拦截
+    const m4StaleType = structuredClone(m4);
+    col(m4StaleType, c4).type = 'integer';
+    expect(planErr(() => plan(m4, m4StaleType)).message).toContain('[1, 2147483647]');
+
+    // 安全缩窄对比：bigint IDENTITY (start: 100) → integer (start: null) 正常规划且不发射 RESTART
+    const { m: mSafe, cid: cSafe } = makeIdModel('bigint', { start: '100' });
+    const mSafeTo = structuredClone(mSafe);
+    setColumnType(mSafeTo, cSafe, 'integer');
+    col(mSafeTo, cSafe).identity!.options.start = null;
+    const safeSteps = plan(mSafe, mSafeTo);
+    expect(safeSteps.find((s) => s.kind === 'alterType')?.sql).toContain('TYPE integer');
+    expect(safeSteps.find((s) => s.kind === 'alterIdentity')?.sql).toContain('SET START WITH 1');
+    expect(safeSteps.map((s) => s.sql).join('\n')).not.toContain('RESTART');
+  });
+
+  test('64 位 BigInt 精度与精确闭区间边界判定', () => {
+    // 64 位精度：Number 下 9223372036854775807 与 9223372036854775806 会丢失精度而相等
+    const maxBig = seqPair(
+      { type: 'bigint', start: '9223372036854775807' },
+      { max: '9223372036854775806', start: null },
+    );
+    expect(() => plan(maxBig.from, maxBig.to)).toThrow(PlanError);
+
+    const maxBigExact = seqPair(
+      { type: 'bigint', start: '9223372036854775806' },
+      { max: '9223372036854775806', start: null },
+    );
+    expect(() => plan(maxBigExact.from, maxBigExact.to)).not.toThrow();
+
+    const minBigDesc = seqPair(
+      { type: 'bigint', increment: '-1', start: '-9223372036854775808' },
+      { min: '-9223372036854775807', start: null },
+    );
+    expect(() => plan(minBigDesc.from, minBigDesc.to)).toThrow(PlanError);
+
+    const minBigDescExact = seqPair(
+      { type: 'bigint', increment: '-1', start: '-9223372036854775807' },
+      { min: '-9223372036854775807', start: null },
+    );
+    expect(() => plan(minBigDescExact.from, minBigDescExact.to)).not.toThrow();
+
+    // 闭区间边界包含与差 1 越界：start === min / typeMax / typeMin
+    expect(() =>
+      plan(
+        seqPair({ start: '10' }, { min: '10', start: null }).from,
+        seqPair({ start: '10' }, { min: '10', start: null }).to,
+      ),
+    ).not.toThrow();
+    expect(() =>
+      plan(
+        seqPair({ start: '9' }, { min: '10', start: null }).from,
+        seqPair({ start: '9' }, { min: '10', start: null }).to,
+      ),
+    ).toThrow(PlanError);
+
+    const smallMaxExact = seqPair({ type: 'integer', start: '32767' }, { type: 'smallint', start: null });
+    expect(() => plan(smallMaxExact.from, smallMaxExact.to)).not.toThrow();
+    const smallMaxOver = seqPair({ type: 'integer', start: '32768' }, { type: 'smallint', start: null });
+    expect(() => plan(smallMaxOver.from, smallMaxOver.to)).toThrow(PlanError);
+
+    const smallMinExact = seqPair(
+      { type: 'integer', increment: '-1', start: '-32768' },
+      { type: 'smallint', start: null },
+    );
+    expect(() => plan(smallMinExact.from, smallMinExact.to)).not.toThrow();
+    const smallMinOver = seqPair(
+      { type: 'integer', increment: '-1', start: '-32769' },
+      { type: 'smallint', start: null },
+    );
+    expect(() => plan(smallMinOver.from, smallMinOver.to)).toThrow(PlanError);
+  });
+
+  test('up / down 对称性与非边界编辑豁免', () => {
+    // 双向均安全
+    for (const [a, b] of [
+      [{ min: '-100', max: '100' }, { increment: '-1' }],
+      [{ min: '10', start: '50' }, { start: null }],
+      [{ min: '10' }, { min: null, start: '20' }],
+    ] as const) {
+      const { from, to } = seqPair(a, b);
+      expect(() => plan(from, to)).not.toThrow();
+      expect(() => plan(to, from)).not.toThrow();
+    }
+
+    // 单向放宽可规划，反向收紧报错
+    for (const [looseFrom, looseTo] of [
+      [{ min: '10' }, { min: null }],
+      [{ increment: '-1', max: '-5' }, { max: null }],
+      [{ type: 'integer' }, { type: 'bigint', start: '5000000000' }],
+    ] as const) {
+      const { from, to } = seqPair(looseFrom, looseTo);
+      expect(() => plan(from, to)).not.toThrow();
+      expect(() => plan(to, from)).toThrow(PlanError);
+    }
+
+    // 默认边界下方向反转：正反两个方向均报错
+    const flip = seqPair({}, { increment: '-1' });
+    expect(() => plan(flip.from, flip.to)).toThrow(PlanError);
+    expect(() => plan(flip.to, flip.from)).toThrow(PlanError);
+
+    // 改名、注释、切换 ALWAYS / BY DEFAULT、删除后按新 ID 重建序列 / 重建 IDENTITY 不误报
+    const from = emptyModel('pg');
+    const s = createSchema(from, 'public', 's1');
+    const q = createSequence(from, s, 'seq_a', { type: 'integer' }, 'q1');
+    const tbl = createTable(from, s, 'items', 't1');
+    const idCol = addColumn(from, tbl, {
+      id: 'c1',
+      name: 'id',
+      type: 'integer',
+      notNull: true,
+      identity: { always: false },
+    });
+
+    const metaChanged = structuredClone(from);
+    renameSequence(metaChanged, q, 'seq_b');
+    setComment(metaChanged, q, 'note');
+    setIdentity(metaChanged, idCol, { always: true });
+    expect(() => plan(from, metaChanged)).not.toThrow();
+
+    // 删旧建新（新 ID）允许新起点/收紧范围
+    const recreated = structuredClone(from);
+    delete recreated.objects[q];
+    createSequence(recreated, s, 'seq_a', { type: 'integer', min: '10' }, 'q_new');
+    expect(() => plan(from, recreated)).not.toThrow();
+
+    // DROP IDENTITY + 同一列在目标中改为新表重建或先移除后重建：删除再建（不同列 ID）不拦截
+    const dropIdentity = structuredClone(from);
+    setIdentity(dropIdentity, idCol, null);
+    expect(() => plan(from, dropIdentity)).not.toThrow();
   });
 });
 
