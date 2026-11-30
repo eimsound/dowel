@@ -59,6 +59,69 @@ const SEQ_DEFAULT_BOUNDS: Record<SequenceOptions['type'], [string, string]> = {
   bigint: ['-9223372036854775808', '9223372036854775807'],
 };
 
+interface MssqlEffectiveSeqOpts {
+  type: SequenceOptions['type'];
+  increment: bigint;
+  min: bigint;
+  max: bigint;
+  start: bigint;
+  cache: bigint;
+  cycle: boolean;
+}
+
+const parseSeqInt = (raw: string, label: string, seqName: string): bigint => {
+  const t = raw.trim();
+  if (!/^[+-]?\d+$/.test(t)) {
+    throw new PlanError(`序列 ${seqName} 的 ${label} 必须是合法整数（收到 ${JSON.stringify(raw)}）`);
+  }
+  return BigInt(t.startsWith('+') ? t.slice(1) : t);
+};
+
+const resolveMssqlSeqOpts = (o: SequenceOptions, seqName: string): MssqlEffectiveSeqOpts => {
+  const [tminRaw, tmaxRaw] = SEQ_DEFAULT_BOUNDS[o.type];
+  const asc = !o.increment.trim().startsWith('-');
+  const increment = parseSeqInt(o.increment, 'INCREMENT BY', seqName);
+  if (increment === 0n) {
+    throw new PlanError(`序列 ${seqName} 的 INCREMENT BY 不能为 0`);
+  }
+  const min = o.min === null ? BigInt(tminRaw) : parseSeqInt(o.min, 'MINVALUE', seqName);
+  const max = o.max === null ? BigInt(tmaxRaw) : parseSeqInt(o.max, 'MAXVALUE', seqName);
+  const defaultStart = asc ? min : max;
+  const start = o.start === null ? defaultStart : parseSeqInt(o.start, 'START WITH', seqName);
+  const cache = parseSeqInt(o.cache, 'CACHE', seqName);
+  return {
+    type: o.type,
+    increment,
+    min,
+    max,
+    start,
+    cache,
+    cycle: Boolean(o.cycle),
+  };
+};
+
+const sameEffectiveSeqOpts = (a: MssqlEffectiveSeqOpts, b: MssqlEffectiveSeqOpts): boolean =>
+  a.type === b.type &&
+  a.increment === b.increment &&
+  a.min === b.min &&
+  a.max === b.max &&
+  a.start === b.start &&
+  a.cache === b.cache &&
+  a.cycle === b.cycle;
+
+const canonicalSeqDef = (o: SequenceOptions, seqName: string) => {
+  const eff = resolveMssqlSeqOpts(o, seqName);
+  return [
+    eff.type,
+    eff.increment.toString(),
+    eff.min.toString(),
+    eff.max.toString(),
+    eff.start.toString(),
+    eff.cache.toString(),
+    eff.cycle,
+  ];
+};
+
 const isBalancedWrapped = (expr: string): boolean => {
   const t = expr.trim();
   if (!t.startsWith('(') || !t.endsWith(')')) return false;
@@ -124,7 +187,7 @@ const definition = (o: Obj, m: Model): unknown => {
     case 'enum':
       return o.values;
     case 'sequence':
-      return [o.options];
+      return canonicalSeqDef(o.options, o.name);
     case 'column':
       return [
         o.generated ? null : mssqlNormalizeType(o.type),
@@ -282,6 +345,34 @@ export const mssqlPlan = (from: Model, to: Model, opts?: MssqlPlanOptions): Step
             );
           }
         }
+        if (o.kind === 'sequence') {
+          const ws = was(o);
+          if (ws.options.type === o.options.type) {
+            const seqLabel = `${get(to, o.parent, 'schema').name}.${o.name}`;
+            const fromEff = resolveMssqlSeqOpts(ws.options, seqLabel);
+            const toEff = resolveMssqlSeqOpts(o.options, seqLabel);
+            if (toEff.min > toEff.max) {
+              throw new PlanError(
+                `SQL Server 序列 ${seqLabel} 的 MINVALUE（${toEff.min}）不能大于 MAXVALUE（${toEff.max}）`,
+              );
+            }
+            if (fromEff.start < toEff.min || fromEff.start > toEff.max) {
+              throw new PlanError(
+                `SQL Server 不允许通过 ALTER SEQUENCE 将序列 ${seqLabel} 的有效范围 [${toEff.min}, ${toEff.max}] 收紧到排除原起始值 ${fromEff.start}（引擎会报 11703，且 Dowel 绝不静默生成会重置运行态计数器的 RESTART WITH）；请调整边界使其包含 ${fromEff.start}，或手动新建 / 删除重建序列`,
+              );
+            }
+            if (fromEff.start !== toEff.start) {
+              if (o.options.start === null) {
+                throw new PlanError(
+                  `SQL Server ALTER SEQUENCE 不支持 START WITH，无法在不重置运行态计数器的前提下将序列 ${seqLabel} 的有效起始值从 ${fromEff.start} 改为 ${toEff.start}（Dowel 绝不静默生成 RESTART WITH）；若仅需放宽边界或反转递增方向而不改变起点，请显式保留 start 为 ${fromEff.start}；确需修改起始值请手动新建或删除重建序列`,
+                );
+              }
+              throw new PlanError(
+                `SQL Server ALTER SEQUENCE 不支持 START WITH，无法在不重置运行态计数器的前提下将序列 ${seqLabel} 的起始值从 ${fromEff.start} 修改为 ${toEff.start}（Dowel 绝不静默生成 RESTART WITH）；若仅修改其他选项请保持 start 为 ${fromEff.start}，确需修改起始值请手动新建或删除重建序列`,
+              );
+            }
+          }
+        }
       }
 
       // ───── 改名引起的表达式差异分析 ─────
@@ -360,24 +451,18 @@ export const mssqlPlan = (from: Model, to: Model, opts?: MssqlPlanOptions): Step
         return parts.join(' ');
       };
 
-      const seqOptionsSql = (o: SequenceOptions, mode: 'create' | 'alter'): string => {
+      const seqOptionsSql = (o: SequenceOptions, mode: 'create' | 'alter', seqName: string): string => {
+        const eff = resolveMssqlSeqOpts(o, seqName);
         const parts: string[] = [];
-        if (mode === 'create') parts.push(`AS ${SEQ_TYPE_SQL[o.type]}`);
-        const [tmin, tmax] = SEQ_DEFAULT_BOUNDS[o.type];
-        const asc = !o.increment.startsWith('-');
-        const effMin = o.min ?? tmin;
-        const effMax = o.max ?? tmax;
-        const effStart = o.start ?? (asc ? effMin : effMax);
         if (mode === 'create') {
-          parts.push(`START WITH ${effStart}`);
-        } else if (o.start !== null) {
-          parts.push(`RESTART WITH ${o.start}`);
+          parts.push(`AS ${SEQ_TYPE_SQL[eff.type]}`);
+          parts.push(`START WITH ${eff.start}`);
         }
-        parts.push(`INCREMENT BY ${o.increment}`);
-        parts.push(o.min === null ? 'NO MINVALUE' : `MINVALUE ${o.min}`);
-        parts.push(o.max === null ? 'NO MAXVALUE' : `MAXVALUE ${o.max}`);
-        parts.push(o.cycle ? 'CYCLE' : 'NO CYCLE');
-        parts.push(o.cache === '0' ? 'NO CACHE' : `CACHE ${o.cache}`);
+        parts.push(`INCREMENT BY ${eff.increment}`);
+        parts.push(o.min === null ? 'NO MINVALUE' : `MINVALUE ${eff.min}`);
+        parts.push(o.max === null ? 'NO MAXVALUE' : `MAXVALUE ${eff.max}`);
+        parts.push(eff.cycle ? 'CYCLE' : 'NO CYCLE');
+        parts.push(eff.cache === 0n ? 'NO CACHE' : `CACHE ${eff.cache}`);
         return parts.join(' ');
       };
 
@@ -1105,15 +1190,29 @@ export const mssqlPlan = (from: Model, to: Model, opts?: MssqlPlanOptions): Step
       // ───── P9 建序列、改序列选项 ─────
       for (const o of [...added, ...common]) {
         if (o.kind !== 'sequence') continue;
+        const seqLabel = `${get(to, o.parent, 'schema').name}.${o.name}`;
         if (!Object.hasOwn(cur.objects, o.id)) {
           cur.objects[o.id] = fresh(o);
-          emit('createSequence', o.id, `CREATE SEQUENCE ${S(o.id)} ${seqOptionsSql(o.options, 'create')}`);
+          emit(
+            'createSequence',
+            o.id,
+            `CREATE SEQUENCE ${S(o.id)} ${seqOptionsSql(o.options, 'create', seqLabel)}`,
+          );
         } else {
           const c = get(cur, o.id, 'sequence');
-          if (!same(c.options, o.options)) {
-            emit('alterSequence', o.id, `ALTER SEQUENCE ${S(o.id)} ${seqOptionsSql(o.options, 'alter')}`);
-            c.options = clone(o.options);
+          if (
+            !sameEffectiveSeqOpts(
+              resolveMssqlSeqOpts(c.options, seqLabel),
+              resolveMssqlSeqOpts(o.options, seqLabel),
+            )
+          ) {
+            emit(
+              'alterSequence',
+              o.id,
+              `ALTER SEQUENCE ${S(o.id)} ${seqOptionsSql(o.options, 'alter', seqLabel)}`,
+            );
           }
+          c.options = clone(o.options);
         }
       }
 
