@@ -10,6 +10,7 @@ import {
   type Model,
   normalizeType,
   pgSerialOf,
+  PlanError,
   plan,
   renameTable,
   type Sequence,
@@ -269,52 +270,73 @@ describe.skipIf(!PG_URL)('导入 → 重建 往返一致', () => {
   };
 
   test.each<[string, Partial<SequenceOptions>, Partial<SequenceOptions>]>([
-    ['升序 min 10 → null', { min: '10' }, { min: null }],
-    ['降序 max -5 → null', { increment: '-1', max: '-5' }, { max: null }],
     ['递增方向 1 → -1（显式 min/max）', { min: '-100', max: '100' }, { increment: '-1' }],
-  ])('ALTER SEQUENCE start 为 null 时有效起始值变化：%s（verify 双向零差异）', async (_, opts, patch) => {
+    ['升序显式 start 清空为 null（有 min）', { min: '10', start: '50' }, { start: null }],
+    ['降序显式 start 清空为 null（有 max）', { increment: '-1', max: '-10', start: '-100' }, { start: null }],
+    ['升序 min 10 → null 且目标显式 start 仍在原下界内', { min: '10' }, { min: null, start: '20' }],
+  ])('ALTER SEQUENCE 双向安全迁移：%s（verify 双向零差异且无 RESTART）', async (_, opts, patch) => {
     const from = seqModel(opts);
     const to = withSeqOpts(from, patch);
     const r = await verify(db(), from, to);
-    expect(r.up.map((s) => s.sql).join('\n')).toContain('START WITH');
+    const upSql = r.up.map((s) => s.sql).join('\n');
+    const downSql = r.down.map((s) => s.sql).join('\n');
+    expect(upSql).toContain('START WITH');
+    expect(upSql).not.toContain('RESTART');
+    expect(downSql).not.toContain('RESTART');
     expect(r.upDiff).toEqual([]);
     expect(r.downDiff).toEqual([]);
   });
 
-  // 新建序列的当前值就是旧 seqstart，PG 还会校验当前值落在新范围内（那需要 RESTART，不属于结构迁移）；
-  // 这里先用 setval 把当前值推进到新范围内，模拟已在使用中的序列，只验证 START WITH 本身
-  const migrateUsedSeq = async (from: Model, to: Model, seq: string, value: string) => {
-    await build(db(), from);
-    await db().exec(`SELECT setval('${seq}', ${value})`);
+  // 放宽边界（原有效起始值仍在新区间内）正向无需 RESTART 可在空序列上直接执行，反向收紧则在规划期抛出 PlanError
+  test.each<[string, Partial<SequenceOptions>, Partial<SequenceOptions>]>([
+    ['升序 min 10 → null', { min: '10' }, { min: null }],
+    ['降序 max -5 → null', { increment: '-1', max: '-5' }, { max: null }],
+  ])('ALTER SEQUENCE 单向放宽真实执行通过、反向收紧抛 PlanError：%s', async (_, opts, patch) => {
+    const from = seqModel(opts);
+    const to = withSeqOpts(from, patch);
     const up = plan(from, to);
-    expect(up.map((s) => s.sql).join('\n')).toContain('START WITH');
+    const upSql = up.map((s) => s.sql).join('\n');
+    expect(upSql).toContain('START WITH');
+    expect(upSql).not.toContain('RESTART');
+    await build(db(), from);
     await runSteps(db(), up);
     expect(diffAgainst(await readSnapshot(db()), to).total).toBe(0);
-    await runSteps(db(), plan(to, from));
-    expect(diffAgainst(await readSnapshot(db()), from).total).toBe(0);
-  };
-
-  test('ALTER SEQUENCE start 为 null：升序 min null → 10（使用中的序列）', async () => {
-    const from = seqModel({});
-    await migrateUsedSeq(from, withSeqOpts(from, { min: '10' }), 'public.x', '50');
+    expect(() => plan(to, from)).toThrow(PlanError);
   });
 
-  test('ALTER SEQUENCE start 为 null：降序 max -5 → -20（使用中的序列）', async () => {
-    const from = seqModel({ increment: '-1', max: '-5' });
-    await migrateUsedSeq(from, withSeqOpts(from, { max: '-20' }), 'public.x', '-30');
-  });
-
-  test('bigserial 带超出 integer 范围的显式 start 缩窄为 serial', async () => {
+  test('bigserial 安全缩窄为 serial（原 start 在 integer 范围内）双向验证通过', async () => {
     const m = emptyModel('pg');
     const t = createTable(m, createSchema(m, 'public', 's_pub'), 'items', 't_items');
     const id = addColumn(m, t, { id: 'c_id', name: 'id', type: 'bigserial' });
-    pgSerialOf(m, m.objects[id] as Column)!.sequence.options.start = '5000000000';
+    pgSerialOf(m, m.objects[id] as Column)!.sequence.options.start = '100';
     expect(validate(m)).toEqual([]);
     const m2 = structuredClone(m);
     setColumnType(m2, id, 'serial');
     expect(validate(m2)).toEqual([]);
     expect(pgSerialOf(m2, m2.objects[id] as Column)!.sequence.options.start).toBeNull();
-    await migrateUsedSeq(m, m2, 'public.items_id_seq', '100');
+    const r = await verify(db(), m, m2);
+    expect(r.up.map((s) => s.sql).join('\n')).not.toContain('RESTART');
+    expect(r.upDiff).toEqual([]);
+    expect(r.downDiff).toEqual([]);
+  });
+
+  test('收紧范围或缩窄超出原有效起始值时在规划期直接抛 PlanError（#173）', () => {
+    const ascTight = seqModel({});
+    expect(() => plan(ascTight, withSeqOpts(ascTight, { min: '10' }))).toThrow(PlanError);
+
+    const descTight = seqModel({ increment: '-1', max: '-5' });
+    expect(() => plan(descTight, withSeqOpts(descTight, { max: '-20' }))).toThrow(PlanError);
+
+    const flipDir = seqModel({});
+    expect(() => plan(flipDir, withSeqOpts(flipDir, { increment: '-1' }))).toThrow(PlanError);
+
+    const m = emptyModel('pg');
+    const t = createTable(m, createSchema(m, 'public', 's_pub'), 'items', 't_items');
+    const id = addColumn(m, t, { id: 'c_id', name: 'id', type: 'bigserial' });
+    pgSerialOf(m, m.objects[id] as Column)!.sequence.options.start = '5000000000';
+    const m2 = structuredClone(m);
+    setColumnType(m2, id, 'serial');
+    expect(() => plan(m, m2)).toThrow(PlanError);
   });
 });
 
