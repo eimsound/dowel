@@ -316,6 +316,18 @@ export const mssqlPlan = (from: Model, to: Model, opts?: MssqlPlanOptions): Step
         }
       }
 
+      const toSeqEff = new Map<string, MssqlEffectiveSeqOpts>();
+      for (const o of all(to, 'sequence')) {
+        const seqLabel = `${get(to, o.parent, 'schema').name}.${o.name}`;
+        const toEff = resolveMssqlSeqOpts(o.options, seqLabel);
+        if (toEff.min >= toEff.max) {
+          throw new PlanError(
+            `SQL Server 序列 ${seqLabel} 的 MINVALUE（${toEff.min}）不能大于或等于 MAXVALUE（${toEff.max}）`,
+          );
+        }
+        toSeqEff.set(o.id, toEff);
+      }
+
       for (const o of common) {
         const w = was(o);
         if (o.kind !== w.kind) {
@@ -350,12 +362,7 @@ export const mssqlPlan = (from: Model, to: Model, opts?: MssqlPlanOptions): Step
           if (ws.options.type === o.options.type) {
             const seqLabel = `${get(to, o.parent, 'schema').name}.${o.name}`;
             const fromEff = resolveMssqlSeqOpts(ws.options, seqLabel);
-            const toEff = resolveMssqlSeqOpts(o.options, seqLabel);
-            if (toEff.min > toEff.max) {
-              throw new PlanError(
-                `SQL Server 序列 ${seqLabel} 的 MINVALUE（${toEff.min}）不能大于 MAXVALUE（${toEff.max}）`,
-              );
-            }
+            const toEff = toSeqEff.get(o.id)!;
             if (fromEff.start < toEff.min || fromEff.start > toEff.max) {
               throw new PlanError(
                 `SQL Server 不允许通过 ALTER SEQUENCE 将序列 ${seqLabel} 的有效范围 [${toEff.min}, ${toEff.max}] 收紧到排除原起始值 ${fromEff.start}（引擎会报 11703，且 Dowel 绝不静默生成会重置运行态计数器的 RESTART WITH）；请调整边界使其包含 ${fromEff.start}，或手动新建 / 删除重建序列`,
