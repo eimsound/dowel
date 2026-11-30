@@ -34,7 +34,7 @@
 跨会话执行的完整治理细则见 [AGENTS.md](../../AGENTS.md)，各领域架构决策状态总表与 `ADR 00XX` 旧编号映射统一以 [adr/README.md](adr/README.md) 为准（本文不重复维护）：
 
 - **核心决策原则（`P01–P07`）**：统一维护于 [DECISION-PRINCIPLES.md](DECISION-PRINCIPLES.md)（按 `$grill-with-docs` 规范管理，供日常开发代理与 `$grill-with-docs` 共用，本文不重复列举；增改与退役须经用户明确确认）。
-- **代理自治边界**：开口提问前先过滤——**禁止询问 5 类**（既有共识或已生效 ADR 已锁定的底线、明显矛盾/漏采/Bug、纯内部实现/数据结构/重构细节、伪二选一、流程与文档琐事，均由代理直接决策并说明理由，用户可随时推翻）；**仅 3 类提请用户拍板**（产品形态或交互入口取舍、均符合既有公理且非 Bug 的真实两难、跨模块难逆转的重大架构分叉），且须用白话加具体场景直问分叉点。
+- **代理自治边界**：统一以 [AGENTS.md](../../AGENTS.md)（“禁止询问 5 类”与“仅 3 类提请用户拍板”过滤器）及 [DECISION-PRINCIPLES.md](DECISION-PRINCIPLES.md) 中的 `validated` 决策原则为准——纯内部实现、明显 Bug 与既有底线（含已生效 ADR 与 `validated` 原则）直接自决；进入用户决策前沿的问题按可逆性与原则对齐三层分流（可逆且无冲突自动收敛，不可逆且无冲突带 `[Pxx]` 快速确认，未命中 / 仅 `hypothesis` / 原则冲突则完整比较），本文不重复列举细则。
 - **文档分工与防漂移**：[AGENTS.md](../../AGENTS.md)、[DECISION-PRINCIPLES.md](DECISION-PRINCIPLES.md) 与 [adr/README.md](adr/README.md) 是治理规则、决策原则与架构决策的规范源；本文只记录项目定位、技术栈、路线图与当前 `main` 全局共识；[05-implementation.md](05-implementation.md) 仅作按时间记录的实现流水账，不作现行规范源；`Pending Implementation` ADR 绝不作为当前 `main` 行为写入本文、`GLOSSARY.md`、`docs/` 或 `.agents/skills/pitfalls/`。
 
 ## 2. 核心架构原则
