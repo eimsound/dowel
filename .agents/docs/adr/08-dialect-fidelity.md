@@ -5,6 +5,8 @@
 - **合并自**：原 ADR 0018（2026-11-27，Issue #140、#141 方案 ③）、原 ADR 0019（2026-11-28，Issue #161，来源 PR #157）
 - **重审触发条件**：发现新的“写法不同但被当作相同”或“系统目录分不出两种声明”的方言语义；SQL Server 提供能区分显式与推断非空的系统目录信息
 
+> **待实现的修订**：[10-sequence-restart-and-bounds.md](10-sequence-restart-and-bounds.md)（已拍板待实现，Issue #217、#173）确立了 PostgreSQL 与 SQL Server 序列起始值变更与跨起点范围收紧的规划期拦截边界。在对应实现 PR 合入之前，本文仅描述当前 main 的已落地行为。
+
 ## 原则
 
 按每种方言**真实的数据库语义**建模，不用规范化去抹平差异。规范化只允许改变不影响语义的写法（与 [07-normalization-and-verification.md](07-normalization-and-verification.md)“版本模型里只存数据库的写法”一致）。比较时不加任何容忍。

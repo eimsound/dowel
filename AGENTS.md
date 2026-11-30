@@ -3,7 +3,7 @@
 ## 文档地图
 
 - `.agents/docs/`：AI 相关文档（调研、决策、设计、待解决问题等），不面向最终用户。
-- [.agents/docs/DECISION-PRINCIPLES.md](.agents/docs/DECISION-PRINCIPLES.md)：项目级核心决策原则唯一事实源（`P01–P07`，遵循 `$grill-with-docs` 规范）；设计、拍板或向用户提问前必读。
+- [.agents/docs/DECISION-PRINCIPLES.md](.agents/docs/DECISION-PRINCIPLES.md)：项目级核心决策原则唯一事实源（`P01–P08`，遵循 `$grill-with-docs` 规范）；设计、拍板或向用户提问前必读。
 - [.agents/docs/adr/README.md](.agents/docs/adr/README.md)：架构决策总览；动手前先在这里分清哪些 ADR 已生效、哪些仍是“已拍板待实现”（后者不代表当前代码行为），代码里的旧编号 `ADR 00XX` 也在这里查映射。
 - [.agents/docs/02-consensus.md](.agents/docs/02-consensus.md)：项目定位、技术栈、路线图与当前 `main` 全局共识。
 - [GLOSSARY.md](GLOSSARY.md)：面向用户与团队的产品术语表（只写已实现概念）。
@@ -14,7 +14,7 @@
 
 ## 核心决策原则
 
-本项目所有跨特性决策原则（当前 `P01–P07`）统一维护在 [.agents/docs/DECISION-PRINCIPLES.md](.agents/docs/DECISION-PRINCIPLES.md)（按 `$grill-with-docs` 格式管理，不在本文重复列举以避免漂移）。所有代理（包括日常开发/审查任务与 `$grill-with-docs` 访谈）在提出方案选项或向用户提问前，必须先阅读并严格遵守其中 `Status: validated` 的生效原则。
+本项目所有跨特性决策原则（当前 `P01–P08`）统一维护在 [.agents/docs/DECISION-PRINCIPLES.md](.agents/docs/DECISION-PRINCIPLES.md)（按 `$grill-with-docs` 格式管理，不在本文重复列举以避免漂移）。所有代理（包括日常开发/审查任务与 `$grill-with-docs` 访谈）在提出方案选项或向用户提问前，必须先阅读并严格遵守其中 `Status: validated` 的生效原则。
 
 ## 代理自治边界
 
