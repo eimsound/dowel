@@ -10,7 +10,12 @@ import { beforeAll, describe, expect, it } from 'vitest';
 
 import { createTestMssqlDb, getMssqlAdminUrl, MSSQL_VERSION } from '../../../test/mssql.ts';
 import { analyze, buildTarget, runSteps, verify, verifyPassed, verifyScripts } from '../src/index.ts';
-import { buildMssqlPair } from './mssql-gen.ts';
+import {
+  buildMssqlPair,
+  makeMssqlPrng,
+  mutateMssqlSequenceOptions,
+  randomMssqlSeqOptions,
+} from './mssql-gen.ts';
 
 describe(`MSSQL (${MSSQL_VERSION}) fast-check random roundtrip`, () => {
   let adminUrl: string | null = null;
@@ -23,6 +28,7 @@ describe(`MSSQL (${MSSQL_VERSION}) fast-check random roundtrip`, () => {
     if (!adminUrl) return;
     const shadow = await createTestMssqlDb('mssql_rnd');
     let totalSteps = 0;
+    let alterSeqSteps = 0;
     try {
       await fc.assert(
         fc.asyncProperty(
@@ -39,16 +45,41 @@ describe(`MSSQL (${MSSQL_VERSION}) fast-check random roundtrip`, () => {
             expect(res.downDiff).toEqual([]);
             totalSteps += res.up.length;
 
+            for (const step of [...res.up, ...res.down]) {
+              if (step.kind === 'alterSequence') {
+                expect(step.sql).not.toMatch(/\bRESTART\b/i);
+                alterSeqSteps += 1;
+              }
+            }
+
+            const upSeqIds = new Set(E.all(to, 'sequence').map((q) => q.id));
+            const downSeqIds = new Set(E.all(from, 'sequence').map((q) => q.id));
+            const assertNoSeqReadbackDiff = (
+              items: { kind: string; target: string }[] | undefined,
+              seqIds: Set<string>,
+            ) => {
+              for (const item of items ?? []) {
+                expect(item.kind).not.toBe('unresolvable');
+                expect(item.kind.toLowerCase()).not.toContain('sequence');
+                expect(seqIds.has(item.target)).toBe(false);
+              }
+            };
+            assertNoSeqReadbackDiff(res.readback?.up.items, upSeqIds);
+            assertNoSeqReadbackDiff(res.readback?.down.items, downSeqIds);
+
             const upFrozen = toScriptSteps(res.up, 'mssql');
             const downFrozen = toScriptSteps(res.down, 'mssql');
             const frozenRes = await verifyScripts(shadow.db, from, to, upFrozen, downFrozen);
             expect(frozenRes.upDiff).toEqual([]);
             expect(frozenRes.downDiff).toEqual([]);
+            assertNoSeqReadbackDiff(frozenRes.readback?.up.items, upSeqIds);
+            assertNoSeqReadbackDiff(frozenRes.readback?.down.items, downSeqIds);
           },
         ),
         { numRuns: 25, seed: 20261121 },
       );
       expect(totalSteps).toBeGreaterThan(20);
+      expect(alterSeqSteps).toBeGreaterThan(0);
     } finally {
       await shadow.close();
     }
@@ -304,6 +335,36 @@ describe(`MSSQL (${MSSQL_VERSION}) fast-check random roundtrip`, () => {
           expect(s.sql).not.toMatch(/\bRESTART\b/i);
         }
       }
+
+      // 3. 随机生成 15 组合法序列选项修改，真实执行并校验严格读回零差异
+      const seqRand = makeMssqlPrng(20261130);
+      let checkedRandomAlters = 0;
+      for (let i = 0; i < 15; i++) {
+        const initOpts = randomMssqlSeqOptions(seqRand);
+        const mFrom = makeSeq('q-rnd', initOpts);
+        const mTo = structuredClone(mFrom);
+        const tgtSeq = mTo.objects['q-rnd'] as E.Sequence;
+        const mutCount = 1 + Math.floor(seqRand() * 3);
+        let mutated = false;
+        for (let k = 0; k < mutCount; k++) {
+          const nextOpts = mutateMssqlSequenceOptions(tgtSeq.options, seqRand);
+          if (nextOpts) {
+            tgtSeq.options = nextOpts;
+            mutated = true;
+          }
+        }
+        expect(validate(mTo)).toEqual([]);
+        const res = await verify(shadow.db, mFrom, mTo);
+        expect(verifyPassed(res)).toBe(true);
+        for (const s of [...res.up, ...res.down]) {
+          expect(s.sql).not.toMatch(/\bRESTART\b/i);
+          if (s.kind === 'alterSequence') checkedRandomAlters += 1;
+        }
+        if (mutated && res.up.length > 0) {
+          expect(res.up.some((s) => s.kind === 'alterSequence')).toBe(true);
+        }
+      }
+      expect(checkedRandomAlters).toBeGreaterThan(0);
     } finally {
       await shadow.close();
     }

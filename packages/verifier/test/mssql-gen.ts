@@ -53,6 +53,374 @@ export const makeMssqlPrng = (seed: number) => {
   };
 };
 
+const MSSQL_SEQ_TYPES = ['smallint', 'integer', 'bigint'] as const;
+
+const MSSQL_SEQ_TYPE_BOUNDS: Record<E.SequenceOptions['type'], readonly [bigint, bigint]> = {
+  smallint: [-32768n, 32767n],
+  integer: [-2147483648n, 2147483647n],
+  bigint: [-9223372036854775808n, 9223372036854775807n],
+};
+
+const MSSQL_SEQ_CACHES = ['0', '1', '10', '50'] as const;
+const MSSQL_SEQ_INC_MAGNITUDES = [1n, 2n, 5n, 10n] as const;
+const MIN_MSSQL_SEQ_SPAN = 500n;
+
+const absBigInt = (x: bigint): bigint => (x < 0n ? -x : x);
+
+const parseSeqIntOrNull = (raw: string): bigint | null => {
+  const t = raw.trim();
+  if (!/^[+-]?\d+$/.test(t)) return null;
+  return BigInt(t.startsWith('+') ? t.slice(1) : t);
+};
+
+interface MssqlSeqEffective {
+  type: E.SequenceOptions['type'];
+  typeMin: bigint;
+  typeMax: bigint;
+  increment: bigint;
+  min: bigint;
+  max: bigint;
+  defaultStart: bigint;
+  start: bigint;
+  cache: bigint;
+  cycle: boolean;
+}
+
+const resolveMssqlSeqEffective = (o: E.SequenceOptions): MssqlSeqEffective | null => {
+  if (!Object.hasOwn(MSSQL_SEQ_TYPE_BOUNDS, o.type)) return null;
+  const [typeMin, typeMax] = MSSQL_SEQ_TYPE_BOUNDS[o.type];
+  const increment = parseSeqIntOrNull(o.increment);
+  const min = o.min === null ? typeMin : parseSeqIntOrNull(o.min);
+  const max = o.max === null ? typeMax : parseSeqIntOrNull(o.max);
+  const cache = parseSeqIntOrNull(o.cache);
+  if (increment === null || min === null || max === null || cache === null) return null;
+  const defaultStart = increment > 0n ? min : max;
+  const start = o.start === null ? defaultStart : parseSeqIntOrNull(o.start);
+  if (start === null) return null;
+  return {
+    type: o.type,
+    typeMin,
+    typeMax,
+    increment,
+    min,
+    max,
+    defaultStart,
+    start,
+    cache,
+    cycle: Boolean(o.cycle),
+  };
+};
+
+export const isValidMssqlSeqOptions = (o: E.SequenceOptions): boolean => {
+  const eff = resolveMssqlSeqEffective(o);
+  if (!eff) return false;
+  if (eff.increment === 0n || eff.increment < eff.typeMin || eff.increment > eff.typeMax) return false;
+  if (eff.min < eff.typeMin || eff.max > eff.typeMax || eff.min >= eff.max) return false;
+  if (eff.start < eff.min || eff.start > eff.max) return false;
+  const span = eff.max - eff.min;
+  const incMag = absBigInt(eff.increment);
+  if (incMag > span) return false;
+  if (eff.cache < 0n) return false;
+  if (eff.cache > 0n && eff.cache > span / incMag + 1n) return false;
+  return true;
+};
+
+export const isSafeMssqlSeqTransition = (fromOpts: E.SequenceOptions, toOpts: E.SequenceOptions): boolean => {
+  if (fromOpts.type !== toOpts.type) return false;
+  if (!isValidMssqlSeqOptions(fromOpts) || !isValidMssqlSeqOptions(toOpts)) return false;
+  const fromEff = resolveMssqlSeqEffective(fromOpts);
+  const toEff = resolveMssqlSeqEffective(toOpts);
+  return fromEff !== null && toEff !== null && fromEff.start === toEff.start;
+};
+
+const syncStartForEffective = (
+  next: E.SequenceOptions,
+  targetStart: bigint,
+  r: () => number,
+  toggleRedundant = false,
+): E.SequenceOptions => {
+  const [typeMin, typeMax] = MSSQL_SEQ_TYPE_BOUNDS[next.type];
+  const inc = parseSeqIntOrNull(next.increment);
+  const effMin = next.min === null ? typeMin : (parseSeqIntOrNull(next.min) ?? typeMin);
+  const effMax = next.max === null ? typeMax : (parseSeqIntOrNull(next.max) ?? typeMax);
+  const nextDefaultStart = inc !== null && inc < 0n ? effMax : effMin;
+  if (nextDefaultStart !== targetStart) {
+    next.start = targetStart.toString();
+  } else if (toggleRedundant) {
+    next.start = next.start === null ? targetStart.toString() : null;
+  } else if (next.start !== null) {
+    next.start = r() < 0.25 ? null : targetStart.toString();
+  } else if (r() < 0.25) {
+    next.start = targetStart.toString();
+  }
+  return next;
+};
+
+const requiredSpanForSeq = (eff: MssqlSeqEffective): bigint => {
+  const incMag = absBigInt(eff.increment);
+  const cacheSpan = eff.cache > 0n ? (eff.cache - 1n) * incMag : incMag;
+  return cacheSpan > MIN_MSSQL_SEQ_SPAN ? cacheSpan : MIN_MSSQL_SEQ_SPAN;
+};
+
+const chooseSafeMin = (eff: MssqlSeqEffective, r: () => number): string | null | undefined => {
+  const minSpan = requiredSpanForSeq(eff);
+  const maxBySpan = eff.max - minSpan;
+  const maxAllowedMin = eff.start < maxBySpan ? eff.start : maxBySpan;
+  const rawVals: bigint[] = [
+    eff.typeMin,
+    eff.start,
+    eff.start - 50n,
+    eff.start - 500n,
+    eff.start - 5000n,
+    -1000n,
+    -100n,
+    0n,
+    1n,
+    10n,
+  ];
+  const seen = new Set<string | null>();
+  const cands: (string | null)[] = [];
+  for (const val of rawVals) {
+    if (val < eff.typeMin || val > maxAllowedMin || val === eff.min) continue;
+    const norm = val === eff.typeMin ? null : val.toString();
+    if (!seen.has(norm)) {
+      seen.add(norm);
+      cands.push(norm);
+    }
+  }
+  return pick(cands, r);
+};
+
+const chooseSafeMax = (eff: MssqlSeqEffective, r: () => number): string | null | undefined => {
+  const minSpan = requiredSpanForSeq(eff);
+  const minBySpan = eff.min + minSpan;
+  const minAllowedMax = eff.start > minBySpan ? eff.start : minBySpan;
+  const rawVals: bigint[] = [
+    eff.typeMax,
+    eff.start,
+    eff.start + 50n,
+    eff.start + 500n,
+    eff.start + 5000n,
+    -5n,
+    500n,
+    1000n,
+    10000n,
+    20000n,
+  ];
+  const seen = new Set<string | null>();
+  const cands: (string | null)[] = [];
+  for (const val of rawVals) {
+    if (val > eff.typeMax || val < minAllowedMax || val === eff.max) continue;
+    const norm = val === eff.typeMax ? null : val.toString();
+    if (!seen.has(norm)) {
+      seen.add(norm);
+      cands.push(norm);
+    }
+  }
+  return pick(cands, r);
+};
+
+export const randomMssqlSeqOptions = (r: () => number): E.SequenceOptions => {
+  const type = pick(MSSQL_SEQ_TYPES, r)!;
+  const [typeMin, typeMax] = MSSQL_SEQ_TYPE_BOUNDS[type];
+  const cache = pick(MSSQL_SEQ_CACHES, r)!;
+  const cycle = r() < 0.35;
+  const mag = pick(MSSQL_SEQ_INC_MAGNITUDES, r)!;
+  const asc = r() < 0.65;
+  const increment = (asc ? mag : -mag).toString();
+  const shape = Math.floor(r() * 4);
+
+  switch (shape) {
+    case 0:
+      return { type, increment, min: null, max: null, start: null, cache, cycle };
+    case 1:
+      return {
+        type,
+        increment,
+        min: pick(['-1000', '-100', '0', '10'], r)!,
+        max: pick(['1000', '2000', '10000', '20000'], r)!,
+        start: pick(['50', '100', '250'], r)!,
+        cache,
+        cycle,
+      };
+    case 2: {
+      if (asc) {
+        const min = pick(['-500', '1', '10', '100'], r)!;
+        const max = r() < 0.5 ? pick(['1000', '10000', '20000'], r)! : null;
+        return { type, increment, min, max, start: null, cache, cycle };
+      }
+      const max = pick(['-5', '0', '100', '1000'], r)!;
+      const min = r() < 0.5 ? pick(['-20000', '-10000', '-1000'], r)! : null;
+      return { type, increment, min, max, start: null, cache, cycle };
+    }
+    default: {
+      if (r() < 0.5) {
+        return {
+          type,
+          increment,
+          min: null,
+          max: null,
+          start: (asc ? typeMin : typeMax).toString(),
+          cache,
+          cycle,
+        };
+      }
+      if (asc) {
+        const min = pick(['-500', '1', '10', '100'], r)!;
+        const max = r() < 0.5 ? pick(['1000', '10000', '20000'], r)! : null;
+        return { type, increment, min, max, start: min, cache, cycle };
+      }
+      const max = pick(['-5', '0', '100', '1000'], r)!;
+      const min = r() < 0.5 ? pick(['-20000', '-10000', '-1000'], r)! : null;
+      return { type, increment, min, max, start: max, cache, cycle };
+    }
+  }
+};
+
+export const mutateMssqlSequenceOptions = (
+  cur: E.SequenceOptions,
+  r: () => number,
+): E.SequenceOptions | null => {
+  const eff = resolveMssqlSeqEffective(cur);
+  if (!eff || !isValidMssqlSeqOptions(cur)) return null;
+
+  const validIncMagnitudes = (e: MssqlSeqEffective) => {
+    const span = e.max - e.min;
+    return MSSQL_SEQ_INC_MAGNITUDES.filter((m) => m <= span && (e.cache === 0n || e.cache <= span / m + 1n));
+  };
+
+  const applyStrategy = (strategy: number): E.SequenceOptions | null => {
+    const next: E.SequenceOptions = { ...cur };
+    switch (strategy) {
+      case 0: {
+        // 修改 cache（0 / 1 / 10 / 50）
+        const span = eff.max - eff.min;
+        const incMag = absBigInt(eff.increment);
+        const maxCache = span / incMag + 1n;
+        const cands = MSSQL_SEQ_CACHES.filter((c) => c !== cur.cache && BigInt(c) <= maxCache);
+        const picked = pick(cands, r);
+        if (!picked) return null;
+        next.cache = picked;
+        return next;
+      }
+      case 1: {
+        // 切换 cycle
+        next.cycle = !cur.cycle;
+        return next;
+      }
+      case 2: {
+        // 同方向修改 increment 幅度
+        const curMag = absBigInt(eff.increment);
+        const mags = validIncMagnitudes(eff).filter((m) => m !== curMag);
+        const mag = pick(mags, r);
+        if (mag === undefined) return null;
+        next.increment = (eff.increment > 0n ? mag : -mag).toString();
+        return next;
+      }
+      case 3: {
+        // 反转 increment 方向（必要时自动显式保留原有效 start）
+        const mags = validIncMagnitudes(eff);
+        const mag = pick(mags, r);
+        if (mag === undefined) return null;
+        next.increment = (eff.increment > 0n ? -mag : mag).toString();
+        return syncStartForEffective(next, eff.start, r);
+      }
+      case 4: {
+        // 安全调整 min（保持 effMin < effMax 且包含原 effStart）
+        const minCand = chooseSafeMin(eff, r);
+        if (minCand === undefined) return null;
+        next.min = minCand;
+        return syncStartForEffective(next, eff.start, r);
+      }
+      case 5: {
+        // 安全调整 max（保持 effMin < effMax 且包含原 effStart）
+        const maxCand = chooseSafeMax(eff, r);
+        if (maxCand === undefined) return null;
+        next.max = maxCand;
+        return syncStartForEffective(next, eff.start, r);
+      }
+      case 6: {
+        // 冗余 start === defaultStart ↔ null 切换，或多选项组合编辑
+        if (eff.start === eff.defaultStart) {
+          syncStartForEffective(next, eff.start, r, true);
+          if (r() < 0.7) {
+            if (r() < 0.5) {
+              const span = eff.max - eff.min;
+              const maxCache = span / absBigInt(eff.increment) + 1n;
+              const cands = MSSQL_SEQ_CACHES.filter((c) => c !== cur.cache && BigInt(c) <= maxCache);
+              const picked = pick(cands, r);
+              if (picked) next.cache = picked;
+              else next.cycle = !cur.cycle;
+            } else {
+              next.cycle = !cur.cycle;
+            }
+          }
+          return next;
+        }
+        let changed = false;
+        if (r() < 0.75) {
+          const span = eff.max - eff.min;
+          const maxCache = span / absBigInt(eff.increment) + 1n;
+          const cands = MSSQL_SEQ_CACHES.filter((c) => c !== cur.cache && BigInt(c) <= maxCache);
+          const picked = pick(cands, r);
+          if (picked) {
+            next.cache = picked;
+            changed = true;
+          }
+        }
+        if (r() < 0.75 || !changed) {
+          next.cycle = !cur.cycle;
+        }
+        if (r() < 0.6) {
+          const curEff = resolveMssqlSeqEffective(next);
+          if (curEff) {
+            const minCand = chooseSafeMin(curEff, r);
+            if (minCand !== undefined) {
+              next.min = minCand;
+              syncStartForEffective(next, eff.start, r);
+            }
+          }
+        }
+        if (r() < 0.6) {
+          const curEff = resolveMssqlSeqEffective(next);
+          if (curEff) {
+            const maxCand = chooseSafeMax(curEff, r);
+            if (maxCand !== undefined) {
+              next.max = maxCand;
+              syncStartForEffective(next, eff.start, r);
+            }
+          }
+        }
+        if (r() < 0.6) {
+          const curEff = resolveMssqlSeqEffective(next);
+          if (curEff) {
+            const mags = validIncMagnitudes(curEff);
+            const mag = pick(mags, r);
+            if (mag !== undefined) {
+              const flip = r() < 0.4;
+              const sign = flip ? curEff.increment < 0n : curEff.increment > 0n;
+              next.increment = (sign ? mag : -mag).toString();
+              syncStartForEffective(next, eff.start, r);
+            }
+          }
+        }
+        return next;
+      }
+      default:
+        return null;
+    }
+  };
+
+  const startIdx = Math.floor(r() * 7);
+  for (let offset = 0; offset < 7; offset++) {
+    const candidate = applyStrategy((startIdx + offset) % 7);
+    if (candidate && isSafeMssqlSeqTransition(cur, candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+};
+
 /** 避免在 MSSQL 中出现循环/多路径 CASCADE 外键（SQL Server 1785 限制） */
 const wouldCreateFkCycle = (m: Model, fromTable: string, toTable: string): boolean => {
   if (fromTable === toTable) return true;
@@ -76,7 +444,7 @@ const wouldCreateFkCycle = (m: Model, fromTable: string, toTable: string): boole
 export const mutateMssql = (m: Model, r: () => number, allowSchemaOps = true): boolean => {
   const schemas = E.all(m, 'schema');
   const tables = E.all(m, 'table');
-  const op = Math.floor(r() * 20);
+  const op = Math.floor(r() * 21);
 
   try {
     switch (op) {
@@ -345,20 +713,20 @@ export const mutateMssql = (m: Model, r: () => number, allowSchemaOps = true): b
         return true;
       }
       case 17: {
-        // 新建/修改/删除序列
+        // 新建/修改/重命名/删除序列
         const seqs = E.all(m, 'sequence');
-        if (seqs.length === 0 || (seqs.length < 2 && r() < 0.6)) {
+        if (seqs.length === 0 || (seqs.length < 2 && r() < 0.45)) {
           const sch = pick(schemas, r)!;
-          E.createSequence(m, sch.id, identArb('seq', r), {
-            type: r() < 0.5 ? 'bigint' : 'integer',
-            increment: r() < 0.5 ? '1' : '5',
-            cache: r() < 0.5 ? '1' : '10',
-            cycle: r() < 0.3,
-          });
+          E.createSequence(m, sch.id, identArb('seq', r), randomMssqlSeqOptions(r));
           return true;
         }
         const s = pick(seqs, r)!;
-        if (r() < 0.5) {
+        const act = r();
+        if (act < 0.45) {
+          const nextOpts = mutateMssqlSequenceOptions(s.options, r);
+          if (!nextOpts) return false;
+          s.options = nextOpts;
+        } else if (act < 0.75) {
           E.renameSequence(m, s.id, identArb('seq', r));
         } else {
           E.dropSequence(m, s.id);
@@ -385,6 +753,20 @@ export const mutateMssql = (m: Model, r: () => number, allowSchemaOps = true): b
         const s = pick(userSchemas, r);
         if (!s) return false;
         E.renameSchema(m, s.id, identArb('sch', r));
+        return true;
+      }
+      case 20: {
+        // 专项修改序列选项（无序列时先新建一个合法随机序列）
+        const seqs = E.all(m, 'sequence');
+        if (seqs.length === 0) {
+          const sch = pick(schemas, r)!;
+          E.createSequence(m, sch.id, identArb('seq', r), randomMssqlSeqOptions(r));
+          return true;
+        }
+        const s = pick(seqs, r)!;
+        const nextOpts = mutateMssqlSequenceOptions(s.options, r);
+        if (!nextOpts) return false;
+        s.options = nextOpts;
         return true;
       }
     }
