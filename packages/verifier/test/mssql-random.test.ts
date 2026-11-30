@@ -3,13 +3,13 @@
 // 序列、MS_Description 注释、verifyScripts 冻结脚本闭环及执行器端到端闭环。
 import * as E from '@dowel/core';
 import { emptyBase, emptyModel, plan, validate } from '@dowel/core';
-import { stepsChecksum, toScriptSteps } from '@dowel/engines';
-import { type ChainVersion, checkDrift, execute, markApplied } from '@dowel/executor';
+import { getEngine, stepsChecksum, toScriptSteps } from '@dowel/engines';
+import { type ChainVersion, checkDrift, diffAgainst, execute, markApplied } from '@dowel/executor';
 import fc from 'fast-check';
 import { beforeAll, describe, expect, it } from 'vitest';
 
 import { createTestMssqlDb, getMssqlAdminUrl, MSSQL_VERSION } from '../../../test/mssql.ts';
-import { analyze, verify, verifyScripts } from '../src/index.ts';
+import { analyze, buildTarget, runSteps, verify, verifyPassed, verifyScripts } from '../src/index.ts';
 import { buildMssqlPair } from './mssql-gen.ts';
 
 describe(`MSSQL (${MSSQL_VERSION}) fast-check random roundtrip`, () => {
@@ -190,6 +190,120 @@ describe(`MSSQL (${MSSQL_VERSION}) fast-check random roundtrip`, () => {
       const res = await verify(shadow.db, m0, m1);
       expect(res.upDiff).toEqual([]);
       expect(res.downDiff).toEqual([]);
+    } finally {
+      await shadow.close();
+    }
+  }, 120_000);
+
+  it('alters sequence non-start options without RESTART, preserves live current_value, and passes strict readback', async () => {
+    if (!adminUrl) return;
+    const shadow = await createTestMssqlDb('mssql_seq_alter');
+    try {
+      const makeSeq = (id: string, opts: Partial<E.SequenceOptions>): E.Model => {
+        const m = emptyModel('mssql');
+        const dbo = E.createSchema(m, 'dbo', 's-dbo');
+        E.createSequence(m, dbo, 'order_seq', opts, id);
+        expect(validate(m)).toEqual([]);
+        return m;
+      };
+      const cloneWithOpts = (m: E.Model, id: string, patch: Partial<E.SequenceOptions>): E.Model => {
+        const next = structuredClone(m);
+        Object.assign((next.objects[id] as E.Sequence).options, patch);
+        expect(validate(next)).toEqual([]);
+        return next;
+      };
+
+      const m0 = makeSeq('q-order', {
+        type: 'bigint',
+        start: '100',
+        increment: '1',
+        min: '10',
+        max: '10000',
+        cache: '1',
+        cycle: false,
+      });
+      const m1 = cloneWithOpts(m0, 'q-order', {
+        increment: '5',
+        min: '50',
+        max: '50000',
+        cache: '20',
+        cycle: true,
+      });
+      const m2 = cloneWithOpts(m1, 'q-order', {
+        min: null,
+        max: null,
+        cache: '0',
+      });
+
+      // 1. 实测运行态计数器保留：先推进序列，再执行非 start 修改
+      await buildTarget(shadow.db, m0);
+      for (const expected of ['100', '101', '102']) {
+        const [row] = await shadow.db.query<{ v: string }>(
+          `SELECT CAST(NEXT VALUE FOR [dbo].[order_seq] AS nvarchar(64)) AS v`,
+        );
+        expect(row?.v).toBe(expected);
+      }
+
+      const up01 = plan(m0, m1);
+      expect(up01.map((s) => s.kind)).toEqual(['alterSequence']);
+      expect(up01[0]!.sql).not.toMatch(/\bRESTART\b/i);
+      await runSteps(shadow.db, up01, 'mssql');
+
+      const [catRow] = await shadow.db.query<{ startVal: string; currentVal: string }>(
+        `SELECT CAST(q.start_value AS nvarchar(64)) AS startVal,
+                CAST(q.current_value AS nvarchar(64)) AS currentVal
+           FROM sys.sequences q
+           JOIN sys.schemas s ON s.schema_id = q.schema_id
+          WHERE s.name = N'dbo' AND q.name = N'order_seq'`,
+      );
+      expect(catRow?.startVal).toBe('100');
+      expect(catRow?.currentVal).toBe('102');
+
+      const [nextAfter01] = await shadow.db.query<{ v: string }>(
+        `SELECT CAST(NEXT VALUE FOR [dbo].[order_seq] AS nvarchar(64)) AS v`,
+      );
+      expect(nextAfter01?.v).toBe('107');
+
+      const engine = getEngine('mssql');
+      expect(diffAgainst(await engine.readSnapshot(shadow.db), m1).total).toBe(0);
+
+      const up12 = plan(m1, m2);
+      expect(up12.map((s) => s.kind)).toEqual(['alterSequence']);
+      expect(up12[0]!.sql).not.toMatch(/\bRESTART\b/i);
+      expect(up12[0]!.sql).not.toMatch(/\bDROP\s+SEQUENCE\b/i);
+      await runSteps(shadow.db, up12, 'mssql');
+
+      const [nextAfter12] = await shadow.db.query<{ v: string }>(
+        `SELECT CAST(NEXT VALUE FOR [dbo].[order_seq] AS nvarchar(64)) AS v`,
+      );
+      expect(nextAfter12?.v).toBe('112');
+      expect(diffAgainst(await engine.readSnapshot(shadow.db), m2).total).toBe(0);
+
+      // 2. 严格双向闭环验证（含放宽边界时显式保留原 start 与冗余 start ↔ null 等价）
+      const mMinDef = makeSeq('q-order', { type: 'integer', min: '10', start: null, cache: '1' });
+      const mMinWideKeepStart = cloneWithOpts(mMinDef, 'q-order', {
+        min: null,
+        start: '10',
+        cache: '10',
+      });
+      const mRedundantStart = makeSeq('q-order', { type: 'integer', min: '10', start: '10', cache: '1' });
+      const mNullStartCache = cloneWithOpts(mRedundantStart, 'q-order', {
+        start: null,
+        cache: '20',
+      });
+
+      for (const [a, b] of [
+        [m0, m1],
+        [m1, m2],
+        [mMinDef, mMinWideKeepStart],
+        [mRedundantStart, mNullStartCache],
+      ] as const) {
+        const res = await verify(shadow.db, a, b);
+        expect(verifyPassed(res)).toBe(true);
+        for (const s of [...res.up, ...res.down]) {
+          expect(s.sql).not.toMatch(/\bRESTART\b/i);
+        }
+      }
     } finally {
       await shadow.close();
     }

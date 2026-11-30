@@ -46,6 +46,8 @@ import {
   renameSchema,
   renameSequence,
   renameTable,
+  type Sequence,
+  type SequenceOptions,
   setColumnExt,
   setColumnType,
   setComment,
@@ -1123,5 +1125,462 @@ describe('SQL Server 静态兼容性收集与 diagnoseModel', () => {
     expect(d.compatibility.errors.total).toBe(2);
     expect(d.compatibility.errors.items[0]).toMatchObject({ minVersion: 'SQL Server 2025' });
     expect(diagnoseModel(m, [170000]).compatibility.errors.total).toBe(0);
+  });
+});
+
+describe('SQL Server ALTER SEQUENCE: 禁止 RESTART WITH 与有效起点/边界校验', () => {
+  const makeSeq = (opts: Partial<SequenceOptions>): Model => {
+    const m = emptyModel('mssql');
+    const dbo = createSchema(m, 'dbo', 's-dbo');
+    createSequence(m, dbo, 'order_seq', opts, 'q-order');
+    expect(validate(m)).toEqual([]);
+    return m;
+  };
+
+  const patchSeq = (from: Model, patch: Partial<SequenceOptions>): Model => {
+    const to = structuredClone(from);
+    Object.assign((to.objects['q-order'] as Sequence).options, patch);
+    expect(validate(to)).toEqual([]);
+    return to;
+  };
+
+  const expectSafeAlterBothWays = (fromOpts: Partial<SequenceOptions>, toPatch: Partial<SequenceOptions>) => {
+    const from = makeSeq(fromOpts);
+    const to = patchSeq(from, toPatch);
+    const up = plan(from, to);
+    const down = plan(to, from);
+    expect(up.map((s) => s.kind)).toEqual(['alterSequence']);
+    expect(down.map((s) => s.kind)).toEqual(['alterSequence']);
+    expect(up[0]!.sql).not.toMatch(/\bRESTART\b/i);
+    expect(down[0]!.sql).not.toMatch(/\bRESTART\b/i);
+    return { up: up[0]!.sql, down: down[0]!.sql };
+  };
+
+  it('修改非 start 选项时绝不生成 RESTART（含显式 start !== null 与 start: null），且双向对称', () => {
+    const baseOpts: Partial<SequenceOptions> = {
+      type: 'bigint',
+      start: '100',
+      increment: '1',
+      min: '10',
+      max: '1000',
+      cache: '1',
+      cycle: false,
+    };
+    expect(expectSafeAlterBothWays(baseOpts, { cache: '20' }).up).toBe(
+      'ALTER SEQUENCE [dbo].[order_seq] INCREMENT BY 1 MINVALUE 10 MAXVALUE 1000 NO CYCLE CACHE 20',
+    );
+    expect(expectSafeAlterBothWays(baseOpts, { cache: '0' }).up).toContain('NO CACHE');
+    expect(expectSafeAlterBothWays(baseOpts, { increment: '5' }).up).toContain('INCREMENT BY 5');
+    expect(expectSafeAlterBothWays(baseOpts, { cycle: true }).up).toContain('CYCLE');
+    expect(expectSafeAlterBothWays(baseOpts, { min: '50' }).up).toContain('MINVALUE 50');
+    expect(expectSafeAlterBothWays(baseOpts, { max: '5000' }).up).toContain('MAXVALUE 5000');
+    expect(
+      expectSafeAlterBothWays(baseOpts, {
+        increment: '5',
+        min: '50',
+        max: '5000',
+        cache: '20',
+        cycle: true,
+      }).up,
+    ).toBe('ALTER SEQUENCE [dbo].[order_seq] INCREMENT BY 5 MINVALUE 50 MAXVALUE 5000 CYCLE CACHE 20');
+
+    // start: null 时改 cache / cycle / 同方向步长 / 升序上界 / 降序下界，同样绝不发射 RESTART 或 DROP
+    const ascNull = makeSeq({ type: 'integer', start: null, cache: '1' });
+    for (const patch of [
+      { cache: '10' },
+      { cycle: true },
+      { increment: '5' },
+      { max: '1000' },
+    ] satisfies Partial<SequenceOptions>[]) {
+      const to = patchSeq(ascNull, patch);
+      const up = plan(ascNull, to);
+      const down = plan(to, ascNull);
+      expect(up.map((s) => s.kind)).toEqual(['alterSequence']);
+      expect(down.map((s) => s.kind)).toEqual(['alterSequence']);
+      expect(up[0]!.sql).not.toMatch(/\bRESTART\b/i);
+      expect(down[0]!.sql).not.toMatch(/\bRESTART\b/i);
+    }
+
+    const descNull = makeSeq({ type: 'integer', increment: '-1', start: null });
+    const descMinTo = patchSeq(descNull, { min: '-1000' });
+    expect(plan(descNull, descMinTo).map((s) => s.kind)).toEqual(['alterSequence']);
+    expect(plan(descNull, descMinTo)[0]!.sql).not.toMatch(/\bRESTART\b/i);
+    expect(plan(descMinTo, descNull).map((s) => s.kind)).toEqual(['alterSequence']);
+    expect(plan(descMinTo, descNull)[0]!.sql).not.toMatch(/\bRESTART\b/i);
+  });
+
+  it('放宽边界或反转方向时显式保留原 start 值可安全规划且 up/down 对称', () => {
+    // 升序：min: 10 → null 时显式保留原默认起点 10
+    const ascWide = expectSafeAlterBothWays(
+      { type: 'integer', min: '10', start: null, cache: '1' },
+      { min: null, start: '10', cache: '10' },
+    );
+    expect(ascWide.up).toBe(
+      'ALTER SEQUENCE [dbo].[order_seq] INCREMENT BY 1 NO MINVALUE NO MAXVALUE NO CYCLE CACHE 10',
+    );
+    expect(ascWide.down).toBe(
+      'ALTER SEQUENCE [dbo].[order_seq] INCREMENT BY 1 MINVALUE 10 NO MAXVALUE NO CYCLE CACHE 1',
+    );
+
+    // 降序：max: -5 → null 时显式保留原默认起点 -5
+    const descWide = expectSafeAlterBothWays(
+      { type: 'integer', increment: '-1', max: '-5', start: null },
+      { max: null, start: '-5' },
+    );
+    expect(descWide.up).toBe(
+      'ALTER SEQUENCE [dbo].[order_seq] INCREMENT BY -1 NO MINVALUE NO MAXVALUE NO CYCLE CACHE 1',
+    );
+
+    // 反转递增方向时显式保留原起点 -100
+    const flipDir = expectSafeAlterBothWays(
+      { type: 'integer', increment: '1', min: '-100', max: '100', start: null },
+      { increment: '-1', start: '-100' },
+    );
+    expect(flipDir.up).toBe(
+      'ALTER SEQUENCE [dbo].[order_seq] INCREMENT BY -1 MINVALUE -100 MAXVALUE 100 NO CYCLE CACHE 1',
+    );
+    expect(flipDir.down).toBe(
+      'ALTER SEQUENCE [dbo].[order_seq] INCREMENT BY 1 MINVALUE -100 MAXVALUE 100 NO CYCLE CACHE 1',
+    );
+  });
+
+  it('冗余显式 start 等于有效默认起点时与 start: null 等价，不生成冗余 ALTER SEQUENCE', () => {
+    const pairs: [Partial<SequenceOptions>, Partial<SequenceOptions>][] = [
+      [
+        { type: 'integer', min: '10', start: '10' },
+        { type: 'integer', min: '10', start: null },
+      ],
+      [
+        { type: 'integer', increment: '-1', max: '-5', start: '-5' },
+        { type: 'integer', increment: '-1', max: '-5', start: null },
+      ],
+      [
+        { type: 'integer', start: '-2147483648' },
+        { type: 'integer', start: null },
+      ],
+    ];
+    for (const [aOpts, bOpts] of pairs) {
+      const ma = makeSeq(aOpts);
+      const mb = makeSeq(bOpts);
+      expect(plan(ma, mb)).toEqual([]);
+      expect(plan(mb, ma)).toEqual([]);
+    }
+
+    // 同时修改其他选项时正常生成不含 RESTART 的 ALTER SEQUENCE
+    const res = expectSafeAlterBothWays(
+      { type: 'integer', min: '10', start: '10', cache: '1' },
+      { start: null, cache: '20' },
+    );
+    expect(res.up).toBe(
+      'ALTER SEQUENCE [dbo].[order_seq] INCREMENT BY 1 MINVALUE 10 NO MAXVALUE NO CYCLE CACHE 20',
+    );
+  });
+
+  it('正确识别带空白的负步长（" -1 "）为降序且与 "-1" 等价', () => {
+    const base = emptyModel('mssql');
+    createSchema(base, 'dbo', 's-dbo');
+    const padded = makeSeq({ type: 'integer', increment: ' -1 ' });
+    const createSteps = plan(base, padded);
+    expect(createSteps.map((s) => s.kind)).toEqual(['createSequence']);
+    expect(createSteps[0]!.sql).toBe(
+      'CREATE SEQUENCE [dbo].[order_seq] AS int START WITH 2147483647 INCREMENT BY -1 NO MINVALUE NO MAXVALUE NO CYCLE CACHE 1',
+    );
+
+    const normalized = makeSeq({ type: 'integer', increment: '-1' });
+    expect(plan(padded, normalized)).toEqual([]);
+    expect(plan(normalized, padded)).toEqual([]);
+  });
+
+  it('修改有效起始值或收紧边界排除原起点时抛出 PlanError（绝不退化为 DROP+CREATE 或静默 RESTART）', () => {
+    const cases: {
+      name: string;
+      from: Partial<SequenceOptions>;
+      to: Partial<SequenceOptions>;
+      pattern: RegExp;
+    }[] = [
+      {
+        name: '显式修改 start (100 → 200)',
+        from: { type: 'bigint', start: '100' },
+        to: { start: '200' },
+        pattern: /不支持 START WITH.*100.*200.*RESTART WITH/,
+      },
+      {
+        name: 'null start 显式设为非默认起点 (null → 100)',
+        from: { type: 'integer', start: null },
+        to: { start: '100' },
+        pattern: /不支持 START WITH.*-2147483648.*100.*RESTART WITH/,
+      },
+      {
+        name: '清空非默认 start 为 null (50 → 10)',
+        from: { type: 'integer', min: '10', start: '50' },
+        to: { start: null },
+        pattern: /有效起始值从 50 改为 10.*显式保留 start 为 50/,
+      },
+      {
+        name: '升序 start: null 放宽下界 (min 10 → null)',
+        from: { type: 'integer', min: '10', start: null },
+        to: { min: null },
+        pattern: /有效起始值从 10 改为 -2147483648.*显式保留 start 为 10/,
+      },
+      {
+        name: '降序 start: null 放宽上界 (max -5 → null)',
+        from: { type: 'integer', increment: '-1', max: '-5', start: null },
+        to: { max: null },
+        pattern: /有效起始值从 -5 改为 2147483647.*显式保留 start 为 -5/,
+      },
+      {
+        name: 'start: null 反转方向（无界 1 → -1）',
+        from: { type: 'integer', increment: '1', start: null },
+        to: { increment: '-1' },
+        pattern: /有效起始值从 -2147483648 改为 2147483647.*显式保留 start 为 -2147483648/,
+      },
+      {
+        name: 'start: null 反转方向（带显式 min/max）',
+        from: { type: 'integer', increment: '1', min: '-100', max: '100', start: null },
+        to: { increment: '-1' },
+        pattern: /有效起始值从 -100 改为 100.*显式保留 start 为 -100/,
+      },
+      {
+        name: '升序收紧下界排除默认起点 (min null → 10)',
+        from: { type: 'integer', start: null },
+        to: { min: '10' },
+        pattern: /收紧到排除原起始值 -2147483648.*11703/,
+      },
+      {
+        name: '升序收紧下界排除显式起点 (start 10, min 1 → 50)',
+        from: { type: 'integer', min: '1', start: '10' },
+        to: { min: '50' },
+        pattern: /收紧到排除原起始值 10.*11703/,
+      },
+      {
+        name: '降序收紧上界排除默认起点 (max -5 → -20)',
+        from: { type: 'integer', increment: '-1', max: '-5', start: null },
+        to: { max: '-20' },
+        pattern: /收紧到排除原起始值 -5.*11703/,
+      },
+      {
+        name: '降序收紧上界排除显式起点 (start -10, max -5 → -20)',
+        from: { type: 'integer', increment: '-1', max: '-5', start: '-10' },
+        to: { max: '-20' },
+        pattern: /收紧到排除原起始值 -10.*11703/,
+      },
+      {
+        name: '升序收紧上界排除显式起点 (start 100, max null → 50)',
+        from: { type: 'integer', start: '100' },
+        to: { max: '50' },
+        pattern: /收紧到排除原起始值 100.*11703/,
+      },
+      {
+        name: '64 位 bigint 精度边界：显式修改 start (+1)',
+        from: { type: 'bigint', start: '9223372036854775806' },
+        to: { start: '9223372036854775807' },
+        pattern: /9223372036854775806.*9223372036854775807/,
+      },
+      {
+        name: '64 位 bigint 精度边界：下界收紧排除 -9223372036854775807',
+        from: { type: 'bigint', min: '-9223372036854775808', start: '-9223372036854775807' },
+        to: { min: '-9223372036854775806' },
+        pattern: /收紧到排除原起始值 -9223372036854775807/,
+      },
+    ];
+
+    for (const c of cases) {
+      const from = makeSeq(c.from);
+      const to = patchSeq(from, c.to);
+      expect(() => plan(from, to), c.name).toThrow(PlanError);
+      expect(() => plan(from, to), c.name).toThrow(c.pattern);
+    }
+
+    // 64 位 bigint 精度边界：min 收紧后仍包含 start (-9223372036854775807) 必须合法通过且无 RESTART
+    const bigOk = expectSafeAlterBothWays(
+      { type: 'bigint', min: '-9223372036854775808', start: '-9223372036854775807' },
+      { min: '-9223372036854775807' },
+    );
+    expect(bigOk.up).toContain('MINVALUE -9223372036854775807');
+  });
+
+  it('修改序列数据类型仍走既有 DROP SEQUENCE + CREATE SEQUENCE 重建', () => {
+    const from = makeSeq({ type: 'integer', start: '1' });
+    const to = patchSeq(from, { type: 'bigint', start: '1' });
+    const steps = plan(from, to);
+    expect(steps.map((s) => s.kind)).toEqual(['dropSequence', 'createSequence']);
+    expect(steps[1]!.sql).toContain('AS bigint START WITH 1');
+  });
+
+  it('非法整数、INCREMENT BY 0 与 MINVALUE >= MAXVALUE 抛出 PlanError（含 ALTER / CREATE / 重建，绝不漏出 SyntaxError）', () => {
+    const alterInvalidCases: {
+      name: string;
+      from: Partial<SequenceOptions>;
+      to: Partial<SequenceOptions>;
+      pattern: RegExp;
+    }[] = [
+      {
+        name: '非法整数 increment: "abc"',
+        from: { type: 'integer' },
+        to: { increment: 'abc' },
+        pattern: /INCREMENT BY 必须是合法整数/,
+      },
+      {
+        name: '非法整数 min: "1.5"',
+        from: { type: 'integer' },
+        to: { min: '1.5' },
+        pattern: /MINVALUE 必须是合法整数/,
+      },
+      {
+        name: '非法整数 max: "1e3"',
+        from: { type: 'integer' },
+        to: { max: '1e3' },
+        pattern: /MAXVALUE 必须是合法整数/,
+      },
+      {
+        name: '非法整数 start: "foo"',
+        from: { type: 'integer' },
+        to: { start: 'foo' },
+        pattern: /START WITH 必须是合法整数/,
+      },
+      {
+        name: '非法整数 cache: ""',
+        from: { type: 'integer' },
+        to: { cache: '' },
+        pattern: /CACHE 必须是合法整数/,
+      },
+      {
+        name: 'INCREMENT BY 0',
+        from: { type: 'integer' },
+        to: { increment: '0' },
+        pattern: /INCREMENT BY 不能为 0/,
+      },
+      {
+        name: 'INCREMENT BY "+0" / " 0 "',
+        from: { type: 'integer' },
+        to: { increment: ' 0 ' },
+        pattern: /INCREMENT BY 不能为 0/,
+      },
+      {
+        name: 'MINVALUE > MAXVALUE (100 > 10)',
+        from: { type: 'integer', start: '10' },
+        to: { min: '100', max: '10' },
+        pattern: /MINVALUE（100）不能大于或等于 MAXVALUE（10）/,
+      },
+      {
+        name: 'MINVALUE === MAXVALUE (10 === 10)',
+        from: { type: 'integer', start: '10' },
+        to: { min: '10', max: '10' },
+        pattern: /MINVALUE（10）不能大于或等于 MAXVALUE（10）/,
+      },
+    ];
+
+    for (const c of alterInvalidCases) {
+      const from = makeSeq(c.from);
+      const to = patchSeq(from, c.to);
+      expect(() => plan(from, to), c.name).toThrow(PlanError);
+      expect(() => plan(from, to), c.name).toThrow(c.pattern);
+    }
+
+    // CREATE SEQUENCE（空库新建）与类型变更重建同样在规划期拦截 MINVALUE >= MAXVALUE
+    const base = emptyModel('mssql');
+    createSchema(base, 'dbo', 's-dbo');
+    for (const [opts, pattern] of [
+      [{ type: 'integer', min: '10', max: '10' }, /MINVALUE（10）不能大于或等于 MAXVALUE（10）/],
+      [{ type: 'integer', min: '100', max: '10' }, /MINVALUE（100）不能大于或等于 MAXVALUE（10）/],
+    ] satisfies [Partial<SequenceOptions>, RegExp][]) {
+      const target = makeSeq(opts);
+      expect(() => plan(base, target)).toThrow(PlanError);
+      expect(() => plan(base, target)).toThrow(pattern);
+    }
+
+    const rebuildFrom = makeSeq({ type: 'integer', start: '10' });
+    const rebuildTo = patchSeq(rebuildFrom, { type: 'bigint', min: '10', max: '10' });
+    expect(() => plan(rebuildFrom, rebuildTo)).toThrow(PlanError);
+    expect(() => plan(rebuildFrom, rebuildTo)).toThrow(/MINVALUE（10）不能大于或等于 MAXVALUE（10）/);
+  });
+
+  it('smallint（-32768 / 32767）序列边界覆盖合法修改、冗余 start 等价性与 PlanError 拦截', () => {
+    // 1. 合法安全修改（无 RESTART，双向对称）
+    expect(expectSafeAlterBothWays({ type: 'smallint', start: null, cache: '1' }, { cache: '10' }).up).toBe(
+      'ALTER SEQUENCE [dbo].[order_seq] INCREMENT BY 1 NO MINVALUE NO MAXVALUE NO CYCLE CACHE 10',
+    );
+
+    const ascWide = expectSafeAlterBothWays(
+      { type: 'smallint', min: '10', start: null, cache: '1' },
+      { min: null, start: '10', cache: '5' },
+    );
+    expect(ascWide.up).toBe(
+      'ALTER SEQUENCE [dbo].[order_seq] INCREMENT BY 1 NO MINVALUE NO MAXVALUE NO CYCLE CACHE 5',
+    );
+    expect(ascWide.down).toBe(
+      'ALTER SEQUENCE [dbo].[order_seq] INCREMENT BY 1 MINVALUE 10 NO MAXVALUE NO CYCLE CACHE 1',
+    );
+
+    const descWide = expectSafeAlterBothWays(
+      { type: 'smallint', increment: '-1', max: '-5', start: null },
+      { max: null, start: '-5' },
+    );
+    expect(descWide.up).toBe(
+      'ALTER SEQUENCE [dbo].[order_seq] INCREMENT BY -1 NO MINVALUE NO MAXVALUE NO CYCLE CACHE 1',
+    );
+
+    // 2. 冗余显式默认 start 与 start: null 等价
+    for (const [aOpts, bOpts] of [
+      [
+        { type: 'smallint', start: '-32768' },
+        { type: 'smallint', start: null },
+      ],
+      [
+        { type: 'smallint', increment: '-1', start: '32767' },
+        { type: 'smallint', increment: '-1', start: null },
+      ],
+    ] satisfies [Partial<SequenceOptions>, Partial<SequenceOptions>][]) {
+      const ma = makeSeq(aOpts);
+      const mb = makeSeq(bOpts);
+      expect(plan(ma, mb)).toEqual([]);
+      expect(plan(mb, ma)).toEqual([]);
+    }
+
+    // 3. smallint 越界与有效起点变更 PlanError 拦截
+    const smallErrCases: {
+      name: string;
+      from: Partial<SequenceOptions>;
+      to: Partial<SequenceOptions>;
+      pattern: RegExp;
+    }[] = [
+      {
+        name: 'smallint 升序收紧下界排除默认起点 -32768',
+        from: { type: 'smallint', start: null },
+        to: { min: '10' },
+        pattern: /收紧到排除原起始值 -32768.*11703/,
+      },
+      {
+        name: 'smallint 降序收紧上界排除默认起点 32767',
+        from: { type: 'smallint', increment: '-1', start: null },
+        to: { max: '100' },
+        pattern: /收紧到排除原起始值 32767.*11703/,
+      },
+      {
+        name: 'smallint 升序放宽下界未显式保留原 start (10 → -32768)',
+        from: { type: 'smallint', min: '10', start: null },
+        to: { min: null },
+        pattern: /有效起始值从 10 改为 -32768.*显式保留 start 为 10/,
+      },
+      {
+        name: 'smallint 降序放宽上界未显式保留原 start (-5 → 32767)',
+        from: { type: 'smallint', increment: '-1', max: '-5', start: null },
+        to: { max: null },
+        pattern: /有效起始值从 -5 改为 32767.*显式保留 start 为 -5/,
+      },
+      {
+        name: 'smallint 默认上界碰撞 (min === default max 32767)',
+        from: { type: 'smallint', start: null },
+        to: { min: '32767' },
+        pattern: /MINVALUE（32767）不能大于或等于 MAXVALUE（32767）/,
+      },
+    ];
+
+    for (const c of smallErrCases) {
+      const from = makeSeq(c.from);
+      const to = patchSeq(from, c.to);
+      expect(() => plan(from, to), c.name).toThrow(PlanError);
+      expect(() => plan(from, to), c.name).toThrow(c.pattern);
+    }
   });
 });
