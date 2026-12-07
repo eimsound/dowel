@@ -23,7 +23,7 @@
     "bench:all": "pnpm bench:core && pnpm bench:ui && pnpm bench:shadow"
   },
   "devDependencies": {
-    "@axe-core/playwright": "^4.14.0",
+    "@axe-core/playwright": "^4.14.1",
     "@dowel/api": "workspace:*",
     "@dowel/core": "workspace:*",
     "@dowel/engines": "workspace:*",
@@ -32,23 +32,23 @@
     "@dowel/sync": "workspace:*",
     "@dowel/verifier": "workspace:*",
     "@playwright/test": "^1.65.1",
-    "@testcontainers/mssqlserver": "12.2.1",
-    "@testcontainers/mysql": "12.2.1",
-    "@testcontainers/postgresql": "^12.2.1",
+    "@testcontainers/mssqlserver": "12.2.2",
+    "@testcontainers/mysql": "12.2.2",
+    "@testcontainers/postgresql": "^12.2.2",
     "@types/mssql": "^12.3.0",
-    "@types/node": "^26.6.6",
-    "fast-check": "^4.10.2",
+    "@types/node": "^26.6.11",
+    "fast-check": "^4.11.0",
     "mssql": "12.7.14",
     "mysql2": "^3.24.6",
     "oauth2-mock-server": "^9.3.0",
-    "oxfmt": "^0.78.0",
-    "oxlint": "^1.93.0",
-    "oxlint-tsgolint": "^7.0.2007",
+    "oxfmt": "^0.80.0",
+    "oxlint": "^1.95.0",
+    "oxlint-tsgolint": "^7.0.2009",
     "postgres": "^4.1.1",
-    "testcontainers": "^12.2.1",
+    "testcontainers": "^12.2.2",
     "tsdown": "^0.23.7",
     "typescript": "^7.0.2",
-    "vitest": "^5.1.0"
+    "vitest": "^5.1.2"
   },
   "engines": {
     "node": ">=26"
