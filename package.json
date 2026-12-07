@@ -38,7 +38,7 @@
     "@types/mssql": "^12.3.0",
     "@types/node": "^26.6.6",
     "fast-check": "^4.10.2",
-    "mssql": "12.7.14",
+    "mssql": "12.8.1",
     "mysql2": "^3.24.6",
     "oauth2-mock-server": "^9.3.0",
     "oxfmt": "^0.78.0",
