@@ -1,0 +1,468 @@
+// PG 表达式词法分析与限定名改写边界测试（Issue #186）：
+// 1. SQL 注释（单行 -- 与嵌套 /* ... /* ... */ ... */）
+// 2. 限定名 `.` 两侧空白与注释
+// 3. 复合表达式中的显式 `::regclass` 字符串字面量
+import { describe, expect, test } from 'vitest';
+
+import {
+  addCheck,
+  addColumn,
+  createEnum,
+  createSchema,
+  createSequence,
+  createTable,
+  emptyModel,
+  type Enum,
+  type Model,
+  plan,
+  renameEnum,
+  renameSchema,
+  type Schema,
+} from '../src/index.ts';
+import {
+  columnRefs,
+  qualifiedRefs,
+  type QualifiedRemap,
+  remapQualifiedInExpr,
+  renameInExpr,
+  renameQualifiedInExpr,
+  tokenize,
+} from '../src/pg/expr.ts';
+
+const refPairs = (expr: string) => qualifiedRefs(expr).map((r) => `${r.schema.text}.${r.name.text}`);
+
+const remapSchemas = (entries: [string, string][]): QualifiedRemap => ({
+  schemas: new Map(entries),
+  types: new Map(),
+});
+
+const remapTypes = (entries: [string, [string, { schema: string; name: string }][]][]): QualifiedRemap => ({
+  schemas: new Map(),
+  types: new Map(entries.map(([s, list]) => [s, new Map(list)])),
+});
+
+describe('PG 表达式词法分析：SQL 注释（-- 与嵌套 /* ... */）', () => {
+  test('tokenize 正确识别单行注释、嵌套块注释与易混淆边界', () => {
+    const lineToks = tokenize('-- public.mood\ncol > 0 -- public.tone');
+    expect(lineToks[0]?.text).toBe('-- public.mood');
+    expect(lineToks[0]?.kind).toBe('other');
+    expect(lineToks.at(-1)?.text).toBe('-- public.tone');
+    expect(lineToks.at(-1)?.kind).toBe('other');
+
+    const crlfToks = tokenize('-- public.mood\r\ncol');
+    expect(crlfToks[0]?.text).toBe('-- public.mood');
+    expect(crlfToks.at(-1)).toMatchObject({ text: 'col', kind: 'ident' });
+
+    const nestedToks = tokenize('/* outer /* inner public.mood */ still comment */ col');
+    expect(nestedToks[0]).toMatchObject({
+      text: '/* outer /* inner public.mood */ still comment */',
+      kind: 'other',
+    });
+    expect(nestedToks.at(-1)).toMatchObject({ text: 'col', kind: 'ident' });
+
+    // `/*/` 是未闭合块注释，不能提前闭合
+    const unclosedSlashStar = tokenize('/*/ col');
+    expect(unclosedSlashStar).toEqual([{ text: '/*/ col', kind: 'other', start: 0, end: 7 }]);
+
+    // 空块注释与紧贴嵌套块注释
+    const compactNested = tokenize('/*/**/*/col');
+    expect(compactNested[0]?.text).toBe('/*/**/*/');
+    expect(compactNested[1]).toMatchObject({ text: 'col', kind: 'ident' });
+
+    // 块注释里的单引号不能吞掉 */
+    const quoteInComment = tokenize("/* 'unclosed */ col");
+    expect(quoteInComment[0]?.text).toBe("/* 'unclosed */");
+    expect(quoteInComment.at(-1)).toMatchObject({ text: 'col', kind: 'ident' });
+
+    // 字符串、美元引号与双引号标识符内的注释符号按字面处理
+    expect(tokenize("'/* not comment */'")[0]).toMatchObject({
+      text: "'/* not comment */'",
+      kind: 'other',
+    });
+    expect(tokenize("'-- not comment'")[0]).toMatchObject({
+      text: "'-- not comment'",
+      kind: 'other',
+    });
+    expect(tokenize('$$/* not comment */$$')[0]).toMatchObject({
+      text: '$$/* not comment */$$',
+      kind: 'other',
+    });
+    expect(
+      tokenize('"--a"."/*b*/"')
+        .filter((t) => t.kind === 'qident')
+        .map((t) => t.text),
+    ).toEqual(['--a', '/*b*/']);
+  });
+
+  test('单行注释与嵌套块注释中的标识符/限定名被所有分析与改写函数完全忽略', () => {
+    const expr = [
+      '-- public.mood col_in_line',
+      '/* outer public.mood /* nested public.mood col_in_block */ still public.mood */',
+      "col > 0 AND 'ok'::public.mood IS NOT NULL -- trailing public.mood col_end",
+    ].join('\n');
+
+    expect(refPairs(expr)).toEqual(['public.mood']);
+    expect(columnRefs(expr).map((t) => t.text)).toEqual(['col', 'and', 'is', 'not', 'null']);
+
+    const renamedCol = renameInExpr(expr, 'col_in_line', 'x');
+    expect(renamedCol).toBe(expr);
+    expect(renameInExpr(expr, 'col_in_block', 'x')).toBe(expr);
+    expect(renameInExpr(expr, 'col', 'val')).toBe(
+      [
+        '-- public.mood col_in_line',
+        '/* outer public.mood /* nested public.mood col_in_block */ still public.mood */',
+        "val > 0 AND 'ok'::public.mood IS NOT NULL -- trailing public.mood col_end",
+      ].join('\n'),
+    );
+
+    const expectedTypeRenamed = [
+      '-- public.mood col_in_line',
+      '/* outer public.mood /* nested public.mood col_in_block */ still public.mood */',
+      "col > 0 AND 'ok'::public.tone IS NOT NULL -- trailing public.mood col_end",
+    ].join('\n');
+    expect(renameQualifiedInExpr(expr, 'public', 'mood', { schema: 'public', name: 'tone' })).toBe(
+      expectedTypeRenamed,
+    );
+    expect(
+      remapQualifiedInExpr(expr, remapTypes([['public', [['mood', { schema: 'public', name: 'tone' }]]]])),
+    ).toBe(expectedTypeRenamed);
+
+    const expectedSchemaRenamed = [
+      '-- public.mood col_in_line',
+      '/* outer public.mood /* nested public.mood col_in_block */ still public.mood */',
+      "col > 0 AND 'ok'::app.mood IS NOT NULL -- trailing public.mood col_end",
+    ].join('\n');
+    expect(renameQualifiedInExpr(expr, 'public', null, { schema: 'app', name: null })).toBe(
+      expectedSchemaRenamed,
+    );
+    expect(remapQualifiedInExpr(expr, remapSchemas([['public', 'app']]))).toBe(expectedSchemaRenamed);
+  });
+
+  test('仅在注释里出现目标名时，改写原样返回', () => {
+    const expr = "/* a.s nextval('a.s'::regclass) */ col > 0 -- a.s";
+    expect(qualifiedRefs(expr)).toEqual([]);
+    expect(renameQualifiedInExpr(expr, 'a', null, { schema: 'b', name: null })).toBe(expr);
+    expect(remapQualifiedInExpr(expr, remapSchemas([['a', 'b']]))).toBe(expr);
+    expect(columnRefs(expr).map((t) => t.text)).toEqual(['col']);
+  });
+});
+
+describe('PG 表达式词法分析：限定名 `.` 两侧的空白与注释', () => {
+  test('空白与注释围绕 `.` 时，qualifiedRefs / renameQualifiedInExpr / remapQualifiedInExpr / columnRefs 一致处理', () => {
+    const spaced = "('ok'::public . mood IS NOT NULL)";
+    expect(refPairs(spaced)).toEqual(['public.mood']);
+    expect(columnRefs(spaced).map((t) => t.text)).toEqual(['is', 'not', 'null']);
+    expect(renameQualifiedInExpr(spaced, 'public', 'mood', { schema: 'public', name: 'tone' })).toBe(
+      "('ok'::public . tone IS NOT NULL)",
+    );
+    expect(renameQualifiedInExpr(spaced, 'public', null, { schema: 'app', name: null })).toBe(
+      "('ok'::app . mood IS NOT NULL)",
+    );
+    expect(
+      remapQualifiedInExpr(spaced, remapTypes([['public', [['mood', { schema: 'app', name: 'tone' }]]]])),
+    ).toBe("('ok'::app . tone IS NOT NULL)");
+
+    const quotedSpaced = `('ok'::"public" . "mood" = 'sad'::"public" /* c1 */ . /* c2 */ "Tone")`;
+    expect(refPairs(quotedSpaced)).toEqual(['public.mood', 'public.Tone']);
+    expect(columnRefs(quotedSpaced)).toEqual([]);
+    expect(
+      remapQualifiedInExpr(
+        quotedSpaced,
+        remapTypes([
+          [
+            'public',
+            [
+              ['mood', { schema: 'app', name: 'tone' }],
+              ['Tone', { schema: 'app', name: 'mood' }],
+            ],
+          ],
+        ]),
+      ),
+    ).toBe(`('ok'::app . tone = 'sad'::app /* c1 */ . /* c2 */ mood)`);
+
+    // 跨行注释围绕 `.` 改写后保持合法 SQL 且保留注释
+    const multilineComment = "'ok'::public -- schema comment\n  . /* dot comment */ mood";
+    expect(refPairs(multilineComment)).toEqual(['public.mood']);
+    expect(renameQualifiedInExpr(multilineComment, 'public', 'mood', { schema: 's2', name: 'tone' })).toBe(
+      "'ok'::s2 -- schema comment\n  . /* dot comment */ tone",
+    );
+    expect(renameQualifiedInExpr(multilineComment, 'public', null, { schema: 's2', name: null })).toBe(
+      "'ok'::s2 -- schema comment\n  . /* dot comment */ mood",
+    );
+  });
+
+  test('带空白的链式成员访问 `(rec) . a . b` 与 `t . a . b` 不会误改后半段', () => {
+    const expr = '(rec) . a . b + t . a . b';
+    expect(refPairs(expr)).toEqual(['t.a']);
+    expect(
+      remapQualifiedInExpr(
+        expr,
+        remapSchemas([
+          ['a', 'b'],
+          ['b', 'a'],
+        ]),
+      ),
+    ).toBe(expr);
+    expect(renameQualifiedInExpr(expr, 'a', null, { schema: 'b', name: null })).toBe(expr);
+  });
+
+  test('双引号标识符 `"."` 不被当成限定分隔符', () => {
+    const expr = 'a "." b';
+    expect(qualifiedRefs(expr)).toEqual([]);
+    expect(renameQualifiedInExpr(expr, 'a', null, { schema: 'x', name: null })).toBe(expr);
+  });
+
+  test('columnRefs 跳过带注释的限定前缀、函数名与类型强转', () => {
+    expect(
+      columnRefs("fn /* c */ (t /* c */ . col) + 'ok' /* c */ :: /* c */ public /* c */ . /* c */ mood").map(
+        (t) => t.text,
+      ),
+    ).toEqual(['col']);
+  });
+});
+
+describe('PG 表达式词法分析：复合表达式中的显式 `::regclass` 字面量', () => {
+  test('schema 改名与对调正确改写 `::regclass` 中的限定名，并保持三个函数口径一致', () => {
+    const expr = "(nextval('a.s'::regclass) + 100)";
+    const refs = qualifiedRefs(expr);
+    expect(refs.map((r) => `${r.schema.text}.${r.name.text}`)).toEqual(['a.s']);
+    expect(expr.slice(refs[0]!.schema.start, refs[0]!.schema.end)).toBe('a');
+    expect(expr.slice(refs[0]!.name.start, refs[0]!.name.end)).toBe('s');
+
+    expect(renameQualifiedInExpr(expr, 'a', null, { schema: 'b', name: null })).toBe(
+      "(nextval('b.s'::regclass) + 100)",
+    );
+    expect(renameQualifiedInExpr(expr, 'a', 's', { schema: 'b', name: 's2' })).toBe(
+      "(nextval('b.s2'::regclass) + 100)",
+    );
+    expect(remapQualifiedInExpr(expr, remapSchemas([['a', 'b']]))).toBe("(nextval('b.s'::regclass) + 100)");
+
+    // schema 对调（一趟替换，不互相抵消）
+    const swapExpr = "(nextval('a.s'::regclass) + nextval('b.t'::regclass))";
+    expect(
+      remapQualifiedInExpr(
+        swapExpr,
+        remapSchemas([
+          ['a', 'b'],
+          ['b', 'a'],
+        ]),
+      ),
+    ).toBe("(nextval('b.s'::regclass) + nextval('a.t'::regclass))");
+  });
+
+  test("支持字面量内的带引号标识符、大小写、点号、双引号转义与单引号转义 `''`", () => {
+    // 大写带引号标识符
+    expect(remapQualifiedInExpr(`nextval('"A"."MySeq"'::regclass) + 1`, remapSchemas([['A', 'B']]))).toBe(
+      `nextval('"B"."MySeq"'::regclass) + 1`,
+    );
+    // 不带引号的大写折叠为小写（符合 PG 语义）
+    expect(remapQualifiedInExpr(`nextval('A.S'::regclass) + 1`, remapSchemas([['a', 'b']]))).toBe(
+      `nextval('b.S'::regclass) + 1`,
+    );
+    expect(remapQualifiedInExpr(`nextval('A.S'::regclass) + 1`, remapSchemas([['A', 'B']]))).toBe(
+      `nextval('A.S'::regclass) + 1`,
+    );
+
+    // 标识符内含点号
+    const withDot = `nextval('"a.1"."s.2"'::regclass) + 1`;
+    expect(refPairs(withDot)).toEqual(['a.1.s.2']);
+    expect(remapQualifiedInExpr(withDot, remapSchemas([['a.1', 'b.1']]))).toBe(
+      `nextval('"b.1"."s.2"'::regclass) + 1`,
+    );
+
+    // 标识符内含单引号（在 SQL 字符串字面量里转义为 ''）
+    const withSq = `nextval('"a''b"."s''1"'::regclass) + 1`;
+    const sqRefs = qualifiedRefs(withSq);
+    expect(sqRefs.map((r) => [r.schema.text, r.name.text])).toEqual([["a'b", "s'1"]]);
+    expect(withSq.slice(sqRefs[0]!.schema.start, sqRefs[0]!.schema.end)).toBe(`"a''b"`);
+    expect(withSq.slice(sqRefs[0]!.name.start, sqRefs[0]!.name.end)).toBe(`"s''1"`);
+    expect(remapQualifiedInExpr(withSq, remapSchemas([["a'b", "c'd"]]))).toBe(
+      `nextval('"c''d"."s''1"'::regclass) + 1`,
+    );
+    expect(renameQualifiedInExpr(withSq, "a'b", null, { schema: 'plain', name: null })).toBe(
+      `nextval('plain."s''1"'::regclass) + 1`,
+    );
+
+    // 同时包含单引号和双引号
+    const withBoth = `nextval('"a''""b".s'::regclass) + 1`;
+    expect(remapQualifiedInExpr(withBoth, remapSchemas([['a\'"b', 'x\'"y']]))).toBe(
+      `nextval('"x''""y".s'::regclass) + 1`,
+    );
+
+    // 改名为保留字或含空格名字时自动加引号
+    expect(remapQualifiedInExpr(`nextval('a.s'::regclass)`, remapSchemas([['a', 'user']]))).toBe(
+      `nextval('"user".s'::regclass)`,
+    );
+    expect(remapQualifiedInExpr(`nextval('a.s'::regclass)`, remapSchemas([['a', 'My Schema']]))).toBe(
+      `nextval('"My Schema".s'::regclass)`,
+    );
+
+    // 字面量内部 `.` 两侧允许空白
+    expect(remapQualifiedInExpr(`nextval(' a . "MySeq" '::regclass)`, remapSchemas([['a', 'b']]))).toBe(
+      `nextval(' b . "MySeq" '::regclass)`,
+    );
+  });
+
+  test('支持 `::` 前后空白/注释、`pg_catalog.regclass`、大小写、链式强转与 `CAST(... AS regclass)`', () => {
+    const r = remapSchemas([['a', 'b']]);
+    expect(remapQualifiedInExpr(`nextval('a.s' :: regclass) + 1`, r)).toBe(`nextval('b.s' :: regclass) + 1`);
+    expect(remapQualifiedInExpr(`nextval('a.s' /* c1 */ :: /* c2 */ regclass) + 1`, r)).toBe(
+      `nextval('b.s' /* c1 */ :: /* c2 */ regclass) + 1`,
+    );
+    expect(remapQualifiedInExpr(`nextval('a.s' -- c\n :: REGCLASS) + 1`, r)).toBe(
+      `nextval('b.s' -- c\n :: REGCLASS) + 1`,
+    );
+    expect(remapQualifiedInExpr(`nextval('a.s'::pg_catalog.regclass) + 1`, r)).toBe(
+      `nextval('b.s'::pg_catalog.regclass) + 1`,
+    );
+    expect(
+      remapQualifiedInExpr(`nextval('a.s' /* c */ :: /* d */ "pg_catalog" /* e */ . /* f */ "regclass")`, r),
+    ).toBe(`nextval('b.s' /* c */ :: /* d */ "pg_catalog" /* e */ . /* f */ "regclass")`);
+    expect(remapQualifiedInExpr(`'a.s'::regclass::text`, r)).toBe(`'b.s'::regclass::text`);
+    expect(remapQualifiedInExpr(`nextval(CAST('a.s' AS regclass)) + 1`, r)).toBe(
+      `nextval(CAST('b.s' AS regclass)) + 1`,
+    );
+    expect(remapQualifiedInExpr(`nextval(CAST('a.s' AS pg_catalog . regclass)) + 1`, r)).toBe(
+      `nextval(CAST('b.s' AS pg_catalog . regclass)) + 1`,
+    );
+    expect(refPairs(`nextval('a.s'::pg_catalog.regclass) + 1`)).toEqual(['a.s', 'pg_catalog.regclass']);
+  });
+
+  test('非 regclass 字面量、未限定名、错误强转与函数调用强转一律原样保留', () => {
+    const r = remapSchemas([
+      ['a', 'b'],
+      ['s', 't'],
+    ]);
+    const untouched = [
+      `f('a.s')`,
+      `'a.s'::text`,
+      `'a.s'::myschema.regclass`,
+      `'a.s'::"REGCLASS"`,
+      `'a.s'::"PG_CATALOG"."regclass"`,
+      `'a.s'::regclass[]`,
+      `'a.s'::text::regclass`,
+      `f('a.s')::regclass`,
+      `nextval('s'::regclass)`,
+      `nextval('"a.s"'::regclass)`,
+      `nextval('db.a.s'::regclass)`,
+      `nextval('a.s' : : regclass)`,
+      `nextval('a."s'::regclass)`,
+      `'a.s''`,
+    ];
+    for (const expr of untouched) {
+      expect(remapQualifiedInExpr(expr, r), expr).toBe(expr);
+      expect(renameQualifiedInExpr(expr, 'a', null, { schema: 'b', name: null }), expr).toBe(expr);
+    }
+
+    // 混合：普通字符串不动，真正的 `::regclass` 与枚举强转被改写
+    expect(
+      remapQualifiedInExpr(
+        `coalesce('a.s', nextval('a.s'::regclass)::text, 'a.s'::a.mood::text)`,
+        remapSchemas([['a', 'b']]),
+      ),
+    ).toBe(`coalesce('a.s', nextval('b.s'::regclass)::text, 'a.s'::b.mood::text)`);
+  });
+});
+
+describe('PG 规划器端到端：Issue #186 词法边界与复合 nextval 默认值', () => {
+  const setName = (m: Model, id: string, name: string) => {
+    (m.objects[id] as Enum | Schema).name = name;
+  };
+  const sqls = (a: Model, b: Model) => plan(a, b).map((s) => s.sql);
+
+  test('`.` 两侧带空白或注释的枚举引用：改名不误重建，对调名字时正确重建 CHECK', () => {
+    const a = emptyModel();
+    const pub = createSchema(a, 'public', 'pub');
+    createEnum(a, pub, 'mood', ['ok', 'sad'], 'e1');
+    createEnum(a, pub, 'tone', ['ok', 'sad', 'meh'], 'e2');
+    const t = createTable(a, pub, 't', 't');
+    addColumn(a, t, { name: 'id', type: 'integer', id: 'id' });
+    addCheck(a, t, `('ok'::public /* c */ . mood IS NOT NULL)`, 'ck');
+
+    // 仅改名（renameEnum 改写表达式，规划器也识别同一引用）→ 只发 ALTER TYPE
+    const renamed = structuredClone(a);
+    renameEnum(renamed, 'e1', 'feeling');
+    expect(sqls(a, renamed)).toEqual(['ALTER TYPE public.mood RENAME TO feeling']);
+
+    // 对调名字（表达式文本不变 → 换绑定）→ 正确拆建 CHECK
+    const swapped = structuredClone(a);
+    setName(swapped, 'e1', 'tone');
+    setName(swapped, 'e2', 'mood');
+    const s = sqls(a, swapped);
+    expect(s).toContain('ALTER TABLE public.t DROP CONSTRAINT t_check');
+    expect(s).toContain(
+      `ALTER TABLE public.t ADD CONSTRAINT t_check CHECK (('ok'::public /* c */ . mood IS NOT NULL))`,
+    );
+  });
+
+  test('仅在注释里出现枚举名时，枚举改名或对调都不会误触 CHECK', () => {
+    const a = emptyModel();
+    const pub = createSchema(a, 'public', 'pub');
+    createEnum(a, pub, 'mood', ['ok', 'sad'], 'e1');
+    createEnum(a, pub, 'tone', ['ok', 'sad', 'meh'], 'e2');
+    const t = createTable(a, pub, 't', 't');
+    addColumn(a, t, { name: 'id', type: 'integer', id: 'id' });
+    const commentCheck = '(/* outer /* public.mood */ public.mood */ id > 0 -- public.mood\n)';
+    addCheck(a, t, commentCheck, 'ck');
+
+    const swapped = structuredClone(a);
+    setName(swapped, 'e1', 'tone');
+    setName(swapped, 'e2', 'mood');
+    expect(sqls(a, swapped).every((x) => x.startsWith('ALTER TYPE'))).toBe(true);
+
+    const renamed = structuredClone(a);
+    renameEnum(renamed, 'e1', 'feeling');
+    expect((renamed.objects.ck as { expr: string }).expr).toBe(commentCheck);
+    expect(sqls(a, renamed)).toEqual(['ALTER TYPE public.mood RENAME TO feeling']);
+  });
+
+  test("复合 DEFAULT `(nextval('a.s'::regclass) + 100)` 与独立 `{ nextval: seqId }` 在 schema 改名/对调下均正确", () => {
+    const a = emptyModel();
+    const sa = createSchema(a, 'a', 'sa');
+    const sb = createSchema(a, 'b', 'sb');
+    const s1 = createSequence(a, sa, 's', {}, 's1');
+    createSequence(a, sb, 's', {}, 's2');
+    const t = createTable(a, sa, 't', 't');
+    addColumn(a, t, { name: 'id', type: 'integer', default: { nextval: s1 }, id: 'id' });
+    addColumn(a, t, {
+      name: 'code',
+      type: 'integer',
+      default: { expr: `(nextval('a.s'::regclass) + 100)` },
+      id: 'code',
+    });
+
+    // 1) renameSchema：复合表达式改写，独立 { nextval: s1 } 结构不变，规划器只发 ALTER SCHEMA
+    const renamed = structuredClone(a);
+    renameSchema(renamed, 'sa', 'c');
+    expect((renamed.objects.id as { default: unknown }).default).toEqual({ nextval: 's1' });
+    expect((renamed.objects.code as { default: unknown }).default).toEqual({
+      expr: `(nextval('c.s'::regclass) + 100)`,
+    });
+    expect(sqls(a, renamed)).toEqual(['ALTER SCHEMA a RENAME TO c']);
+
+    // 2) 通过 renameSchema 对调 schema（表达式跟着原 schema 走）：只发 ALTER SCHEMA，不重设默认值
+    const swappedFollow = structuredClone(a);
+    renameSchema(swappedFollow, 'sa', 'tmp_x');
+    renameSchema(swappedFollow, 'sb', 'a');
+    renameSchema(swappedFollow, 'sa', 'b');
+    expect((swappedFollow.objects.id as { default: unknown }).default).toEqual({ nextval: 's1' });
+    expect((swappedFollow.objects.code as { default: unknown }).default).toEqual({
+      expr: `(nextval('b.s'::regclass) + 100)`,
+    });
+    expect(sqls(a, swappedFollow).every((x) => x.startsWith('ALTER SCHEMA'))).toBe(true);
+
+    // 3) 直接对调 schema 名字（复合表达式文本仍为 'a.s'::regclass → 换绑定到 sb 的序列）：
+    //    规划器在 schema 对调后重设 code 的默认值，独立 { nextval: s1 } 不受影响
+    const swappedRebind = structuredClone(a);
+    setName(swappedRebind, 'sa', 'b');
+    setName(swappedRebind, 'sb', 'a');
+    const s = sqls(a, swappedRebind);
+    const lastSchemaRename = s.findLastIndex((x) => x.startsWith('ALTER SCHEMA'));
+    const setDefaultIdx = s.indexOf(
+      `ALTER TABLE b.t ALTER COLUMN code SET DEFAULT (nextval('a.s'::regclass) + 100)`,
+    );
+    expect(lastSchemaRename).toBeGreaterThanOrEqual(0);
+    expect(setDefaultIdx).toBeGreaterThan(lastSchemaRename);
+    expect(s.some((x) => x.includes('ALTER COLUMN id'))).toBe(false);
+  });
+});

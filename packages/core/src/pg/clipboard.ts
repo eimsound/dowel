@@ -15,10 +15,9 @@ import {
 } from '../clipboard-dialect.ts';
 import type { Model } from '../ir.ts';
 import { type ModelIndex, partitionAncestors } from '../model.ts';
-import { tokenize } from './expr.ts';
+import { remapQualifiedInExpr } from './expr.ts';
 import { chooseName, joinNames } from './naming.ts';
 import { resolvePartitionBy } from './partition.ts';
-import { ident } from './quote.ts';
 import { parsePgSerialType } from './serial.ts';
 import { normalizeType } from './types.ts';
 
@@ -224,28 +223,16 @@ class PgClipboardNamespace extends ClipboardNamespace {
 const rewriteQualifiedTypeRefs = (expr: string, renames: readonly QualifiedTypeRename[]): string => {
   const effective = renames.filter((r) => r.fromSchema !== r.toSchema || r.fromName !== r.toName);
   if (effective.length === 0) return expr;
-  const tokens = tokenize(expr);
-  const bySchema = new Map<string, Map<string, { toSchema: string; toName: string }>>();
+  const bySchema = new Map<string, Map<string, { schema: string; name: string }>>();
   for (const r of effective) {
     let inner = bySchema.get(r.fromSchema);
     if (!inner) {
       inner = new Map();
       bySchema.set(r.fromSchema, inner);
     }
-    inner.set(r.fromName, { toSchema: r.toSchema, toName: r.toName });
+    inner.set(r.fromName, { schema: r.toSchema, name: r.toName });
   }
-  let out = expr;
-  for (let i = tokens.length - 1; i >= 0; i--) {
-    const t0 = tokens[i];
-    if (!t0 || (t0.kind !== 'ident' && t0.kind !== 'qident')) continue;
-    if (tokens[i + 1]?.text !== '.') continue;
-    const t2 = tokens[i + 2];
-    if (!t2 || (t2.kind !== 'ident' && t2.kind !== 'qident')) continue;
-    const target = bySchema.get(t0.text)?.get(t2.text);
-    if (!target) continue;
-    out = `${out.slice(0, t0.start)}${ident(target.toSchema)}.${ident(target.toName)}${out.slice(t2.end)}`;
-  }
-  return out;
+  return remapQualifiedInExpr(expr, { schemas: new Map(), types: bySchema });
 };
 
 export const pgClipboard: ClipboardDialect = {
