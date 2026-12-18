@@ -11,6 +11,7 @@ import {
   createAll,
   createTable,
   deriveTargetPgMajor,
+  detachPartition,
   dropColumn,
   EditError,
   emptyModel,
@@ -1216,6 +1217,71 @@ describe('PG 17+ SET EXPRESSION AS for STORED generated columns (#184)', () => {
     expect(domSteps.some((s) => s.kind === 'setGeneratedExpression')).toBe(false);
     expect(domSteps.findIndex((s) => s.kind === 'dropColumn' && s.target === 'c_g')).toBeLessThan(
       domSteps.findIndex((s) => s.kind === 'dropOpaque' && s.target === 'dom1'),
+    );
+  });
+
+  test('detached partition generated column regen emits single ADD COLUMN (type change and PG 16 expr fallback)', () => {
+    const from = baseModel();
+    from.objects.p = makeTable({
+      id: 'p',
+      parent: 's1',
+      name: 'ev',
+      partitionBy: {
+        strategy: 'range',
+        keys: [{ column: 'c_k', expr: null, opclass: null, collation: null }],
+      },
+    });
+    from.objects.c_k = makeCol({ id: 'c_k', parent: 'p', name: 'k', pos: 'a0', notNull: true });
+    from.objects.c_a = makeCol({ id: 'c_a', parent: 'p', name: 'a', pos: 'a1' });
+    from.objects.c_g = makeCol({
+      id: 'c_g',
+      parent: 'p',
+      name: 'g',
+      pos: 'a2',
+      generated: { expr: 'a * 2', stored: true },
+    });
+    from.objects.p1 = makeTable({
+      id: 'p1',
+      parent: 's1',
+      name: 'ev_1',
+      partitionOf: { parent: 'p', bound: 'FOR VALUES FROM (0) TO (10)' },
+    });
+
+    // 1. Detach partition + change generated column type (appears in both added and regen)
+    const toTypeChange = structuredClone(from);
+    detachPartition(toTypeChange, 'p1');
+    const detachedG1 = Object.values(toTypeChange.objects).find(
+      (o): o is Column => o.kind === 'column' && o.parent === 'p1' && o.name === 'g',
+    )!;
+    detachedG1.type = 'bigint';
+    detachedG1.generated = { expr: '(a * 2)::bigint', stored: true };
+
+    const typeSteps = plan(from, toTypeChange, { pgMajor: 18 });
+    expect(typeSteps.some((s) => s.kind === 'setGeneratedExpression')).toBe(false);
+    const typeDrops = typeSteps.filter((s) => s.kind === 'dropColumn' && s.target === detachedG1.id);
+    const typeAdds = typeSteps.filter((s) => s.kind === 'addColumn' && s.target === detachedG1.id);
+    expect(typeDrops).toHaveLength(1);
+    expect(typeAdds).toHaveLength(1);
+    expect(typeAdds[0]!.sql).toBe(
+      'ALTER TABLE public.ev_1 ADD COLUMN g bigint GENERATED ALWAYS AS ((a * 2)::bigint) STORED',
+    );
+
+    // 2. Detach partition + change generated column expression with pgMajor: 16 fallback
+    const toExprChange = structuredClone(from);
+    detachPartition(toExprChange, 'p1');
+    const detachedG2 = Object.values(toExprChange.objects).find(
+      (o): o is Column => o.kind === 'column' && o.parent === 'p1' && o.name === 'g',
+    )!;
+    detachedG2.generated = { expr: 'a * 3', stored: true };
+
+    const exprSteps16 = plan(from, toExprChange, { pgMajor: 16 });
+    expect(exprSteps16.some((s) => s.kind === 'setGeneratedExpression')).toBe(false);
+    const exprDrops16 = exprSteps16.filter((s) => s.kind === 'dropColumn' && s.target === detachedG2.id);
+    const exprAdds16 = exprSteps16.filter((s) => s.kind === 'addColumn' && s.target === detachedG2.id);
+    expect(exprDrops16).toHaveLength(1);
+    expect(exprAdds16).toHaveLength(1);
+    expect(exprAdds16[0]!.sql).toBe(
+      'ALTER TABLE public.ev_1 ADD COLUMN g integer GENERATED ALWAYS AS (a * 3) STORED',
     );
   });
 });

@@ -2928,10 +2928,16 @@ const planWithIndexes = (
     addColumn(c);
   }
   const lateGenerated = () => {
+    const seen = new Set<string>();
     const todo = [...added, ...[...regen].map((id) => to.objects[id]!)]
-      .filter((c): c is Column => c.kind === 'column' && !Object.hasOwn(cur.objects, c.id))
+      .filter((c): c is Column => {
+        if (c.kind !== 'column' || Object.hasOwn(cur.objects, c.id) || seen.has(c.id)) return false;
+        seen.add(c.id);
+        return true;
+      })
       .sort((x, y) => (x.generated ? 1 : 0) - (y.generated ? 1 : 0));
     for (const c of todo) {
+      if (Object.hasOwn(cur.objects, c.id)) continue;
       addColumn(c);
     }
   };

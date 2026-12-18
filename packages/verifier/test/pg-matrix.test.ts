@@ -9,6 +9,7 @@ import {
   createEnum,
   createSchema,
   createTable,
+  detachPartition,
   emptyModel,
   type Enum,
   MIN_PG_MAJOR,
@@ -1408,5 +1409,62 @@ describe.skipIf(!PG_URL)('PG 17+ STORED 生成列原地 SET EXPRESSION AS（#184
     await db.exec(`INSERT INTO public.t_mixed_dom (a) VALUES (5)`);
     await runSteps(db, rDom.up);
     expect(await db.query(`SELECT a, g FROM public.t_mixed_dom`)).toEqual([{ a: 5, g: 6 }]);
+  });
+
+  test('回退场景实测：解挂子分区并改生成列类型或按 PG 16 回退改表达式时，只发一次 ADD COLUMN 且执行与双向 verify 零漂移', async () => {
+    const db = conn();
+    const m1 = await loadDdl(
+      db,
+      `CREATE TABLE public.ev_detach (
+         k integer NOT NULL,
+         a integer NOT NULL,
+         g integer GENERATED ALWAYS AS (a * 2) STORED
+       ) PARTITION BY RANGE (k);
+       CREATE TABLE public.ev_detach_1 PARTITION OF public.ev_detach FOR VALUES FROM (0) TO (10)`,
+    );
+    const ev1Id = Object.values(m1.objects).find(
+      (o): o is Table => o.kind === 'table' && o.name === 'ev_detach_1',
+    )!.id;
+
+    // 1) 解挂子分区 + 修改生成列类型（integer -> bigint）：单次 ADD COLUMN，双向 verify 零漂移，真实数据执行通过
+    const mType = structuredClone(m1);
+    detachPartition(mType, ev1Id);
+    const gType = Object.values(mType.objects).find(
+      (o): o is Column => o.kind === 'column' && o.parent === ev1Id && o.name === 'g',
+    )!;
+    gType.type = 'bigint';
+    gType.generated = { expr: '((a * 2))::bigint', stored: true };
+
+    const rType = await verify(db, m1, mType);
+    expect(rType.up.some((s) => s.kind === 'setGeneratedExpression')).toBe(false);
+    expect(rType.up.filter((s) => s.kind === 'addColumn' && s.target === gType.id)).toHaveLength(1);
+    expect(rType.upDiff).toEqual([]);
+    expect(rType.downDiff).toEqual([]);
+
+    await build(db, m1);
+    await db.exec(`INSERT INTO public.ev_detach (k, a) VALUES (1, 5)`);
+    await runSteps(db, rType.up);
+    expect(await db.query(`SELECT k, a, g::text AS g FROM public.ev_detach_1`)).toEqual([
+      { k: 1, a: 5, g: '10' },
+    ]);
+
+    // 2) 解挂子分区 + 修改生成列表达式并按 pgMajor: 16 回退：单次 ADD COLUMN，双向 verify 零漂移，真实数据执行通过
+    const mExpr = structuredClone(m1);
+    detachPartition(mExpr, ev1Id);
+    const gExpr = Object.values(mExpr.objects).find(
+      (o): o is Column => o.kind === 'column' && o.parent === ev1Id && o.name === 'g',
+    )!;
+    gExpr.generated = { expr: '(a * 3)', stored: true };
+
+    const rExpr16 = await verify(db, m1, mExpr, { pgMajor: 16 });
+    expect(rExpr16.up.some((s) => s.kind === 'setGeneratedExpression')).toBe(false);
+    expect(rExpr16.up.filter((s) => s.kind === 'addColumn' && s.target === gExpr.id)).toHaveLength(1);
+    expect(rExpr16.upDiff).toEqual([]);
+    expect(rExpr16.downDiff).toEqual([]);
+
+    await build(db, m1);
+    await db.exec(`INSERT INTO public.ev_detach (k, a) VALUES (1, 5)`);
+    await runSteps(db, rExpr16.up);
+    expect(await db.query(`SELECT k, a, g FROM public.ev_detach_1`)).toEqual([{ k: 1, a: 5, g: 15 }]);
   });
 });
