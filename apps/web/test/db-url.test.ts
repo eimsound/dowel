@@ -145,6 +145,20 @@ describe('parseDbUrl 与 formatDbUrl', () => {
       formatDbUrl({ ...emptyDbUrlFields('pg'), host: 'localhost:5433', port: '', database: 'app' }, 'pg'),
     ).toBe('postgres://localhost:5433/app');
 
+    // host 尾部仅带空冒号（无数字端口）时不吞掉 port 字段，也不产生 :: 重复冒号，且不破坏以 :: 结尾的裸 IPv6
+    expect(
+      formatDbUrl({ ...emptyDbUrlFields('pg'), host: 'localhost:', port: '6543', database: 'a' }, 'pg'),
+    ).toBe('postgres://localhost:6543/a');
+    expect(
+      formatDbUrl({ ...emptyDbUrlFields('pg'), host: 'localhost:', port: '', database: 'a' }, 'pg'),
+    ).toBe('postgres://localhost/a');
+    expect(
+      formatDbUrl({ ...emptyDbUrlFields('pg'), host: '[::1]:', port: '6543', database: 'a' }, 'pg'),
+    ).toBe('postgres://[::1]:6543/a');
+    expect(
+      formatDbUrl({ ...emptyDbUrlFields('pg'), host: '2001:db8::', port: '6543', database: 'a' }, 'pg'),
+    ).toBe('postgres://[2001:db8::]:6543/a');
+
     // 多主机里存在未闭合 IPv6 方括号时返回 null
     expect(parseDbUrl('postgres://h1:5432,[::1/app', 'pg')).toBeNull();
   });

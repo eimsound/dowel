@@ -64,7 +64,7 @@ export const SqlView = ({
             if (u.docChanged) change.current?.(u.state.doc.toString());
           }),
           EditorView.theme({ '.cm-scroller': { overflow: 'auto' } }),
-          // 可编辑的编辑器随内容增高、长行折行：不出现需要键盘才能滚动的区域（axe: scrollable-region-focusable）
+          // 可编辑的编辑器随内容增高、长行折行
           ...(editable ? [EditorView.lineWrapping] : []),
         ],
       }),

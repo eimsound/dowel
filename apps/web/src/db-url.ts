@@ -78,14 +78,23 @@ const isBareIpv6 = (host: string): boolean => {
   return /^[0-9a-fA-F:.]+(?:%[^/?#@,\s[\]]+)?$/.test(host);
 };
 
+const stripTrailingEmptyColon = (host: string): string => {
+  if (!host || host.includes(',')) return host;
+  if (host.startsWith('[')) {
+    return host.endsWith(']:') ? host.slice(0, -1) : host;
+  }
+  const firstColon = host.indexOf(':');
+  return firstColon >= 0 && firstColon === host.length - 1 ? host.slice(0, -1) : host;
+};
+
 const hasHostInlinePort = (host: string): boolean => {
   if (!host || host.includes(',')) return false;
   if (host.startsWith('[')) {
     const close = host.indexOf(']');
-    return close > 0 && host[close + 1] === ':';
+    return close > 0 && /^:\d+$/.test(host.slice(close + 1));
   }
   const firstColon = host.indexOf(':');
-  return firstColon >= 0 && firstColon === host.lastIndexOf(':');
+  return firstColon > 0 && firstColon === host.lastIndexOf(':') && /^\d+$/.test(host.slice(firstColon + 1));
 };
 
 /**
@@ -209,8 +218,9 @@ export const formatDbUrl = (fields: DbUrlFields, dialect: Dialect): string => {
       ? `${encodeURIComponent(user)}${password !== '' ? `:${encodeURIComponent(password)}` : ''}@`
       : '';
   const multiHost = host.includes(',');
-  const hostOut = isBareIpv6(host) ? `[${host}]` : host;
-  const portOut = port && !multiHost && !hasHostInlinePort(host) ? `:${port}` : '';
+  const normalizedHost = stripTrailingEmptyColon(host);
+  const hostOut = isBareIpv6(normalizedHost) ? `[${normalizedHost}]` : normalizedHost;
+  const portOut = port && !multiHost && !hasHostInlinePort(normalizedHost) ? `:${port}` : '';
   const dbOut = database ? `/${encodeURIComponent(database)}` : '';
   const queryOut = cleanParams ? `?${cleanParams}` : '';
 

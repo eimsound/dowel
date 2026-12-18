@@ -192,7 +192,7 @@ export const INSTANCE_LEVEL_DESCRIPTION =
  * 找出第一条实例级语句，返回它（去掉字符串和注释后的文本，压成一行、最多 80 个字符，用来在提示里指出是哪一条）；
  * 没有返回 null。先去掉字符串、注释、带引号标识符和 $$ 函数体，再按分号切开逐条检查。
  * 这只是防误操作，不是安全边界：挡不住 DO 块或函数里 EXECUTE 的动态 SQL；
- * 真正的边界是“生产环境默认不在同一实例上建影子库”和“影子库用权限受限的账号（不带 SUPERUSER / CREATEROLE）或独立实例”。
+ * 真正的边界是影子库使用最小权限账号（不带 SUPERUSER / CREATEROLE）与独立/隔离的影子库实例。
  */
 export const findInstanceLevelStatement = (sql: string): string | null => {
   const hit = stripPgSql(sql).split(';').find(statementIsInstanceLevel);
