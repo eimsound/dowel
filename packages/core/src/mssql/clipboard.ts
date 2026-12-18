@@ -17,7 +17,7 @@ import {
 } from '../clipboard-dialect.ts';
 import type { Column, ColumnExt, Index, Model, PrimaryKey, Unique } from '../ir.ts';
 import { childrenOf, type ModelIndex } from '../model.ts';
-import { mssqlChooseName, mssqlJoinNames } from './naming.ts';
+import { mssqlJoinNames, mssqlMakeObjectName } from './naming.ts';
 import { isMssqlPkClustered, mssqlDefaultNameOf } from './plan.ts';
 import { isMssqlIdentityEligibleType, mssqlNormalizeType } from './types.ts';
 
@@ -118,54 +118,77 @@ class MssqlClipboardNamespace extends ClipboardNamespace {
     }
   }
 
+  private reserveMssqlDerived(
+    scope: readonly string[],
+    prefix: string,
+    name1: string,
+    name2: string | null,
+    isTaken: (n: string) => boolean,
+    reserve: (n: string) => void,
+  ): void {
+    const n2 = name2 || null;
+    this.reserveDerived(
+      scope,
+      prefix,
+      name1,
+      n2,
+      (pass) => mssqlMakeObjectName(prefix, name1, n2, pass === 0 ? null : String(pass)),
+      isTaken,
+      reserve,
+    );
+  }
+
   reserveDerivedName(input: DerivedNameInput): void {
     const { schemaId, tableId, tableName, obj } = input;
     switch (obj.kind) {
       case 'primaryKey':
-        this.addKey(
-          schemaId,
-          tableId,
-          'primaryKey',
-          mssqlChooseName('PK', tableName, null, (n) => this.isKeyTaken(schemaId, tableId, 'primaryKey', n)),
+        this.reserveMssqlDerived(
+          ['objIdx', schemaId, tableId],
+          'PK',
+          tableName,
+          null,
+          (n) => this.isKeyTaken(schemaId, tableId, 'primaryKey', n),
+          (n) => this.addKey(schemaId, tableId, 'primaryKey', n),
         );
         break;
       case 'unique':
-        this.addKey(
-          schemaId,
-          tableId,
-          'unique',
-          mssqlChooseName('UQ', tableName, mssqlJoinNames(input.columnNames(obj.columns)), (n) =>
-            this.isKeyTaken(schemaId, tableId, 'unique', n),
-          ),
+        this.reserveMssqlDerived(
+          ['objIdx', schemaId, tableId],
+          'UQ',
+          tableName,
+          mssqlJoinNames(input.columnNames(obj.columns)),
+          (n) => this.isKeyTaken(schemaId, tableId, 'unique', n),
+          (n) => this.addKey(schemaId, tableId, 'unique', n),
         );
         break;
       case 'foreignKey':
-        this.addKey(
-          schemaId,
-          tableId,
-          'foreignKey',
-          mssqlChooseName('FK', tableName, mssqlJoinNames(input.columnNames(obj.columns)), (n) =>
-            this.isDefaultTaken(schemaId, n),
-          ),
+        this.reserveMssqlDerived(
+          ['obj', schemaId],
+          'FK',
+          tableName,
+          mssqlJoinNames(input.columnNames(obj.columns)),
+          (n) => this.isDefaultTaken(schemaId, n),
+          (n) => this.addKey(schemaId, tableId, 'foreignKey', n),
         );
         break;
       case 'check':
-        this.addKey(
-          schemaId,
-          tableId,
-          'check',
-          mssqlChooseName('CK', tableName, input.singleCheckRef(obj.expr), (n) =>
-            this.isDefaultTaken(schemaId, n),
-          ),
+        this.reserveMssqlDerived(
+          ['obj', schemaId],
+          'CK',
+          tableName,
+          input.singleCheckRef(obj.expr),
+          (n) => this.isDefaultTaken(schemaId, n),
+          (n) => this.addKey(schemaId, tableId, 'check', n),
         );
         break;
       case 'index':
-        this.addIndex(
-          schemaId,
-          tableId,
-          mssqlChooseName('IX', tableName, mssqlJoinNames(input.indexElementNames(obj)), (n) =>
-            this.isIndexTaken(schemaId, tableId, n),
-          ),
+        this.reserveMssqlDerived(
+          ['objIdx', schemaId, tableId],
+          'IX',
+          tableName,
+          mssqlJoinNames(input.indexElementNames(obj)),
+          (n) => this.isIndexTaken(schemaId, tableId, n),
+          (n) => this.addIndex(schemaId, tableId, n),
         );
         break;
     }
@@ -187,10 +210,14 @@ class MssqlClipboardNamespace extends ClipboardNamespace {
         if (newDfName !== mssqlExt.defaultName) onRename(mssqlExt.defaultName, newDfName);
         return { ...ext, mssql: { ...mssqlExt, defaultName: newDfName, defaultNameMode: 'explicit' } };
       }
-      const derivedDf = mssqlChooseName('DF', input.tableName, input.columnName, (n) =>
-        this.isDefaultTaken(input.schemaId, n),
+      this.reserveMssqlDerived(
+        ['obj', input.schemaId],
+        'DF',
+        input.tableName,
+        input.columnName,
+        (n) => this.isDefaultTaken(input.schemaId, n),
+        (n) => this.addDefault(input.schemaId, n),
       );
-      this.addDefault(input.schemaId, derivedDf);
       return ext?.mssql ? stripDefaultName(ext) : ext;
     }
     return ext?.mssql ? stripDefaultName(ext) : ext;

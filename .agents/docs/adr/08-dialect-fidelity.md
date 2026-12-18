@@ -1,9 +1,9 @@
 # 方言保真：按引擎真实语义建模，不用规范化抹平语义差异
 
 - **状态**：已生效（Implemented）
-- **领域 / 范围**：各方言的引擎真实语义边界；目前覆盖 SQLite 列类型与主键/唯一约束语义（rowid 别名、STRICT、无类型列、列类型读回保真、非 rowid 别名主键与同列序 `UNIQUE` 合并）、SQL Server 持久化计算列的显式 / 推断非空，以及 PostgreSQL / SQL Server 序列（`sequence`）同类型 `ALTER SEQUENCE` 选项变更与范围收紧规划拦截（不含 SQL Server 序列数据类型 `type` 变更）
-- **合并自**：原 ADR 0018（2026-11-27，Issue #140、#141 方案 ③）、原 ADR 0019（2026-11-28，Issue #161，来源 PR #157）、原 ADR 10（2026-11-30，Issue #217、#173，PR #222、#223）
-- **重审触发条件**：发现新的“写法不同但被当作相同”或“系统目录分不出两种声明”的方言语义；SQL Server 提供能区分显式与推断非空的系统目录信息；实际业务中频繁出现需要在目标库原地重置序列起点或跨起始值收紧范围的强诉求，或因其他高阶迁移场景决定统一引入“发布前编辑待冻结迁移脚本”能力；或 Issue #224 对 SQL Server 序列数据类型 `type` 变更完成 `P06` 拍板后需统一收敛规则
+- **领域 / 范围**：各方言的引擎真实语义边界；目前覆盖 SQLite 列类型与主键/唯一约束语义（rowid 别名、STRICT、无类型列、列类型读回保真、非 rowid 别名主键与同列序 `UNIQUE` 合并）、SQL Server 持久化计算列的显式 / 推断非空，以及 PostgreSQL / SQL Server 序列（`sequence`）的选项变更、范围收紧与 SQL Server 序列数据类型变更规划拦截
+- **合并自**：原 ADR 0018（2026-11-27，Issue #140、#141 方案 ③）、原 ADR 0019（2026-11-28，Issue #161，来源 PR #157）、原 ADR 10（2026-11-30，Issue #217、#173，PR #222、#223），以及 Issue #177、#179（SQLite 主键/唯一合并与列类型校验）与 Issue #224（SQL Server 序列数据类型变更收敛）
+- **重审触发条件**：发现新的“写法不同但被当作相同”或“系统目录分不出两种声明”的方言语义；SQL Server 提供能区分显式与推断非空的系统目录信息；实际业务中频繁出现需要在目标库原地重置序列起点、跨起始值收紧范围或原地变更 SQL Server 序列数据类型的强诉求，或因其他高阶迁移场景决定统一引入“发布前编辑待冻结迁移脚本”能力
 
 ## 原则
 
@@ -62,31 +62,32 @@
 - 从已有数据库导入 / 拉取会多一次影子库访问（只在有读回非空、非主键的持久化计算列时）；没有影子库时按显式记录，最坏情况只是多一个用户可以取消的 `NOT NULL`。
 - `ext.mssql` 只被 SQL Server 方言读取；粘贴不跨方言，同方言粘贴的列不带推断值，由下一次规范化算出。
 
-## 3. PostgreSQL / SQL Server：序列绝不静默 RESTART，越界收紧与 SQL Server 起点变化规划期拦截
+## 3. PostgreSQL / SQL Server：序列绝不静默 RESTART 或删建，越界收紧与 SQL Server 起点 / 类型变化规划期拦截
 
 **背景**：实测 SQL Server 2022 与 PostgreSQL 引擎语义确认：
 
 1. SQL Server 的 `ALTER SEQUENCE` 不支持 `START WITH` 子句（直接报错 `Msg 11710`），原地修改起始值只有 `ALTER SEQUENCE ... RESTART WITH <常量>`；该语句将运行态重置与目录元数据修改强绑定，既重置 `current_value` 又改写 `sys.sequences.start_value`（快照读回据此还原 `start`）。不带 `RESTART` 的 `ALTER SEQUENCE` 既不动 `current_value` 也不改 `start_value`。
-2. 升序序列收紧 `MINVALUE` 大于库内 `start_value`（或降序 `MAXVALUE` 小于 `start_value`）时，即使 `current_value` 已落在新区间内，SQL Server 仍直接报错 `Msg 11703`，除非同句附带 `RESTART WITH`。
-3. PostgreSQL 的 `ALTER SEQUENCE`（及 `IDENTITY` 列 `ALTER COLUMN ... SET`）支持只改目录 `seqstart` 不动当前值的 `START WITH`，但当新有效 `[min, max]` 区间排除旧有效起始值时，全新 / 空闲序列（包括影子库）仍会因旧 `last_value` 越界报错（Issue #173）。
+2. SQL Server 的 `ALTER SEQUENCE` 同样不支持修改序列数据类型（`AS <type>`，直接报错 `Msg 11711`）。若在规划期静默退化为 `DROP SEQUENCE + CREATE SEQUENCE`，会直接重置线上运行态计数器 `current_value`、丢失外挂权限，并级联拆建引用该序列的列 `DEFAULT` 约束与依赖它的不透明对象。
+3. 升序序列收紧 `MINVALUE` 大于库内 `start_value`（或降序 `MAXVALUE` 小于 `start_value`）时，即使 `current_value` 已落在新区间内，SQL Server 仍直接报错 `Msg 11703`，除非同句附带 `RESTART WITH`。
+4. PostgreSQL 的 `ALTER SEQUENCE`（及 `IDENTITY` 列 `ALTER COLUMN ... SET`）支持只改目录 `seqstart` 不动当前值的 `START WITH`，但当新有效 `[min, max]` 区间排除旧有效起始值时，全新 / 空闲序列（包括影子库）仍会因旧 `last_value` 越界报错（Issue #173）。
 
 遵循 `P01`（真实引擎实测与严格读回核对）、`P03` 与 `P06`（绝不静默发射改变目标库运行态计数器的 `RESTART` 或静默删建序列；优先保持硬边界）、`P07`（保持最小概念集合，不为极窄场景增设特化开关）。
 
 **决定（用户拍板的产品边界与不变量）**：
 
-1. **绝不静默生成 `RESTART`（适用于同类型 `ALTER SEQUENCE` 选项变更）**：
-   - 无论是 PostgreSQL 还是 SQL Server，规划器在同类型 `ALTER SEQUENCE`（含 PG 归属序列与 `IDENTITY` 列）时永远不自动输出 `RESTART` 或 `RESTART WITH`；也不因起始值变化而静默改走 `DROP SEQUENCE + CREATE SEQUENCE`。
-   - **明确不含 SQL Server 序列数据类型（`type`）变更**：因 SQL Server 不允许 `ALTER SEQUENCE` 修改数据类型（`Msg 11711`），现行实现中 `type` 变更仍沿用既有先删后建重建路径（`DROP SEQUENCE + CREATE SEQUENCE`），且其判定优先于本节同类型校验（即使 `start` 为空导致新类型默认边界与默认起点变化亦如此）。该路径另见 Issue #224 评估 `P06` 边界。
-2. **SQL Server 同类型序列选项变更边界（Issue #217，PR #222）**：
+1. **绝不静默生成 `RESTART`，绝不静默删建序列（`DROP SEQUENCE + CREATE SEQUENCE`）**：
+   - 无论是 PostgreSQL 还是 SQL Server，规划器在修改既有序列（含 PG 归属序列与 `IDENTITY` 列）时永远不自动输出 `RESTART` 或 `RESTART WITH`，也永远不因选项或数据类型变化而静默改走 `DROP SEQUENCE + CREATE SEQUENCE`（用户主动删除旧序列并新建新序列——即不同对象 ID——代表显式意图，正常生成 `DROP` + `CREATE`）。
+2. **SQL Server 序列数据类型与选项变更边界（Issue #217、#224，PR #222）**：
+   - 当既有序列的数据类型（`smallint` / `integer` / `bigint`）发生变化时，规划器在规划期直接抛出 `PlanError` 拒绝（与 SQL Server `IDENTITY` 列不可原地修改保持一致，绝不静默退化为 `DROP SEQUENCE + CREATE SEQUENCE`），给出清晰操作指引：新建目标类型的序列并迁移引用，或在确认安全后手动删除并重建序列。该判定优先于下述起点与边界校验，`up` / `down` 对称拦截。
    - 在序列 `type` 未变化的前提下，当有效起始值（显式 `start`，或 `start` 为空时由递增方向与有效边界推导出的默认起点）前后一致且落在目标有效 `[min, max]` 区间内时，规划器输出不含 `RESTART` 的 `ALTER SEQUENCE`，安全更新 `INCREMENT BY`、`MINVALUE`、`MAXVALUE`、`CYCLE`、`CACHE` 等选项并通过严格读回核对。规划期仅校验有效起始值；若线上运行态 `current_value` 落在新收紧的 `[min, max]` 区间外，执行时数据库引擎仍显式报错失败（绝不静默重置）。
    - 在序列 `type` 未变化的前提下，当有效起始值发生变化（含显式修改 `start`，以及 `start` 为空时放宽边界或反转递增方向导致默认起点偏移）或目标区间排除原有效起始值时，规划器直接抛出 `PlanError` 拒绝，并给出清晰操作指引（例如：仅放宽边界不想改变起点时显式保留原 `start` 值；确需改变起始值或跨起始值收紧范围时手动新建或删除重建序列）。
 3. **PostgreSQL 跨原起点收紧边界（Issue #173，PR #223）**：
    - 保持只输出 `START WITH`、绝不自动输出 `RESTART` 的语义。
    - 当目标有效 `[min, max]` 区间（含类型缩窄夹紧后的范围）排除原有效起始值时，规划器直接抛出 `PlanError` 并给出明确操作指引（前向收紧在全新空闲序列及影子库上必然因 `last_value` 越界失败；按 `P03`，规划器对回滚 `down` 规划对称执行同一保守静态边界检查，仅放宽范围时在新版本显式保留旧版本的有效起始值即可通过双向验证；确需跨起始值收紧时则删除重建序列 / 移除重建 `IDENTITY` / 确认数据安全后手工执行 `RESTART`），不再延迟到影子库验证阶段暴露底层引擎报错（同理，若原有效起始值通过规划校验但线上运行态 `last_value` 落在新区间外，执行时引擎仍显式报错而非静默重置）。
 4. **不新增特化重置开关，不开放发布前手改脚本入口**：
-   - 明确接受端到端漂移闭环后果（对应 [02-version-chain-and-recovery.md](02-version-chain-and-recovery.md) 第 3 节）：若执行者绕过 Dowel 在目标库手工改写序列导致起点或边界落入规划期拦截区间（例如在 SQL Server 执行 `ALTER SEQUENCE ... RESTART WITH` 改写 `sys.sequences.start_value`，或在 PG 上使线上有效起始值落在版本模型收紧范围外），漂移修复路径与 `mark` 均会被挡住——`plan(线上结构, 当前版本模型)` 抛出 `PlanError`，执行器将其归为 `unresolvable`（`total: 1`，不隐藏差异），`mark` 因严格相等核对同样无法通过；在 SQL Server 上保留修改再发布也会被规划期 `PlanError` 拦截。此时操作者必须在 Dowel 之外手工调整目标库使其与模型一致，再重新执行漂移检查。
+   - 明确接受端到端漂移闭环后果（对应 [02-version-chain-and-recovery.md](02-version-chain-and-recovery.md) 第 3 节）：若执行者绕过 Dowel 在目标库手工改写序列导致起点、边界或数据类型落入规划期拦截区间（例如在 SQL Server 执行 `ALTER SEQUENCE ... RESTART WITH` 改写 `sys.sequences.start_value`、或将同名序列删建为不同数据类型，或在 PG 上使线上有效起始值落在版本模型收紧范围外），漂移修复路径与 `mark` 均会被挡住——`plan(线上结构, 当前版本模型)` 抛出 `PlanError`，执行器将其归为 `unresolvable`（`total: 1`，不隐藏差异），`mark` 因严格相等核对同样无法通过；在 SQL Server 上保留修改再发布也会被规划期 `PlanError` 拦截。此时操作者必须在 Dowel 之外手工调整目标库使其与模型一致，再重新执行漂移检查。
 5. **自动化守门要求**：
-   - 保持 SQL Server 与 PostgreSQL 的规划器单元测试（覆盖非 `start` 选项安全修改、显式保留原 `start` 放宽边界、修改 `start` / 跨起点收紧抛出 `PlanError` 及 `up`/`down` 对称性）、漂移比较路径遇到 `PlanError` 返回 `unresolvable` 的自动化守门测试，以及真实 PostgreSQL 与 SQL Server 矩阵中的零 `RESTART`、保留运行态 `current_value` 与严格读回零差异实测。
+   - 保持 SQL Server 与 PostgreSQL 的规划器单元测试（覆盖非 `start` 选项安全修改、显式保留原 `start` 放宽边界、修改 SQL Server 序列数据类型 / 修改 `start` / 跨起点收紧抛出 `PlanError` 及 `up`/`down` 对称性）、漂移比较路径遇到 `PlanError` 返回 `unresolvable` 的自动化守门测试、SQL Server 随机生成器不将序列类型修改视为合法原地变异的守门断言，以及真实 PostgreSQL 与 SQL Server 矩阵中的零 `RESTART`、保留运行态 `current_value` 与严格读回零差异实测。
 
 ## 被否决的方案
 
@@ -96,7 +97,7 @@
 - **导入时用 `sys.dm_exec_describe_first_result_set` 在目标库上只读推断表达式**：不需要影子库，但它推断的是查询结果集的可空性，不是计算列自己的推断路径，两者一致只是实测结论；不接受这种不一致的风险，任何路径（包括兜底）都不使用它。
 - **导入时一律记成推断**：“显式声明在可空表达式上”的列（主键常见）会在下一次规范化时被写回为可空，迁移把它重建成可空，作主键时整个分支无法规范化。
 - **没有影子库时拦下导入 / 拉取**：结果最准确，但生产环境若取消了同实例影子库且未配置独立影子库，会让“从生产库新建项目”不可用。
-- **规划器在序列 `start` 变化或范围收紧越界时自动发射 `RESTART` / `RESTART WITH`（或自动 `DROP + CREATE`）**：均会静默重置目标库运行态计数器（且回滚脚本会反向倒拨计数器），违反 `P06`；`DROP + CREATE` 还会额外拆建引用该序列的列默认约束并丢失外挂权限。
+- **规划器在序列 `start` 变化、范围收紧越界或 SQL Server 序列数据类型变更时自动发射 `RESTART` / `RESTART WITH` 或静默 `DROP SEQUENCE + CREATE SEQUENCE`**：均会静默重置目标库运行态计数器（且回滚脚本会反向倒拨计数器），违反 `P06`；`DROP + CREATE` 还会额外丢失外挂权限并级联拆建引用该序列的列默认约束与依赖不透明对象（Issue #217、#173、#224）。
 - **新增面向序列的显式“确认重置”开关**：虽符合 `P06` 显式确认条款，但为极窄场景引入特化产品概念与跨端透传状态（违背 `P07`），且无法复用于其他规划拦截场景。
 - **将“编辑脚本”前移到发布前作为通用逃生通道**：工程改动面大、引入发布前脚本并发与校验复杂度；当前确认手工 `RESTART` 漂移阻塞可接受，按 `P03` 先保持简单硬边界，待重审触发条件出现后再评估。
 - **SQL Server 快照与读回忽略 `sys.sequences.start_value`**：违反 `P01` 与严格读回核对（连新建序列 `START WITH` 写错都无法检出），且无法规避 SQL Server 引擎自身的 `Msg 11703`。

@@ -41,7 +41,7 @@ import {
 } from '../model.ts';
 import { PlanError, type Step } from '../plan-types.ts';
 import { checkPgCompatibility, LATEST_PG_MAJOR, pgCapabilities, type PlanOptions } from './capabilities.ts';
-import { qualifiedRefs, remapQualifiedInExpr, type Token, tokenize } from './expr.ts';
+import { isTrivia, qualifiedRefs, remapQualifiedInExpr, type Token, tokenize } from './expr.ts';
 import { chooseName, joinNames } from './naming.ts';
 import { derivedUuid, partitionKeyColumns } from './partition.ts';
 import { ident, literal, qualified } from './quote.ts';
@@ -325,7 +325,7 @@ interface RoutineSignature {
  * 并记录每个参数是否带有默认值，用于判断能否原地 CREATE OR REPLACE。
  */
 const parseRoutineSignature = (ddl: string): RoutineSignature => {
-  const toks = tokenize(ddl).filter((t) => !(t.kind === 'other' && /^\s+$/.test(t.text)));
+  const toks = tokenize(ddl).filter((t) => !isTrivia(t));
   const out: string[] = [];
   const paramDefaults: boolean[] = [];
   let inParams = false;

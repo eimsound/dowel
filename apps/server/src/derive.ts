@@ -69,10 +69,10 @@ export class BranchForgottenError extends Error {
  * flush 没做成规范化的原因：
  * - stopped / forgotten：服务正在停机，或分支已被 forget（项目被删；含其他副本经 derive.forget 通知的删除，以及失败路径 /
  *   保存基线时从平台库发现分支行已不存在）；
- * - no_shadow：没有可用的影子库（shadowOf 返回 null）；
- * - shadow_unavailable：影子库连不上、超时、被占用，或句柄因配置变更被关闭（ShadowError，含 ShadowConfigChangedError：flush 安静跳过即可）；
+ * - no_shadow：没有可用的影子库（shadowOf 返回 'no_shadow' / null，或抛出 preConnect ShadowError）；
+ * - shadow_unavailable：影子库连不上、超时、被占用，或句柄因配置变更被关闭（shadowOf / canonicalize 抛出非 preConnect ShadowError，含 ShadowConfigChangedError：flush 安静跳过即可）；
  * - canonicalize_failed：表达式 / 不透明对象 DDL 在影子库 `canonicalize` 里报错（留给显式规范化或闭环验证报告给用户）；
- * - store_failed：平台库读写失败（`rooms.patch` / `rooms.state` / 保存 `branches.baseline` 抛错）；若写回已被接受但保存基线失败，返回的 `model` / `seq` 仍是写回后的房间状态，基线不推进；
+ * - store_failed：活分支已读到有效房间状态（last）之后的平台库读写失败（第 2+ 轮 `rooms.state`、`loadGood` / `store.load`、`shadowOf` 平台库查询、`rooms.patch`、写回后 `rooms.state` 或保存 `branches.baseline` 抛错）；首轮 `rooms.state` 尚无 last 时不吞错，仍原样抛出；若写回已被接受但保存基线失败，返回的 `model` / `seq` 仍是写回后的房间状态，基线不推进；
  * - write_conflict：写回连续被版本检查拒绝超过 MAX_REJECT_RETRIES 次（期间一直有人改同一对象）；
  * - round_limit：单次持锁跑满 MAX_CATCHUP_ROUNDS 轮仍有待规范化对象（持续编辑造成活锁），不论期间是否写回过。
  */
@@ -140,7 +140,10 @@ export interface ShadowHandle {
  * - Shadow：解析到可用影子库；
  * - 'forgotten'：查询已知分支行不存在（避免 refresher 再查一次 branches）；
  * - 'no_shadow'：项目仍在但未配置可用影子库（preConnect 失败，避免无环境项目每次 flush 多查一次 branches）；
- * - null：未知原因无影子库（如连库失败或测试桩），由 refresher 走 gone() 复核区分 forgotten / no_shadow。
+ * - null：未知原因无影子库（如测试桩、白名单拒绝等），由 refresher 走 gone() 复核区分 forgotten / no_shadow。
+ * 抛错语义：DeriveBusyError 原样抛出；RefresherStoppedError / BranchForgottenError 分别按 stopped / forgotten 跳过；
+ * ShadowError 经 gone() 复核后按 preConnect 映射为 no_shadow / shadow_unavailable；
+ * 其余错误（如平台库查询失败）经 gone() 复核后记告警并按 store_failed 跳过。
  */
 export type ShadowLookup = Shadow | null | 'no_shadow' | 'forgotten';
 
@@ -174,6 +177,11 @@ export class OpaqueRefresher {
   private store: BaselineStore;
   private ha: HaCoordinator | null;
   private bus: RefresherBus | null;
+  /**
+   * 单机模式（!ha?.isDistributed）下的本地黄金基线内存缓存，避免重复读库。
+   * PG 分布式模式（ha?.isDistributed === true）始终以平台库 branches.baseline 为准，
+   * 不写入此缓存，避免在各副本堆内存里常驻无用的完整 Model 副本（Issue #193）。
+   */
   private good = new Map<string, Model>();
   private running = new Map<string, Promise<void>>();
   /** 已排队但尚未开始的 flush：同分支的并发调用合并成一次（开始时才读最新状态，结果对所有等待者都是新鲜的） */
@@ -186,7 +194,7 @@ export class OpaqueRefresher {
   private forgotten = new Set<string>();
   private stopped = false;
   /**
-   * 每次 forget / 复核递增：不排队的读（status() 里的 loadGood）跨过 await 回来时若代际变了就不写内存基线，
+   * 每次 forget / 复核递增：单机模式下不排队的读（status() 里的 loadGood）跨过 await 回来时若代际变了就不写内存基线，
    * 防止读到删除前的旧基线、在 forget 之后把已删分支写回 good（此时没有在途队列，forgotten 标记挡不住）
    */
   private forgetGen = 0;
@@ -206,7 +214,7 @@ export class OpaqueRefresher {
     this.ha = ha ?? null;
     this.bus = bus ?? null;
     if (bus) {
-      // 别的副本删了分支（derive.forget）：同步清内存基线、给在途任务打标记。处理器必须同步完成 forget：
+      // 别的副本删了分支（derive.forget）：同步给在途任务打标记（单机模式同时清本地基线缓存）。处理器必须同步完成 forget：
       // 删除方先广播 derive.forget 再踢房间（room.refresh）、关影子库（shadows.forget），同一副本按提交顺序收到，
       // 本副本在途任务随后因房间被踢 / 影子库关闭抛错时已能看到 forgotten。
       bus.onEvent((e) => {
@@ -214,9 +222,14 @@ export class OpaqueRefresher {
         if (e.branchIds) for (const id of e.branchIds) this.forget(id);
         else return this.revalidate();
       });
-      // 断线期间可能错过 derive.forget：清内存基线并复核在途分支
+      // 断线期间可能错过 derive.forget：复核在途分支（单机模式同时清本地基线缓存）
       bus.onReconnect(() => this.revalidate());
     }
+  }
+
+  /** 是否在进程内存中缓存黄金基线（仅单机模式；PG 分布式模式始终以平台库 branches.baseline 为准） */
+  private get cacheGoodLocally(): boolean {
+    return !this.ha?.isDistributed;
   }
 
   private async setGood(branchId: string, m: Model) {
@@ -224,7 +237,7 @@ export class OpaqueRefresher {
     // 更新 0 行：分支已被删（可能是别的副本删的、事件还没到或丢了），按 forget 处理
     if ((await this.store.save(branchId, m)) === false) this.forget(branchId);
     if (this.forgotten.has(branchId)) return;
-    this.good.set(branchId, m);
+    if (this.cacheGoodLocally) this.good.set(branchId, m);
   }
 
   /**
@@ -247,7 +260,7 @@ export class OpaqueRefresher {
 
   /**
    * 总线重连或收到不带分支列表的 derive.forget（可能错过了删除）时调用：
-   * - 内存基线整体清掉，不查库：PG 多副本模式下 loadGood 始终以 branches.baseline 为准，内存里只是副本，清掉不影响正确性；
+   * - 同步清空本地 good 缓存，不查库（PG 分布式模式下 good 本就不写入，单机模式下清掉缓存）；
    * - 只对在途分支（通常为 0 个或很少）按 branches 复核，已删的打 forgotten 标记；没有在途分支时不查库。
    */
   private async revalidate(): Promise<void> {
@@ -272,16 +285,11 @@ export class OpaqueRefresher {
   }
 
   private async loadGood(branchId: string): Promise<Model | null> {
-    const gen = this.forgetGen;
-    if (this.ha?.isDistributed) {
-      // PG 多副本模式：始终以平台库 branches.baseline 为准，避免读取过期的本地缓存
-      const fromDb = await this.store.load(branchId);
-      if (!this.forgotten.has(branchId) && gen === this.forgetGen) {
-        if (fromDb) this.good.set(branchId, fromDb);
-        else this.good.delete(branchId);
-      }
-      return fromDb;
+    if (!this.cacheGoodLocally) {
+      // PG 多副本模式：始终以平台库 branches.baseline 为准，不写入本地 good 缓存（Issue #193）
+      return this.store.load(branchId);
     }
+    const gen = this.forgetGen;
     const cached = this.good.get(branchId);
     if (cached) return cached;
     const fromDb = await this.store.load(branchId);
@@ -401,10 +409,10 @@ export class OpaqueRefresher {
 
   /**
    * 删除分支（项目）的事务提交后调用，必须排在 rooms.kickBranches 与 shadows.forget* 之前：
-   * 先同步 forget 本副本，再广播 derive.forget 让其他副本同样清内存基线、给在途任务打标记。
+   * 先同步 forget 本副本，再广播 derive.forget 让其他副本给在途任务打 forgotten 标记（单机模式同时清本地基线缓存）。
    * 同一副本按 await 顺序发出的 NOTIFY 按提交顺序送达，其他副本因此先于 room.refresh / shadows.forget 收到它。
    * 广播失败只记日志（删除已提交）：其他副本的在途任务仍会在失败路径 / 保存基线时从平台库发现分支已删，
-   * 残留的内存基线在总线重连复核时清掉。
+   * 总线重连时会复核在途分支（并清空本地基线缓存）。
    */
   async forgetBranches(branchIds: string[]): Promise<void> {
     for (const id of branchIds) this.forget(id);
@@ -414,9 +422,19 @@ export class OpaqueRefresher {
     });
   }
 
-  /** 测试和排查用：这个分支还有没有内存基线 / 在途任务 */
+  /** 测试和排查用：这个分支当前是否有本地内存基线缓存（PG 分布式模式下恒为 false） */
+  hasCachedBaseline(branchId: string): boolean {
+    return this.good.has(branchId);
+  }
+
+  /** 测试和排查用：这个分支当前是否有在途的派生任务（flush / normalize / reset / replace） */
+  hasInFlight(branchId: string): boolean {
+    return this.running.has(branchId);
+  }
+
+  /** 测试和排查用：这个分支还有没有本地内存基线缓存或在途任务 */
   tracked(branchId: string): boolean {
-    return this.good.has(branchId) || this.running.has(branchId);
+    return this.hasCachedBaseline(branchId) || this.hasInFlight(branchId);
   }
 
   /**
@@ -424,6 +442,9 @@ export class OpaqueRefresher {
    * 单机与 HA 统一走本地队列 + derive 锁；锁内相对黄金基线判断有没有待规范化的对象，没有就 0 影子库 I/O 返回 clean；
    * 有就在影子库里规范化并写回。影子库不可用（ShadowError）或规范化失败时安静返回 skipped（带原因），不改基线、不报错，
    * 保证没有影子库的项目照样能看迁移、导出 DDL；发布在 skipped 且仍有待规范化对象时拒绝（ADR 0017 决定 1，见 pendingIn）。
+   * 活分支已读到有效房间状态（last）之后的平台库读写失败（第 2+ 轮 rooms.state、loadGood、shadowOf 平台库查询、
+   * rooms.patch、写回后 rooms.state 或保存 branches.baseline）记告警并返回 skipped('store_failed', last)；
+   * 仅首轮 rooms.state 失败时（尚无 last，不得编造空模型）原样抛出。
    * 等锁超时（DeriveBusyError）会抛出；排队等锁期间房间已被卸载且尚未读到任何房间状态时若发现分支已删，
    * 抛 BranchForgottenError（不编造空模型）。
    * 返回的 model / seq 就是判定所针对的房间状态（见 FlushOutcome），调用方不要再另读房间。
@@ -462,22 +483,61 @@ export class OpaqueRefresher {
       } catch (e) {
         // 排队等到锁时房间已被踢、快照已删（别的副本删了项目，room.refresh 先生效）：
         // 还没读到过任何房间状态时不得编造空模型，抛 BranchForgottenError 统一映射 404 / project_not_found；
-        // 前面轮次已读到过真实状态（last 有值）时按已删报 forgotten；活分支照旧抛出。
+        // 前面轮次已读到过真实状态（last 有值）时按已删报 forgotten，活分支则降级为 store_failed；
+        // 首轮活分支尚无 last，照旧抛出。
+        if (e instanceof BranchForgottenError) {
+          this.forget(branchId);
+          if (!last) throw e;
+          return skipped('forgotten', last);
+        }
         if (await this.gone(branchId)) {
           if (!last) throw new BranchForgottenError(branchId);
           return skipped('forgotten', last);
         }
-        throw e;
+        if (!last) throw e;
+        if (e instanceof DeriveBusyError) throw e;
+        if (e instanceof RefresherStoppedError) return skipped('stopped', last);
+        console.warn('读取房间状态失败（模型保持原样）', e instanceof Error ? e.message : e);
+        return skipped('store_failed', last);
       }
       const { model: cur, versions, seq } = state;
       last = { model: cur, seq };
       if (this.stopped) return skipped('stopped', last);
       if (this.forgotten.has(branchId)) return skipped('forgotten', last);
-      const good = await this.loadGood(branchId);
+      let good: Model | null;
+      try {
+        good = await this.loadGood(branchId);
+      } catch (e) {
+        if (e instanceof DeriveBusyError) throw e;
+        if (e instanceof RefresherStoppedError) return skipped('stopped', last);
+        if (e instanceof BranchForgottenError) {
+          this.forget(branchId);
+          return skipped('forgotten', last);
+        }
+        if (await this.gone(branchId)) return skipped('forgotten', last);
+        console.warn('读取规范化基线失败（模型保持原样）', e instanceof Error ? e.message : e);
+        return skipped('store_failed', last);
+      }
       if (this.forgotten.has(branchId)) return skipped('forgotten', last);
       const base = good ?? emptyBaseline(cur);
       if (!needsRefresh(base, cur)) return { kind: wrote ? 'normalized' : 'clean', seq, model: cur };
-      const shadow = await this.shadowOf(branchId);
+      let shadow: ShadowLookup;
+      try {
+        shadow = await this.shadowOf(branchId);
+      } catch (e) {
+        if (e instanceof DeriveBusyError) throw e;
+        if (e instanceof RefresherStoppedError) return skipped('stopped', last);
+        if (e instanceof BranchForgottenError) {
+          this.forget(branchId);
+          return skipped('forgotten', last);
+        }
+        if (await this.gone(branchId)) return skipped('forgotten', last);
+        if (e instanceof ShadowError) {
+          return skipped(e.preConnect ? 'no_shadow' : 'shadow_unavailable', last);
+        }
+        console.warn('解析影子库失败（模型保持原样）', e instanceof Error ? e.message : e);
+        return skipped('store_failed', last);
+      }
       if (this.forgotten.has(branchId)) return skipped('forgotten', last);
       if (shadow === 'forgotten') {
         this.forget(branchId);

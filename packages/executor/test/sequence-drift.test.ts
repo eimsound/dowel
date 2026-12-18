@@ -1,4 +1,4 @@
-// PG / SQL Server 序列越界收紧与起始值漂移守门测试（ADR 08 第 3 节，Issue #173 / #217）。零数据库。
+// PG / SQL Server 序列越界收紧、起始值与类型漂移守门测试（ADR 08 第 3 节，Issue #173 / #217 / #224）。零数据库。
 // 验证规划期 PlanError 在漂移检查（diffAgainst / planDiff / readbackDiff）中统一落为 unresolvable（total: 1），
 // 不被隐藏为 0 差异，从而同时拦住自动修复脚本与 markApplied。
 import {
@@ -153,7 +153,7 @@ describe('PG 序列越界收紧漂移守门（planDiff / diffAgainst / readbackD
   });
 });
 
-describe('SQL Server 序列起点漂移与越界收紧守门（planDiff / diffAgainst）', () => {
+describe('SQL Server 序列起点、数据类型漂移与越界收紧守门（planDiff / diffAgainst / readbackDiff）', () => {
   test('线上绕过 Dowel 执行 RESTART WITH 改写 start_value：两个漂移出口与 mark 均被 unresolvable 拦截', () => {
     const versionModel = mssqlSeqModel({ start: '100', min: '10', max: '10000' });
     const liveRestarted = mssqlSeqSnapshot({ start: '500', min: '10', max: '10000' });
@@ -184,5 +184,38 @@ describe('SQL Server 序列起点漂移与越界收紧守门（planDiff / diffAg
     expect(drift.total).toBe(1);
     expect(drift.items[0]!.kind).toBe('alterSequence');
     expect(drift.items[0]!.sql).not.toMatch(/\bRESTART\b/i);
+  });
+
+  test('线上绕过 Dowel 将同名序列重建为不同数据类型：diffAgainst / planDiff / readbackDiff 均返回 unresolvable（total: 1）', () => {
+    const versionModel = mssqlSeqModel({ type: 'integer', start: '100', min: '10', max: '10000' });
+    const liveBigint = mssqlSeqSnapshot({
+      type: 'bigint',
+      start: '100',
+      min: '10',
+      max: '10000',
+    });
+
+    // 出口 2（漂移修复）& markApplied 核对：diffAgainst(live, version)
+    const drift = diffAgainst(liveBigint, versionModel);
+    expect(drift.total).toBe(1);
+    expect(drift.items).toHaveLength(1);
+    expect(drift.items[0]!.kind).toBe('unresolvable');
+    expect(drift.items[0]!.sql).toContain('dbo.order_seq');
+    expect(drift.items[0]!.sql).toContain('bigint -> int');
+    expect(drift.items[0]!.sql).toContain('DROP SEQUENCE + CREATE SEQUENCE');
+
+    // readbackDiff 同样返回 unresolvable 且附带属性级明细，不隐藏差异
+    const rb = readbackDiff(liveBigint, versionModel);
+    expect(rb.total).toBe(1);
+    expect(rb.items[0]!.kind).toBe('unresolvable');
+    expect(rb.details.length).toBeGreaterThan(0);
+
+    // 出口 1（保留修改 → 拉取后发布）：planDiff(version, pulled) 同样对称拦截
+    const pulled = structuredClone(versionModel);
+    (pulled.objects.q_order as Sequence).options.type = 'bigint';
+    const publishDiff = planDiff(versionModel, pulled);
+    expect(publishDiff.total).toBe(1);
+    expect(publishDiff.items[0]!.kind).toBe('unresolvable');
+    expect(publishDiff.items[0]!.sql).toContain('int -> bigint');
   });
 });

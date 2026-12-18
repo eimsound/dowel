@@ -118,7 +118,7 @@ IR(v1), IR(v2)
 - **PG（15–19）**：DDL 支持事务；`CONCURRENTLY` 不能在事务里（失败清理遗留 `INVALID` 索引、`DETACH PARTITION ... CONCURRENTLY` 超时转 `FINALIZE`）；多环境取最低大版本作目标版本（`NULLS NOT DISTINCT` 15+、分区表 `IDENTITY`/排他约束 17+、`VIRTUAL` 生成列与显式命名 `NOT NULL` 与 `uuidv7()` 18+、`REPACK` 19+）；序列 / `IDENTITY` 绝不静默生成 `RESTART`，目标范围排除原有效起始值在规划期以 `PlanError` 拦截（ADR 08 第 3 节）。
 - **SQLite（`node:sqlite`）**：大部分 ALTER 不支持，按官方 12 步流程重建表，在事务外切换 `PRAGMA foreign_keys = OFF/ON` 并在提交前跑 `PRAGMA foreign_key_check`；目标库经 `DOWEL_SQLITE_ROOTS` 白名单与逐段软链消解保护（禁指 `DOWEL_DB`），引擎开启 `enableDefensive` 与 authorizer。
 - **MySQL（8.4 / 9.7）**：DDL 会自动提交，每一步记断点并在崩溃重跑时结合 `information_schema` 与幂等 errno 探测跳过已提交单步；`ALGORITHM=INSTANT / INPLACE / COPY` 渐进试跑风险；多环境按主次版本分组验证（9.0+ `VECTOR` 检查）。
-- **MSSQL（2019 / 2022 / 2025）**：删列或改默认值前先删带名 `DEFAULT` 约束（`DF_<table>_<col>`）；改名用 `EXEC sp_rename`；独占行 `GO [count]` 切批；`CLUSTERED` 约束/索引互斥；同类型 `ALTER SEQUENCE` 绝不生成 `RESTART WITH`，有效起始值变化或跨起点收紧范围在规划期以 `PlanError` 拦截（ADR 08 第 3 节）；2025（17+）原生 `json` 与 `vector(n)` 能力检查；TLS 默认严格校验。
+- **MSSQL（2019 / 2022 / 2025）**：删列或改默认值前先删带名 `DEFAULT` 约束（`DF_<table>_<col>`）；改名用 `EXEC sp_rename`；独占行 `GO [count]` 切批；`CLUSTERED` 约束/索引互斥；修改序列绝不静默生成 `RESTART WITH` 或 `DROP + CREATE`，数据类型变化、有效起始值变化或跨起点收紧范围均在规划期以 `PlanError` 拦截（ADR 08 第 3 节）；2025（17+）原生 `json` 与 `vector(n)` 能力检查；TLS 默认严格校验。
 
 ### 4.4 影子库
 

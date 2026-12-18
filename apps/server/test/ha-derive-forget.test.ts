@@ -1,8 +1,10 @@
-// 跨副本删除项目时 OpaqueRefresher 的 forget 同步（Issue #153，真实 PG 双副本，ADR 0011 / ADR 0016）：
-// 1. 副本 A 删除项目 → 副本 B 收到 derive.forget：内存基线清掉（tracked = false）；
+// 跨副本删除项目时 OpaqueRefresher 的 forget 同步与 PG 分布式模式零本地基线缓存（Issue #153、#193，真实 PG 双副本，ADR 0011 / ADR 0016）：
+// 1. PG 分布式模式下 reset / status 只持久化与读取 branches.baseline，不保留本地 good 缓存（hasCachedBaseline = false）；
+//    副本 A 删除项目 → 副本 B 收到 derive.forget，在途 flush 立即标 forgotten 且不尝试写回 rooms.patch；
 // 2. 副本 B 正在 POST /normalize（影子库 canonicalize 中）时副本 A 删除项目：B 回 404（不回 200 verified / 422）；
 // 3. 副本 B 正在 flush 时副本 A 删除项目、随后 B 的影子库被关闭：B 返回 skipped('forgotten')（不报 shadow_unavailable）；
-// 4. 副本 B 收不到 A 的事件（总线断开）：在途 normalize 仍回 404（保存基线更新 0 行），重连后复核清掉残留的内存基线。
+// 4. 副本 B 收不到 A 的事件（总线断开）：在途 normalize 仍回 404（保存基线更新 0 行）；
+// 5. 副本 B 断线期间错过删除：LISTEN 重连后按 branches 复核在途任务并标 forgotten（不尝试写回 rooms.patch）。
 import {
   addCheck,
   addColumn,
@@ -178,13 +180,42 @@ describe.skipIf(!PG_URL)('跨副本删除项目：OpaqueRefresher.forget 同步�
     for (const f of fixtures.splice(0)) await f.close();
   });
 
-  test('1. 副本 A 删除项目后副本 B 收到 derive.forget，不再残留内存基线', async () => {
+  test('1. PG 分布式模式不缓存本地 good 基线，副本 A 删除项目后副本 B 收到 derive.forget 立即拦截在途任务', async () => {
     const f = await setup('dforget_clear');
     await f.appB.refresher.reset(f.branchId, (await f.appB.rooms.model(f.branchId)).model);
+    // Issue #193：PG 分布式模式持久化 branches.baseline 但不向本地 good 缓存写入 Model 副本
+    expect(f.appB.refresher.hasCachedBaseline(f.branchId)).toBe(false);
+    expect(f.appB.refresher.hasInFlight(f.branchId)).toBe(false);
+    expect(f.appB.refresher.tracked(f.branchId)).toBe(false);
+    const [bl] = await f.dbB.query<{ baseline: unknown }>('select baseline from branches where id = $1', [
+      f.branchId,
+    ]);
+    expect(bl?.baseline).toBeTruthy();
+
+    // 经 status 读库后同样不写入本地 good 缓存
+    await f.appB.refresher.status(f.branchId);
+    expect(f.appB.refresher.hasCachedBaseline(f.branchId)).toBe(false);
+
+    // 清掉基线以便 flush 进入影子库，验证在途任务跟踪与 derive.forget 及时拦截写回
+    await f.dbB.query('update branches set baseline = null where id = $1', [f.branchId]);
+    const g = gatedShadow();
+    f.appB.shadows.forProjectTarget = async () => ({ shadow: g.shadow, label: 'fake-shadow' });
+    const patchSpy = vi.spyOn(f.appB.rooms, 'patch');
+    const flushP = f.appB.refresher.flush(f.branchId);
+    await g.entered.promise;
+    expect(f.appB.refresher.hasCachedBaseline(f.branchId)).toBe(false);
+    expect(f.appB.refresher.hasInFlight(f.branchId)).toBe(true);
     expect(f.appB.refresher.tracked(f.branchId)).toBe(true);
+
     const arrived = f.arrivedOnB('derive.forget');
     expect((await deleteOnA(f)).status).toBe(200);
     await arrived;
+    g.result.resolve('canonical');
+    await expect(flushP).resolves.toMatchObject({ kind: 'skipped', skippedReason: 'forgotten' });
+    expect(patchSpy).not.toHaveBeenCalled();
+    await f.appB.refresher.drain();
+    expect(f.appB.refresher.hasCachedBaseline(f.branchId)).toBe(false);
+    expect(f.appB.refresher.hasInFlight(f.branchId)).toBe(false);
     expect(f.appB.refresher.tracked(f.branchId)).toBe(false);
   });
 
@@ -194,6 +225,8 @@ describe.skipIf(!PG_URL)('跨副本删除项目：OpaqueRefresher.forget 同步�
     f.appB.shadows.forProjectTarget = async () => ({ shadow: g.shadow, label: 'fake-shadow' });
     const res = call(f.appB.app, 'POST', `/api/projects/${f.pid}/normalize`, {}, f.cookie);
     await g.entered.promise;
+    expect(f.appB.refresher.hasCachedBaseline(f.branchId)).toBe(false);
+    expect(f.appB.refresher.hasInFlight(f.branchId)).toBe(true);
     const arrived = f.arrivedOnB('derive.forget');
     expect((await deleteOnA(f)).status).toBe(200);
     await arrived;
@@ -202,6 +235,8 @@ describe.skipIf(!PG_URL)('跨副本删除项目：OpaqueRefresher.forget 同步�
     const out = await res;
     expect(out.status, JSON.stringify(out.data)).toBe(404);
     await f.appB.refresher.drain();
+    expect(f.appB.refresher.hasCachedBaseline(f.branchId)).toBe(false);
+    expect(f.appB.refresher.hasInFlight(f.branchId)).toBe(false);
     expect(f.appB.refresher.tracked(f.branchId)).toBe(false);
   });
 
@@ -219,12 +254,14 @@ describe.skipIf(!PG_URL)('跨副本删除项目：OpaqueRefresher.forget 同步�
     await expect(p).resolves.toMatchObject({ kind: 'skipped', skippedReason: 'forgotten' });
     expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('规范化'), expect.anything());
     await f.appB.refresher.drain();
+    expect(f.appB.refresher.hasCachedBaseline(f.branchId)).toBe(false);
+    expect(f.appB.refresher.hasInFlight(f.branchId)).toBe(false);
     expect(f.appB.refresher.tracked(f.branchId)).toBe(false);
   });
 
-  test('4. 副本 B 收不到事件（总线断开）：在途 normalize 仍回 404；重连后复核清掉残留的内存基线', async () => {
+  test('4. 副本 B 收不到事件（总线断开）：在途 normalize 仍回 404（保存基线更新 0 行）', async () => {
     const f = await setup('dforget_missed', false);
-    // (a) 在途 normalize：事件到不了 B，保存基线更新 0 行 → 404
+    // 在途 normalize：事件到不了 B，保存基线更新 0 行 → 404
     const g = gatedShadow();
     f.appB.shadows.forProjectTarget = async () => ({ shadow: g.shadow, label: 'fake-shadow' });
     const res = call(f.appB.app, 'POST', `/api/projects/${f.pid}/normalize`, {}, f.cookie);
@@ -234,24 +271,45 @@ describe.skipIf(!PG_URL)('跨副本删除项目：OpaqueRefresher.forget 同步�
     const out = await res;
     expect(out.status, JSON.stringify(out.data)).toBe(404);
     await f.appB.refresher.drain();
+    expect(f.appB.refresher.hasCachedBaseline(f.branchId)).toBe(false);
+    expect(f.appB.refresher.hasInFlight(f.branchId)).toBe(false);
     expect(f.appB.refresher.tracked(f.branchId)).toBe(false);
   });
 
-  test('5. 副本 B 断线期间错过删除：LISTEN 重连后按 branches 复核，清掉已删分支的内存基线', async () => {
+  test('5. 副本 B 断线期间错过删除：LISTEN 重连后按 branches 复核在途任务并标 forgotten', async () => {
     const f = await setup('dforget_reconn', false);
-    await f.appB.refresher.reset(f.branchId, (await f.appB.rooms.model(f.branchId)).model);
-    expect((await deleteOnA(f)).status).toBe(200);
-    // B 收不到 A 的事件：仍残留内存基线
+    const g = gatedShadow();
+    f.appB.shadows.forProjectTarget = async () => ({ shadow: g.shadow, label: 'fake-shadow' });
+    const patchSpy = vi.spyOn(f.appB.rooms, 'patch');
+    const flushP = f.appB.refresher.flush(f.branchId);
+    await g.entered.promise;
+    expect(f.appB.refresher.hasCachedBaseline(f.branchId)).toBe(false);
+    expect(f.appB.refresher.hasInFlight(f.branchId)).toBe(true);
     expect(f.appB.refresher.tracked(f.branchId)).toBe(true);
+
+    // 副本 A 删除项目；B 订阅不同通道收不到 derive.forget
+    expect((await deleteOnA(f)).status).toBe(200);
+
     const reconnected = deferred();
     f.appB.bus.onReconnect(() => reconnected.resolve());
-    // 强杀 B 的 LISTEN 连接，触发 postgres.js 自动重连与 bus.onReconnect
+    // 强杀 B 的 LISTEN 连接，触发 postgres.js 自动重连与 bus.onReconnect → revalidate()
     await f.dbA.query(
       `select pg_terminate_backend(pid) from pg_stat_activity
         where datname = current_database() and pid <> pg_backend_pid() and query ilike $1`,
       [`listen%${f.channelB}%`],
     );
     await reconnected.promise;
-    await vi.waitFor(() => expect(f.appB.refresher.tracked(f.branchId)).toBe(false), { timeout: 10_000 });
+    // revalidate() 是异步查询 branches 后打 forgotten 标记，等其落位后再放行 canonicalize
+    const forgotten = (f.appB.refresher as unknown as { forgotten: Set<string> }).forgotten;
+    await vi.waitFor(() => expect(forgotten.has(f.branchId)).toBe(true), { timeout: 10_000 });
+
+    g.result.resolve('canonical');
+    await expect(flushP).resolves.toMatchObject({ kind: 'skipped', skippedReason: 'forgotten' });
+    // 重连复核已在 canonicalize 返回前打上 forgotten，因此完全不尝试 rooms.patch
+    expect(patchSpy).not.toHaveBeenCalled();
+    await f.appB.refresher.drain();
+    expect(f.appB.refresher.hasCachedBaseline(f.branchId)).toBe(false);
+    expect(f.appB.refresher.hasInFlight(f.branchId)).toBe(false);
+    expect(f.appB.refresher.tracked(f.branchId)).toBe(false);
   });
 });
