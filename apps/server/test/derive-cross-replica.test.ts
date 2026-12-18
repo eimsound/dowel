@@ -693,3 +693,125 @@ describe('reset / runWithReset 不清 forgotten 标记（Issue #153 评论）', 
     expect(r.tracked(BRANCH)).toBe(false);
   });
 });
+
+describe('PG 分布式模式跳过本地 good 缓存（Issue #193）', () => {
+  test('ha.isDistributed === true 时全路径不向本地 good 写入 Model 副本，同时保持 branches.baseline 持久化与在途跟踪', async () => {
+    const g = gatedCanon();
+    const { refB, db, live, shadowB, busB, deleteOnA } = cluster({ distributedB: true });
+    let loadCalls = 0;
+    const origLoad = db.store.load;
+    db.store.load = async (b: string) => {
+      loadCalls++;
+      return origLoad(b);
+    };
+    const goodMap = (refB as unknown as { good: Map<string, Model> }).good;
+
+    // 1. reset：写入平台库 branches.baseline，但不写本地 good
+    await refB.reset(BRANCH, base());
+    expect(db.baselines.has(BRANCH)).toBe(true);
+    expect(refB.hasCachedBaseline(BRANCH)).toBe(false);
+    expect(refB.hasInFlight(BRANCH)).toBe(false);
+    expect(refB.tracked(BRANCH)).toBe(false);
+    expect(goodMap.size).toBe(0);
+
+    // 2. status & pendingIn：每次读库、不写本地 good
+    await refB.status(BRANCH);
+    await refB.pendingIn(BRANCH, live.m);
+    expect(loadCalls).toBe(2);
+    expect(refB.hasCachedBaseline(BRANCH)).toBe(false);
+    expect(goodMap.size).toBe(0);
+
+    // 3. runWithReset（onlyIfClean: true & false）：读写库、不写本地 good
+    await refB.runWithReset(BRANCH, live.m, async () => {}, { onlyIfClean: true });
+    expect(loadCalls).toBe(3);
+    expect(goodMap.size).toBe(0);
+    const cleanModel = base();
+    await refB.runWithReset(BRANCH, cleanModel, async () => {});
+    expect(db.baselines.get(BRANCH)).toEqual(cleanModel);
+    expect(goodMap.size).toBe(0);
+
+    // 4. flush：规范化并持久化 branches.baseline，不写本地 good
+    const out = await refB.flush(BRANCH);
+    expect(out.kind).toBe('normalized');
+    expect(db.baselines.get(BRANCH)).toEqual(out.model);
+    expect(refB.hasCachedBaseline(BRANCH)).toBe(false);
+    expect(refB.hasInFlight(BRANCH)).toBe(false);
+    expect(refB.tracked(BRANCH)).toBe(false);
+    expect(goodMap.size).toBe(0);
+
+    // 5. normalize：校验/写回并持久化 branches.baseline，不写本地 good
+    runMutator(live.m, 'addCheck', { id: 'k2', table: 't', expr: 'total < 100' });
+    const norm = await refB.normalize(BRANCH, { shadow: shadowB, label: 's' });
+    expect(norm.outcome).toBe('normalized');
+    expect(db.baselines.get(BRANCH)).toEqual(live.m);
+    expect(refB.hasCachedBaseline(BRANCH)).toBe(false);
+    expect(goodMap.size).toBe(0);
+
+    // 6. 在途任务期间：hasInFlight / tracked 为 true，hasCachedBaseline 为 false；derive.forget 仍准确拦截回写
+    const c2 = cluster({ distributedB: true, canon: g.canon });
+    const goodMap2 = (c2.refB as unknown as { good: Map<string, Model> }).good;
+    const p = c2.refB.flush(BRANCH);
+    await g.entered.promise;
+    expect(c2.refB.hasInFlight(BRANCH)).toBe(true);
+    expect(c2.refB.hasCachedBaseline(BRANCH)).toBe(false);
+    expect(c2.refB.tracked(BRANCH)).toBe(true);
+    expect(goodMap2.size).toBe(0);
+    await c2.deleteOnA();
+    c2.busB.deliverAll();
+    g.result.resolve(ONE);
+    await expect(p).resolves.toMatchObject({ kind: 'skipped', skippedReason: 'forgotten' });
+    await c2.refB.drain();
+    expect(c2.refB.hasInFlight(BRANCH)).toBe(false);
+    expect(c2.refB.hasCachedBaseline(BRANCH)).toBe(false);
+    expect(c2.refB.tracked(BRANCH)).toBe(false);
+    expect(goodMap2.size).toBe(0);
+
+    // 7. 断线重连（onReconnect）：在途任务仍按 branches 复核打 forgotten
+    const g3 = gatedCanon();
+    const c3 = cluster({ distributedB: true, canon: g3.canon });
+    c3.db.store.save = async () => {}; // 仅靠重连复核打 forgotten
+    const p3 = c3.refB.flush(BRANCH);
+    await g3.entered.promise;
+    await c3.deleteOnA();
+    c3.busB.dropAll();
+    await c3.busB.reconnect();
+    expect(c3.db.existingCalls()).toBe(1);
+    g3.result.resolve(ONE);
+    await expect(p3).resolves.toMatchObject({ kind: 'skipped', skippedReason: 'forgotten' });
+    await c3.refB.drain();
+    expect(c3.refB.tracked(BRANCH)).toBe(false);
+    // 确认首个夹具清理路径无副作用
+    await deleteOnA();
+    busB.deliverAll();
+    expect(goodMap.size).toBe(0);
+  });
+
+  test('单机模式（!ha?.isDistributed）保持本地 good 缓存行为不变：零重复读库，forget 清理缓存', async () => {
+    const { refB, db, live } = cluster({ distributedB: false });
+    let loadCalls = 0;
+    const origLoad = db.store.load;
+    db.store.load = async (b: string) => {
+      loadCalls++;
+      return origLoad(b);
+    };
+
+    // 首次 status 读库并写入本地缓存
+    await refB.status(BRANCH);
+    expect(loadCalls).toBe(1);
+    expect(refB.hasCachedBaseline(BRANCH)).toBe(true);
+    expect(refB.hasInFlight(BRANCH)).toBe(false);
+    expect(refB.tracked(BRANCH)).toBe(true);
+
+    // 后续 status / pendingIn / flush 命中本地缓存，零重复读库
+    await refB.status(BRANCH);
+    await refB.pendingIn(BRANCH, live.m);
+    await refB.flush(BRANCH);
+    expect(loadCalls).toBe(1);
+    expect(refB.hasCachedBaseline(BRANCH)).toBe(true);
+
+    // forget 立即清掉本地缓存
+    refB.forget(BRANCH);
+    expect(refB.hasCachedBaseline(BRANCH)).toBe(false);
+    expect(refB.tracked(BRANCH)).toBe(false);
+  });
+});

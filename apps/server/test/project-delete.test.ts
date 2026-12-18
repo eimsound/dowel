@@ -169,11 +169,22 @@ describe.each([
     await new Promise((r) => ws.once('open', r));
     await until(() => app.rooms.has(branch!.id));
 
-    // 内存里的三份缓存先都有东西：房间已加载、影子库连接（这里用 forget 的调用作为证据）、
-    // 派生刷新的内存基线（按需规范化后没有后台定时器，ADR 0016）
+    // 内存里的缓存先都有东西：房间已加载、影子库连接（这里用 forget 的调用作为证据）；
+    // 派生刷新单机模式（SQLite）保留本地 good 基线缓存，PG 分布式模式只持久化 branches.baseline、不占本地堆内存（Issue #193）
     const forgetShadow = vi.spyOn(app.shadows, 'forget');
     await app.refresher.reset(branch!.id, (await app.rooms.model(branch!.id)).model);
-    expect(app.refresher.tracked(branch!.id)).toBe(true);
+    if (platform === 'sqlite') {
+      expect(app.refresher.hasCachedBaseline(branch!.id)).toBe(true);
+      expect(app.refresher.tracked(branch!.id)).toBe(true);
+    } else {
+      expect(app.refresher.hasCachedBaseline(branch!.id)).toBe(false);
+      expect(app.refresher.hasInFlight(branch!.id)).toBe(false);
+      expect(app.refresher.tracked(branch!.id)).toBe(false);
+      const [bl] = await db.query<{ baseline: unknown }>('select baseline from branches where id = $1', [
+        branch!.id,
+      ]);
+      expect(bl?.baseline).toBeTruthy();
+    }
     const published = vi.spyOn(app.bus, 'publish');
 
     const res = await call(adminCookie, 'DELETE', `/api/projects/${pid}`, { confirm: slug });
@@ -197,6 +208,8 @@ describe.each([
     expect(app.rooms.has(branch!.id)).toBe(false);
     expect(forgetShadow).toHaveBeenCalledWith(envId);
     expect(app.shadows.has(envId)).toBe(false);
+    expect(app.refresher.hasCachedBaseline(branch!.id)).toBe(false);
+    expect(app.refresher.hasInFlight(branch!.id)).toBe(false);
     expect(app.refresher.tracked(branch!.id)).toBe(false);
     forgetShadow.mockRestore();
 
