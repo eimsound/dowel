@@ -502,6 +502,10 @@ const matrix: Record<string, Spec> = {
     access: { kind: 'project', min: 'viewer', statuses: [200] },
     path: (ctx) => `${P()}/versions/${ctx.versionId}`,
   },
+  'GET /api/projects/:pid/versions/:vid/model': {
+    access: { kind: 'project', min: 'viewer', statuses: [200] },
+    path: (ctx) => `${P()}/versions/${ctx.versionId}/model`,
+  },
   // 编辑冻结脚本、重新验证：沿用发布的权限（编辑者）
   'PATCH /api/projects/:pid/versions/:vid/steps': {
     access: { kind: 'project', min: 'editor', statuses: [400] },

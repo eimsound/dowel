@@ -1033,6 +1033,7 @@ const PRIMITIVE_MUTATOR_DESCRIPTION =
 const PRIMITIVE_MUTATOR_DESCRIPTIONS: Readonly<Record<string, string>> = {
   addColumn: `${PRIMITIVE_MUTATOR_DESCRIPTION} ${PG_SERIAL_TYPE_NOTE} ${SQLITE_COLUMN_TYPE_NOTE}`,
   setColumnType: `${PRIMITIVE_MUTATOR_DESCRIPTION} ${PG_SERIAL_TYPE_NOTE} ${SQLITE_COLUMN_TYPE_NOTE}`,
+  updateSequence: `${PRIMITIVE_MUTATOR_DESCRIPTION} Partial update of sequence options (type, increment, min, max, start, cache, cycle); validates bounds and cache rules per dialect (PostgreSQL / SQL Server).`,
 };
 
 /**

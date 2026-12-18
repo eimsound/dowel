@@ -11,6 +11,7 @@ import type {
   VersionCreated,
   VersionDetail,
   VersionInfo,
+  VersionModel,
   VersionRetireResult,
   VersionUnretireResult,
 } from '@dowel/api';
@@ -1505,6 +1506,69 @@ describe.each([
       const ids = (r2.data as unknown as PublishedTables).tableIds;
       expect(ids).toContain(t1Id);
       expect(ids).toContain(t2Id);
+    },
+  );
+
+  test.skipIf(skip)(
+    'GET /versions/:vid/model 返回指定版本的不可变冻结模型，并对不存在/跨项目/无权限请求返回 404/403',
+    async () => {
+      const pid = await newProject('ver-model');
+      const otherPid = await newProject('ver-model-other');
+
+      let t1Id = '';
+      await editModel(created.rooms, db, pid, (m) => {
+        const pub = all(m, 'schema').find((s) => s.name === 'public')!;
+        t1Id = createTable(m, pub.id, 'orders');
+        addColumn(m, t1Id, { name: 'id', type: 'integer', notNull: true });
+      });
+      const pubV1 = await publish(pid, 'v1');
+      expect(pubV1.status).toBe(201);
+      const v1 = pubV1.data as unknown as VersionCreated;
+
+      // 继续修改工作副本并发布 v2，确保 v1 的 /model 保持冻结不变
+      await editModel(created.rooms, db, pid, (m) => {
+        addColumn(m, t1Id, { name: 'extra', type: 'text' });
+      });
+      const pubV2 = await publish(pid, 'v2');
+      expect(pubV2.status).toBe(201);
+      const v2 = pubV2.data as unknown as VersionCreated;
+
+      // viewer 可读 v1 / v2 各自冻结的模型
+      const m1Res = await call('GET', `/api/projects/${pid}/versions/${v1.id}/model`, undefined, viewer);
+      expect(m1Res.status).toBe(200);
+      const m1 = m1Res.data as unknown as VersionModel<Model>;
+      expect(m1.id).toBe(v1.id);
+      expect(m1.model.objects[t1Id]?.kind).toBe('table');
+      expect(all(m1.model, 'column').map((c) => c.name)).toEqual(['id']);
+
+      const m2Res = await call('GET', `/api/projects/${pid}/versions/${v2.id}/model`, undefined, viewer);
+      expect(m2Res.status).toBe(200);
+      const m2 = m2Res.data as unknown as VersionModel<Model>;
+      expect(m2.id).toBe(v2.id);
+      expect(
+        all(m2.model, 'column')
+          .map((c) => c.name)
+          .sort(),
+      ).toEqual(['extra', 'id']);
+
+      // 不存在的版本与跨项目版本 ID 均返回 404
+      expect(
+        (await call('GET', `/api/projects/${pid}/versions/missing-ver/model`, undefined, viewer)).status,
+      ).toBe(404);
+      expect(
+        (await call('GET', `/api/projects/${otherPid}/versions/${v1.id}/model`, undefined, viewer)).status,
+      ).toBe(404);
+
+      // 非项目成员（无 project.read 权限，按 G4 隐藏项目存在性）返回 404；未登录返回 401
+      const outsiderName = `outsider-${newId().slice(0, 8)}`;
+      await makeUser(db, outsiderName, { name: '非成员' });
+      const outsiderCookie = await login(outsiderName);
+      expect(
+        (await call('GET', `/api/projects/${pid}/versions/${v1.id}/model`, undefined, outsiderCookie)).status,
+      ).toBe(404);
+      expect((await call('GET', `/api/projects/${pid}/versions/${v1.id}/model`, undefined, '')).status).toBe(
+        401,
+      );
     },
   );
 
