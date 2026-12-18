@@ -37,7 +37,8 @@ export const startMysql = async (): Promise<{ url: string; stop: () => Promise<v
     .withRootPassword('dowel-root-secret')
     .start();
 
-  const url = `mysql://root:${encodeURIComponent(container.getRootPassword())}@${container.getHost()}:${container.getPort()}/mysql`;
+  // 临时本地非 TLS 测试容器：mysql2 3.26+ 默认禁止非 TLS 通道自动拉取 RSA 公钥，这里显式放行测试连接。
+  const url = `mysql://root:${encodeURIComponent(container.getRootPassword())}@${container.getHost()}:${container.getPort()}/mysql?allowPublicKeyRetrieval=true`;
   return {
     url,
     stop: async () => {

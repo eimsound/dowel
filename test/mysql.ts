@@ -43,6 +43,13 @@ export const mysqlDbUrl = (adminUrl: string, dbName: string): string => {
 export const connectMysqlPool = (url: string) => {
   const u = new URL(url);
   const host = u.hostname.startsWith('[') && u.hostname.endsWith(']') ? u.hostname.slice(1, -1) : u.hostname;
+  let allowPublicKeyRetrieval = true;
+  for (const [key, value] of u.searchParams.entries()) {
+    if (key.toLowerCase() === 'allowpublickeyretrieval') {
+      const normalized = value.trim().toLowerCase();
+      allowPublicKeyRetrieval = normalized === 'true' || normalized === '1';
+    }
+  }
   const pool = createPool({
     ...MYSQL_POOL_DEFAULTS,
     host,
@@ -51,6 +58,7 @@ export const connectMysqlPool = (url: string) => {
     password: decodeURIComponent(u.password),
     database: decodeURIComponent(u.pathname.replace(/^\/+/, '')) || undefined,
     connectionLimit: 4,
+    allowPublicKeyRetrieval,
   });
   return { db: fromMysql2(pool), pool, close: () => pool.end() };
 };

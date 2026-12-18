@@ -14,10 +14,10 @@
   "dependencies": {
     "@dowel/core": "workspace:*",
     "fractional-indexing": "^4.0.0",
-    "mssql": "12.7.14",
-    "mysql2": "^3.24.6"
+    "mssql": "12.8.4",
+    "mysql2": "^3.26.6"
   },
   "devDependencies": {
-    "@types/mssql": "^12.3.0"
+    "@types/mssql": "^12.3.2"
   }
 }

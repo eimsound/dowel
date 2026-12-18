@@ -121,6 +121,26 @@ const parseTlsFromParams = (params: URLSearchParams): PoolOptions['ssl'] => {
   return undefined;
 };
 
+const parseAllowPublicKeyRetrieval = (params: URLSearchParams): boolean | undefined => {
+  let raw: string | null = null;
+  for (const [key, value] of params.entries()) {
+    if (key.toLowerCase() !== 'allowpublickeyretrieval') continue;
+    if (raw !== null) {
+      throw new HTTPException(422, {
+        message: 'MySQL 连接串里不能重复指定 allowPublicKeyRetrieval 参数',
+      });
+    }
+    raw = value;
+  }
+  if (raw === null) return undefined;
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === 'true' || normalized === '1') return true;
+  if (normalized === 'false' || normalized === '0') return false;
+  throw new HTTPException(422, {
+    message: `不支持的 MySQL allowPublicKeyRetrieval 参数：${raw}（允许 true、false、1、0）`,
+  });
+};
+
 /** 解析 mysql:// 连接串为安全的 mysql2 PoolOptions（拒绝 socketPath、强制 multipleStatements: false、兼容 IPv6） */
 export const parseMysqlUrl = (url: string, connectTimeoutSec = 10): PoolOptions => {
   let u: URL;
@@ -149,6 +169,7 @@ export const parseMysqlUrl = (url: string, connectTimeoutSec = 10): PoolOptions 
     throw new HTTPException(422, { message: 'MySQL 连接串端口号不合法' });
   }
   const ssl = parseTlsFromParams(u.searchParams);
+  const allowPublicKeyRetrieval = parseAllowPublicKeyRetrieval(u.searchParams);
 
   return {
     ...MYSQL_POOL_DEFAULTS,
@@ -161,6 +182,7 @@ export const parseMysqlUrl = (url: string, connectTimeoutSec = 10): PoolOptions 
     connectionLimit: 2,
     waitForConnections: true,
     ...(ssl ? { ssl } : {}),
+    ...(allowPublicKeyRetrieval !== undefined ? { allowPublicKeyRetrieval } : {}),
   };
 };
 
@@ -265,7 +287,7 @@ const isMysqlInfraFailure = (e: unknown): boolean => {
   const code = mysqlCode(e);
   if (
     code !== null &&
-    /^(PROTOCOL_|ECONN|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EPIPE|HANDSHAKE_|ER_CON_COUNT_ERROR|ER_SERVER_SHUTDOWN)/.test(
+    /^(PROTOCOL_|ECONN|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EPIPE|HANDSHAKE_|PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED|ER_CON_COUNT_ERROR|ER_SERVER_SHUTDOWN)/.test(
       code,
     )
   ) {
@@ -741,7 +763,7 @@ export const mysqlTargetDriver: TargetDriver = {
     if (
       (errno !== null && CONNECT_ERRNOS.has(errno)) ||
       (code !== null &&
-        /^(ECONN|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|PROTOCOL_|HANDSHAKE_|ER_ACCESS_DENIED|ER_BAD_DB|ER_DBACCESS_DENIED)/.test(
+        /^(ECONN|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|PROTOCOL_|HANDSHAKE_|PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED|ER_ACCESS_DENIED|ER_BAD_DB|ER_DBACCESS_DENIED)/.test(
           code,
         ))
     ) {
