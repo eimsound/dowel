@@ -92,6 +92,17 @@ describe.skipIf(!PG_URL)('导入 → 重建 往返一致', () => {
     `);
   });
 
+  test('复合类型字段（pg_class.typrelid）与域 CHECK 约束（pg_constraint）依赖读回完整', async () => {
+    const { s1 } = await roundtrip(`
+      create domain d as int;
+      create type ct as (a d);
+      create function base(a int) returns int language sql immutable as 'select a';
+      create domain d_fn as int check (public.base(value) > 0);
+    `);
+    expect(s1.opaques['type:public.ct']?.deps).toContain('opaque:domain:public.d');
+    expect(s1.opaques['domain:public.d_fn']?.deps).toContain('opaque:function:public.base(integer)');
+  });
+
   test('PG normalizeType 与真实 PG format_type 读回一致', async () => {
     await resetShadow(db());
     await db().exec('CREATE SCHEMA public');

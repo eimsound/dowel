@@ -26,12 +26,17 @@ import {
   type Schema,
 } from '../src/index.ts';
 import {
+  canonicalPgRoutineName,
   columnRefs,
   qualifiedRefs,
   type QualifiedRemap,
+  type QualifiedTypeRemap,
+  remapOpaqueEnumTypeRefs,
+  remapOpaqueObjectEnumRefs,
   remapQualifiedInExpr,
   renameInExpr,
   renameQualifiedInExpr,
+  splitRoutineName,
   tokenize,
 } from '../src/pg/expr.ts';
 
@@ -690,5 +695,179 @@ describe('PG 表达式词法分析：`OPERATOR(schema.op)` 限定运算符', () 
     expect(s).toContain(
       `CREATE INDEX items_name_idx ON public.items USING btree (name) WHERE name OPERATOR(ext . <->) 'xyz'::text`,
     );
+  });
+});
+
+describe('PG 例程规范身份签名 canonicalPgRoutineName（#191）', () => {
+  test('剥离参数名、默认值与 OUT 参数，保留输入参数类型顺序与重载区分度', () => {
+    expect(canonicalPgRoutineName('f(a integer)')).toBe('f(integer)');
+    expect(canonicalPgRoutineName('f(b integer)')).toBe('f(integer)');
+    expect(canonicalPgRoutineName('f(integer)')).toBe('f(integer)');
+    expect(canonicalPgRoutineName("f(a integer DEFAULT 5, b text = 'x, y)')")).toBe('f(integer, text)');
+    expect(canonicalPgRoutineName('f(IN a int, INOUT b text, OUT c boolean, VARIADIC d int[])')).toBe(
+      'f(integer, text, integer[])',
+    );
+    expect(canonicalPgRoutineName('p(IN a integer, OUT b text, INOUT c numeric)')).toBe(
+      'p(integer, numeric)',
+    );
+    expect(canonicalPgRoutineName('f(a IN integer, b OUT text, c INOUT numeric)')).toBe(
+      'f(integer, numeric)',
+    );
+    expect(canonicalPgRoutineName('f(OUT a integer, OUT b text)')).toBe('f()');
+    expect(canonicalPgRoutineName('f()')).toBe('f()');
+    expect(canonicalPgRoutineName('my_agg(*)')).toBe('my_agg()');
+    // 重载函数保持独立签名
+    expect(
+      new Set([
+        canonicalPgRoutineName('f(a integer)'),
+        canonicalPgRoutineName('f(a text)'),
+        canonicalPgRoutineName('f(a integer, b text)'),
+      ]).size,
+    ).toBe(3);
+  });
+
+  test('正确区分多词 SQL 类型、带引号参数名/类型名、类型别名、数组与修饰符', () => {
+    expect(
+      canonicalPgRoutineName(
+        'f(double precision, timestamp with time zone, character varying, public.mood[])',
+      ),
+    ).toBe('f(double precision, timestamp with time zone, character varying, public.mood[])');
+    expect(
+      canonicalPgRoutineName('f("select" double precision, "My Param" timestamp with time zone[])'),
+    ).toBe('f(double precision, timestamp with time zone[])');
+    expect(
+      canonicalPgRoutineName('f(time integer, double bigint, character text, bit boolean, interval text)'),
+    ).toBe('f(integer, bigint, text, boolean, text)');
+    expect(
+      canonicalPgRoutineName('f(a int, b varchar(20), c timestamptz, d char(5), e int[][], f text ARRAY)'),
+    ).toBe('f(integer, character varying, timestamp with time zone, character, integer[], text[])');
+    expect(canonicalPgRoutineName('f("My Schema"."My Type"[], a "My Schema"."Other")')).toBe(
+      'f("My Schema"."My Type"[], "My Schema"."Other")',
+    );
+    expect(splitRoutineName('my(fn)(a integer, b text)')).toEqual(['my(fn)', '(a integer, b text)']);
+    expect(canonicalPgRoutineName('my(fn)(a integer, b text)')).toBe('my(fn)(integer, text)');
+    // 双引号类型名内部包含 `(数字)` 时绝不误删，保持不同类型名签名区分度
+    expect(canonicalPgRoutineName('f("t(1)")')).toBe('f("t(1)")');
+    expect(canonicalPgRoutineName('f("t(2)")')).toBe('f("t(2)")');
+    expect(canonicalPgRoutineName('f("t(1)")')).not.toBe(canonicalPgRoutineName('f("t(2)")'));
+    expect(canonicalPgRoutineName('f(a "s(1)"."t(2)"[], b "a""(1)b")')).toBe('f("s(1)"."t(2)"[], "a""(1)b")');
+  });
+});
+
+describe('PG 不透明对象类型位置枚举改写 remapOpaqueEnumTypeRefs', () => {
+  const mkTypes = (entries: [string, string, string, string][]): QualifiedTypeRemap => {
+    const map = new Map<string, Map<string, { schema: string; name: string }>>();
+    for (const [fs, fn, ts, tn] of entries) {
+      let inner = map.get(fs);
+      if (!inner) map.set(fs, (inner = new Map()));
+      inner.set(fn, { schema: ts, name: tn });
+    }
+    return map;
+  };
+
+  test('仅改写 :: 与 CAST(... AS ...) 类型位置，绝不误改同名列引用、表名或函数调用', () => {
+    const types = mkTypes([['orders', 'status', 'orders', 'order_status']]);
+    const viewSql =
+      "CREATE VIEW public.v AS SELECT orders.status, c.n, 'a'::orders.status AS s1, " +
+      "CAST(orders.status AS text) AS s2, CAST('b' AS orders.status[]) AS s3, " +
+      'CAST(CAST(orders.status AS text) AS orders.status) AS s4, orders.status(1) AS fn ' +
+      'FROM orders.orders JOIN orders.c ON orders.c.id = orders.orders.id';
+    expect(remapOpaqueEnumTypeRefs(viewSql, types)).toBe(
+      "CREATE VIEW public.v AS SELECT orders.status, c.n, 'a'::orders.order_status AS s1, " +
+        "CAST(orders.status AS text) AS s2, CAST('b' AS orders.order_status[]) AS s3, " +
+        'CAST(CAST(orders.status AS text) AS orders.order_status) AS s4, orders.status(1) AS fn ' +
+        'FROM orders.orders JOIN orders.c ON orders.c.id = orders.orders.id',
+    );
+
+    // schema 改名场景：orders.status 映射到 sales.status，但表别名 orders.status 不受影响
+    const schemaTypes = mkTypes([['orders', 'status', 'sales', 'status']]);
+    expect(
+      remapOpaqueEnumTypeRefs(
+        "CREATE VIEW public.v AS SELECT orders.status, 'a'::orders.status AS s FROM orders.orders",
+        schemaTypes,
+      ),
+    ).toBe("CREATE VIEW public.v AS SELECT orders.status, 'a'::sales.status AS s FROM orders.orders");
+  });
+
+  test('例程（函数 / 过程 / 聚合）仅改写参数类型、RETURNS、STYPE，绝不误改同名例程自身名与函数调用', () => {
+    const types = mkTypes([['public', 'mood', 'public', 'feeling']]);
+
+    // 1) 与枚举同名的普通函数：DDL 与 DROP 均完全不变
+    const sameNameFn = {
+      objType: 'function',
+      name: 'mood(integer)',
+      ddl: [
+        "CREATE OR REPLACE FUNCTION public.mood(x integer) RETURNS integer LANGUAGE sql AS 'select x'",
+        "COMMENT ON FUNCTION public.mood(x integer) IS 'same name'",
+      ],
+      drop: 'DROP FUNCTION public.mood(x integer)',
+    };
+    expect(remapOpaqueObjectEnumRefs(sameNameFn, types)).toBe(sameNameFn);
+
+    // 2) 与枚举同名且参数/返回值/默认值使用该枚举的函数：自身名保留 public.mood，类型位置全部改为 public.feeling
+    const enumFn = {
+      objType: 'function',
+      name: 'mood(public.mood, public.mood[])',
+      ddl: [
+        "CREATE OR REPLACE FUNCTION public.mood(x public.mood DEFAULT 'ok'::public.mood, y public.mood[]) RETURNS SETOF public.mood LANGUAGE sql BEGIN ATOMIC SELECT public.mood(1), 'ok'::public.mood; END",
+        "COMMENT ON FUNCTION public.mood(x public.mood, y public.mood[]) IS 'fn'",
+      ],
+      drop: 'DROP FUNCTION public.mood(x public.mood, y public.mood[])',
+    };
+    expect(remapOpaqueObjectEnumRefs(enumFn, types)).toEqual({
+      objType: 'function',
+      name: 'mood(public.feeling, public.feeling[])',
+      ddl: [
+        "CREATE OR REPLACE FUNCTION public.mood(x public.feeling DEFAULT 'ok'::public.feeling, y public.feeling[]) RETURNS SETOF public.feeling LANGUAGE sql BEGIN ATOMIC SELECT public.mood(1), 'ok'::public.feeling; END",
+        "COMMENT ON FUNCTION public.mood(x public.feeling, y public.feeling[]) IS 'fn'",
+      ],
+      drop: 'DROP FUNCTION public.mood(x public.feeling, y public.feeling[])',
+    });
+
+    // 3) RETURNS TABLE / PROCEDURE (IN/OUT/INOUT) / AGGREGATE (SFUNC 不改、STYPE 改)
+    expect(
+      remapOpaqueEnumTypeRefs(
+        "CREATE OR REPLACE FUNCTION public.mood(IN a public.mood, OUT mood public.mood) RETURNS TABLE(mood public.mood, arr public.mood[]) LANGUAGE sql AS 'select a, a'",
+        types,
+      ),
+    ).toBe(
+      "CREATE OR REPLACE FUNCTION public.mood(IN a public.feeling, OUT mood public.feeling) RETURNS TABLE(mood public.feeling, arr public.feeling[]) LANGUAGE sql AS 'select a, a'",
+    );
+    expect(
+      remapOpaqueEnumTypeRefs(
+        'CREATE OR REPLACE PROCEDURE public.mood(IN a public.mood, OUT b public.mood, INOUT c public.mood) LANGUAGE plpgsql AS $$BEGIN END$$',
+        types,
+      ),
+    ).toBe(
+      'CREATE OR REPLACE PROCEDURE public.mood(IN a public.feeling, OUT b public.feeling, INOUT c public.feeling) LANGUAGE plpgsql AS $$BEGIN END$$',
+    );
+    expect(
+      remapOpaqueEnumTypeRefs(
+        'CREATE OR REPLACE AGGREGATE public.mood(public.mood) (SFUNC = public.mood, STYPE = public.mood, FINALFUNC = public.mood)',
+        types,
+      ),
+    ).toBe(
+      'CREATE OR REPLACE AGGREGATE public.mood(public.feeling) (SFUNC = public.mood, STYPE = public.feeling, FINALFUNC = public.mood)',
+    );
+  });
+
+  test('域基类型、复合类型字段类型与枚举对调/轮换一趟改写', () => {
+    const swap = mkTypes([
+      ['public', 'a', 'public', 'b'],
+      ['public', 'b', 'public', 'a'],
+    ]);
+    expect(
+      remapOpaqueEnumTypeRefs(
+        "CREATE DOMAIN public.d AS public.a DEFAULT 'ok'::public.b CONSTRAINT ck CHECK (VALUE <> 'x'::public.a)",
+        swap,
+      ),
+    ).toBe(
+      "CREATE DOMAIN public.d AS public.b DEFAULT 'ok'::public.a CONSTRAINT ck CHECK (VALUE <> 'x'::public.b)",
+    );
+    expect(remapOpaqueEnumTypeRefs('DROP DOMAIN public.a', swap)).toBe('DROP DOMAIN public.a');
+    expect(remapOpaqueEnumTypeRefs('CREATE TYPE public.ct AS (a public.a, b public.b[])', swap)).toBe(
+      'CREATE TYPE public.ct AS (a public.b, b public.a[])',
+    );
+    expect(remapOpaqueEnumTypeRefs('DROP TYPE public.a', swap)).toBe('DROP TYPE public.a');
   });
 });

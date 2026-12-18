@@ -36,6 +36,13 @@ export * from './mysql/types.ts';
 export * from './mysql/versioning.ts';
 export * from './pg/capabilities.ts';
 export { PG_CAPABILITIES, pgDialect } from './pg/dialect.ts';
+export {
+  canonicalPgRoutineName,
+  type QualifiedTypeRemap,
+  remapOpaqueEnumTypeRefs,
+  remapOpaqueObjectEnumRefs,
+  splitRoutineName,
+} from './pg/expr.ts';
 export * from './pg/naming.ts';
 export { INSTANCE_LEVEL_DESCRIPTION, stripPgSql } from './pg/nontx.ts';
 export * from './pg/partition.ts';
