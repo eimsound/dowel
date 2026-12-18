@@ -72,7 +72,7 @@ const newInstance = async (name: string): Promise<Inst> => {
     connectionLimiter: new KeyedLimiter({ limit: 10_000, windowMs: 60_000 }),
   });
   await makeUser(db, 'admin', { name: '管理员', role: 'admin' });
-  const paUser = await makeUser(db, 'pa', { name: '项目管理员' });
+  await makeUser(db, 'pa', { name: '项目管理员' });
   const inst = { name, db, created } as Inst;
   inst.call = async (method, path, json, cookie = inst.admin) => {
     const headers: Record<string, string> = {};
@@ -113,7 +113,6 @@ const newInstance = async (name: string): Promise<Inst> => {
   inst.groupId = g.data.id as string;
   // 项目管理员要能在这个组建项目
   await inst.call('POST', '/api/groups/g/members', { username: 'pa' });
-  void paUser;
   inst.instanceId = (await readSettings(db)).instanceId;
   instances.push(inst);
   return inst;

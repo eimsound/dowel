@@ -1871,15 +1871,13 @@ export const addIndex = (
 /** 删约束或索引；删主键、唯一约束、唯一索引时，依赖它的外键一并删除 */
 export const dropKey = (m: Model, id: string) => {
   const o = get(m, id);
-  if (
-    !(
-      o.kind === 'primaryKey' ||
-      o.kind === 'unique' ||
-      o.kind === 'foreignKey' ||
-      o.kind === 'check' ||
-      o.kind === 'index'
-    )
-  )
+  if (!(
+    o.kind === 'primaryKey' ||
+    o.kind === 'unique' ||
+    o.kind === 'foreignKey' ||
+    o.kind === 'check' ||
+    o.kind === 'index'
+  ))
     throw new EditError('不是约束或索引');
   normalizePartitionFamily(m, o.parent);
   if (o.kind === 'primaryKey' && m.dialect === 'sqlite') {
@@ -1909,15 +1907,13 @@ export const dropKey = (m: Model, id: string) => {
 /** 给约束或索引起一个显式名字（之后不再跟着改名） */
 export const renameKey = (m: Model, id: string, name: string) => {
   const o = get(m, id);
-  if (
-    !(
-      o.kind === 'primaryKey' ||
-      o.kind === 'unique' ||
-      o.kind === 'foreignKey' ||
-      o.kind === 'check' ||
-      o.kind === 'index'
-    )
-  )
+  if (!(
+    o.kind === 'primaryKey' ||
+    o.kind === 'unique' ||
+    o.kind === 'foreignKey' ||
+    o.kind === 'check' ||
+    o.kind === 'index'
+  ))
     throw new EditError('不是约束或索引');
   normalizePartitionFamily(m, o.parent);
   assertIdent(m, name, o.kind === 'index' ? 'index' : 'constraint');

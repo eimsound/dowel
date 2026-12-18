@@ -546,7 +546,7 @@ describe('edit mutators & plan Stage 0 review regression', () => {
     const p = createTable(m, s, 'metrics', 'p');
     const cYr = addColumn(m, p, { id: 'cYr', name: 'yr', type: 'integer', notNull: true });
     const cReg = addColumn(m, p, { id: 'cReg', name: 'region', type: 'text', notNull: true });
-    const cVal = addColumn(m, p, { id: 'cVal', name: 'val', type: 'integer', notNull: true });
+    addColumn(m, p, { id: 'cVal', name: 'val', type: 'integer', notNull: true });
     setPartitionBy(m, p, {
       strategy: 'range',
       keys: [{ column: cYr, expr: null, opclass: null, collation: null }],
@@ -626,7 +626,6 @@ describe('edit mutators & plan Stage 0 review regression', () => {
       keys: [{ column: subReg, expr: null, opclass: null, collation: null }],
     });
     expect(() => attachPartition(mSub, gp, sub, 'FOR VALUES FROM (2025) TO (2026)')).toThrow(EditError);
-    void cVal;
   });
 
   test('Medium #6: plan blocks deleting & re-creating column referenced by expr or legacy string partitionBy', () => {

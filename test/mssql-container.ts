@@ -47,5 +47,10 @@ export const startMssql = async (): Promise<{ url: string; stop: () => Promise<v
   const user = encodeURIComponent(container.getUsername());
   const pass = encodeURIComponent(container.getPassword());
   const url = `mssql://${user}:${pass}@${host}:${port}/master?encrypt=true&trustServerCertificate=true`;
-  return { url, stop: async () => void (await container.stop().catch(() => {})) };
+  return {
+    url,
+    stop: async () => {
+      await container.stop().catch(() => {});
+    },
+  };
 };

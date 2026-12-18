@@ -735,7 +735,11 @@ describe.skipIf(!PG_URL)('标记为已执行（markApplied）', () => {
       expect(await counts(t.db)).toEqual(before);
 
       let touched = 0;
-      const r = await mark(t.db, 2, { onTouch: () => void touched++ });
+      const r = await mark(t.db, 2, {
+        onTouch: () => {
+          touched++;
+        },
+      });
       expect(r.runId).toBeGreaterThan(0);
       expect(touched).toBe(1);
       const h = await readHistory(t.db, 'p1');
