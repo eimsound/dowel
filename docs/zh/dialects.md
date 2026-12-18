@@ -59,6 +59,10 @@ Dowel 的每个项目在创建时绑定一种目标数据库方言，并在全�
 
 `CREATE/DROP INDEX CONCURRENTLY`、`VACUUM`、`REINDEX DATABASE/SYSTEM`、无表名 `CLUSTER` 与 `ALTER TYPE … ADD VALUE` 等在事务外逐段执行并记录断点。对于 `CREATE INDEX CONCURRENTLY` 失败遗留的 `INVALID` 索引，重试前自动精确删除；对于 `ALTER TABLE … DETACH PARTITION … CONCURRENTLY` 因等锁超时停在 `detach pending` 状态的步骤，重试时自动改用 `FINALIZE` 完成分离。
 
+### 序列边界收紧与 `RESTART` 保护 {#pg-sequences}
+
+修改独立序列、归属序列（含 `serial` 缩窄）或 `IDENTITY` 列的选项时，Dowel 只生成 `START WITH` 而不静默生成会重置线上计数器的 `RESTART`。当目标有效范围 `[min, max]`（含类型缩窄后的有效范围）排除原有效起始值时，规划器会直接以错误拦截并给出指引：若只是放宽边界（导致回滚脚本反向收紧），请在新版本中显式保留原有效起始值；若确需跨起始值收紧范围，请删除并重建序列（或移除并重建 `IDENTITY` 定义），或在确认线上数据安全后手工执行 `RESTART`。
+
 ## SQLite {#sqlite}
 
 ### 连接与路径白名单 {#sqlite-connection}
@@ -103,6 +107,7 @@ Dowel 的每个项目在创建时绑定一种目标数据库方言，并在全�
 
 - **列与约束映射**：支持列级 `IDENTITY(seed, increment)`（每表至多 1 列、非空且不与默认值或计算列混用）；列默认值使用带名约束（默认推导为 `DF_<table>_<col>`），在删除列或修改默认值前自动先删除对应默认值约束；表、列与索引改名均生成 `EXEC sp_rename` 调用。
 - **聚集与计算列**：主键、唯一约束与索引支持 `CLUSTERED` / `NONCLUSTERED`（每表至多 1 个聚集约束/索引，未显式指定时主键默认聚集），索引支持 `FILLFACTOR`（1–100）；支持 `PERSISTED` 计算列（非持久化计算列禁止设为 `NOT NULL`）、`SPARSE` 与 `ROWGUIDCOL`。SQL Server 会按表达式推断持久化计算列是否可空：属性面板的“非空”复选框只表示显式声明 `PERSISTED NOT NULL`，生成的 DDL 也只写显式声明；只由表达式推断为非空的列不勾选，下方提示“由表达式推断为非空”，列表里的 `NN` 显示为虚线框。迁移规划与执行后的结构核对按实际可空性（显式或推断）比较，推断结果在规范化时更新。把只由推断得出非空的计算列加入主键时，会自动设为显式 `NOT NULL`。从已有数据库新建项目或“保留线上的修改”时，系统目录分不出显式声明与推断：主键列一律记为显式，其余非空的持久化计算列通过影子库探测区分；没有可用的影子库时不会拦下导入，这些列按显式 `NOT NULL` 记录并列出受影响的列，影子库可用后可以在属性面板取消“非空”勾选。
+- **序列选项修改与 `RESTART WITH` 保护**：在序列数据类型不变的前提下，修改 `INCREMENT BY`、`MINVALUE`、`MAXVALUE`、`CYCLE`、`CACHE` 等非起始值选项时，Dowel 仅生成不含 `RESTART WITH` 的 `ALTER SEQUENCE`，不会重置目标库当前计数器 `current_value`。由于 SQL Server 的 `ALTER SEQUENCE` 不支持 `START WITH`、只有会重置计数器的 `RESTART WITH`，当有效起始值发生变化（包括 `start` 为空时因放宽边界或反转方向导致的默认起点偏移）或目标有效范围排除原有效起始值时，规划器直接拦截报错并提示显式保留原 `start` 或手动新建 / 删除重建序列；若在 Dowel 之外手工执行 `RESTART WITH` 改写了线上 `start_value`，漂移检测会将其标为需要人工处理的不可自动修复差异，需在库外手工对齐后再重新检查。
 - **批处理分隔符 `GO`**：导入解析、执行器与导出脚本均内置词法级 `GO [count]` 批分隔符切分（上限重复 `100` 次，不误切字符串与注释内文本）。
 - **2019 / 2022 / 2025 版本差异**：
   - **SQL Server 2025（主版本 17）**：支持原生 `json` 与 `vector(n)` 类型；当项目目标版本低于 SQL Server 2025（2019 / 2022）时，两者均会被静态检查拦截：其中原生 `json` 会提示低版本改用 `nvarchar(max)`，而 `vector(n)` 直接提示需要 SQL Server 2025（主版本 17+）。
