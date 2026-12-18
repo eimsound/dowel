@@ -538,7 +538,7 @@ describe('multi-dialect core foundation & SQLite planner', () => {
     const t = createTable(m, main, 'types_t');
     const okCol = addColumn(m, t, { name: 'ok', type: 'INTEGER' });
 
-    // Valid SQLite types continue to work identically
+    // Valid SQLite types continue to work identically (including standard multi-word & fallback-keyword types)
     const validCases: [string, string][] = [
       ['', ''],
       ['   ', ''],
@@ -550,6 +550,21 @@ describe('multi-dialect core foundation & SQLite planner', () => {
       ['NUMERIC(+10, -2)', 'NUMERIC(+10, -2)'],
       ['DOUBLE PRECISION', 'DOUBLE PRECISION'],
       ['UNSIGNED BIG INT', 'UNSIGNED BIG INT'],
+      ['TIMESTAMP WITH TIME ZONE', 'TIMESTAMP WITH TIME ZONE'],
+      ['TIMESTAMP WITHOUT TIME ZONE', 'TIMESTAMP WITHOUT TIME ZONE'],
+      ['TIME WITHOUT TIME ZONE', 'TIME WITHOUT TIME ZONE'],
+      ['KEY', 'KEY'],
+      ['"key"', 'KEY'],
+      ['GENERATED', 'GENERATED'],
+      ['"generated"', 'GENERATED'],
+      ['ALWAYS', 'ALWAYS'],
+      ['ROW', 'ROW'],
+      ['TEMP', 'TEMP'],
+      ['VIEW', 'VIEW'],
+      ['MY_STATU_ALWAYS', 'MY_STATU_ALWAYS'],
+      ['MY_STATUS_ALWAYS(10)', 'MY_STATUS_ALWAYS(10)'],
+      ['GENERATED ALWAYS(10)', 'GENERATED ALWAYS(10)'],
+      ['你你你ALWAYS', '你你你ALWAYS'],
       ['"MyType"', 'MYTYPE'],
       ['[weird]', 'WEIRD'],
       ['`bt`', 'BT'],
@@ -562,7 +577,8 @@ describe('multi-dialect core foundation & SQLite planner', () => {
     }
     expect(validate(m)).toEqual([]);
 
-    // Quoted SQL keywords, unquoted SQL keywords, special quoted forms, and malformed types are all rejected
+    // Reserved SQLite keywords, ALWAYS-truncated types (>= 16 UTF-8 bytes unparenthesized),
+    // special quoted forms, and malformed types are all rejected
     const rejectedCases = [
       '"primary key"',
       '"not null"',
@@ -572,7 +588,6 @@ describe('multi-dialect core foundation & SQLite planner', () => {
       '"default"',
       '"check"',
       '"references"',
-      '"generated"',
       '"collate"',
       '"constraint"',
       '[primary key]',
@@ -585,6 +600,13 @@ describe('multi-dialect core foundation & SQLite planner', () => {
       'null',
       'select',
       'generated always',
+      '"generated always"',
+      'FOO GENERATED ALWAYS',
+      'MY_STATUS_ALWAYS',
+      'my_status_always',
+      '"MY_STATUS_ALWAYS"',
+      '你你你AALWAYS',
+      '"你你你aalways"',
       'int primary key',
       'text unique',
       'int, x text',
@@ -630,7 +652,17 @@ describe('multi-dialect core foundation & SQLite planner', () => {
     }
 
     // Raw IR bypass is caught by both validate() and createAll() (PlanError)
-    for (const rawBad of ['"PRIMARY KEY"', 'PRIMARY KEY', '"MyType"', '"VARCHAR"(10)', '""', '"A""B"']) {
+    for (const rawBad of [
+      '"PRIMARY KEY"',
+      'PRIMARY KEY',
+      '"MyType"',
+      '"VARCHAR"(10)',
+      '""',
+      '"A""B"',
+      'MY_STATUS_ALWAYS',
+      'GENERATED ALWAYS',
+      'MY_STATU  ALWAYS',
+    ]) {
       (m.objects[okCol] as { type: string }).type = rawBad;
       expect(validate(m), `validate(${rawBad})`).not.toEqual([]);
       expect(() => createAll(m), `createAll(${rawBad})`).toThrow();

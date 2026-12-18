@@ -16,7 +16,9 @@ import {
   setColumnType,
   setNotNull,
   setTableExt,
+  SQLITE_KEYWORDS,
   validate,
+  validateSqliteColumnType,
 } from '@dowel/core';
 import { describe, expect, it } from 'vitest';
 
@@ -632,8 +634,9 @@ describe('@dowel/engines SQLite adapter', () => {
     }
   });
 
-  it('Issue #179: verifies SQLite 3.54 quoted type readback quirks and zero-diff roundtrip of all valid types', async () => {
-    // 1. Real SQLite verification of why special quoted types & quoted keywords must be rejected
+  it('Issue #179: verifies SQLite 3.54 quoted/ALWAYS type readback quirks and zero-diff up/down roundtrip of valid types', async () => {
+    // 1. Real SQLite verification of why special quoted types, quoted reserved keywords,
+    //    and unparenthesized >=16-byte ALWAYS-suffixed types must be rejected
     const hProbe = openSqliteDb(':memory:');
     try {
       await hProbe.db.exec(`
@@ -643,7 +646,13 @@ describe('@dowel/engines SQLite adapter', () => {
           c_num "123",
           c_dash "a-b",
           c_empty "",
-          c_kw "primary key"
+          c_kw "primary key",
+          c_always_15 MY_STATU_ALWAYS,
+          c_always_16 MY_STATUS_ALWAYS,
+          c_always_gen GENERATED ALWAYS,
+          c_always_utf8_15 你你你ALWAYS,
+          c_always_utf8_16 你你你AALWAYS,
+          c_always_paren MY_STATUS_ALWAYS(10)
         );
       `);
       const xinfo = await hProbe.db.query<{ name: string; type: string }>('PRAGMA table_xinfo(qprobe)');
@@ -655,15 +664,22 @@ describe('@dowel/engines SQLite adapter', () => {
         c_dash: 'a-b',
         c_empty: '',
         c_kw: 'primary key',
+        c_always_15: 'MY_STATU_ALWAYS',
+        c_always_16: 'MY_STATUS_',
+        c_always_gen: '',
+        c_always_utf8_15: '你你你ALWAYS',
+        c_always_utf8_16: '你你你A',
+        c_always_paren: 'MY_STATUS_ALWAYS(10)',
       });
     } finally {
       hProbe.close();
     }
 
-    // 2. All valid SQLite types roundtrip through createAll -> readSqliteSnapshot -> import -> plan with 0 diff
-    const m = emptyModel('sqlite');
-    const main = createSchema(m, 'main');
-    const t = createTable(m, main, 'valid_types');
+    // 2. All valid SQLite types (including standard SQL multi-word types & fallback keywords)
+    //    roundtrip through createAll + up/down plan -> readSqliteSnapshot -> import -> plan with 0 diff
+    const mFrom = emptyModel('sqlite');
+    const main = createSchema(mFrom, 'main');
+    const t = createTable(mFrom, main, 'valid_types');
     const cols: [string, string][] = [
       ['c_untyped', ''],
       ['c_integer', 'INTEGER'],
@@ -674,23 +690,190 @@ describe('@dowel/engines SQLite adapter', () => {
       ['c_signed', 'NUMERIC(+10, -2)'],
       ['c_double', 'DOUBLE PRECISION'],
       ['c_ubig', 'UNSIGNED BIG INT'],
+      ['c_tstz', 'TIMESTAMP WITH TIME ZONE'],
+      ['c_tsntz', 'TIMESTAMP WITHOUT TIME ZONE'],
+      ['c_tntz', 'TIME WITHOUT TIME ZONE'],
+      ['c_key', 'KEY'],
+      ['c_gen', 'GENERATED'],
+      ['c_always15', 'MY_STATU_ALWAYS'],
+      ['c_always_paren', 'MY_STATUS_ALWAYS(10)'],
+      ['c_utf8_always15', '你你你ALWAYS'],
       ['c_q1', '"MyType"'],
       ['c_q2', '[weird]'],
       ['c_q3', '`bt`'],
       ['c_q4', "'Text'"],
+      ['c_q5', '"key"'],
+      ['c_q6', '"generated"'],
     ];
+    const colIds: Record<string, string> = {};
     for (const [name, ty] of cols) {
-      addColumn(m, t, { name, type: ty });
+      colIds[name] = addColumn(mFrom, t, { name, type: ty });
     }
-    expect(validate(m)).toEqual([]);
+    expect(() => addColumn(mFrom, t, { name: 'bad_always', type: 'MY_STATUS_ALWAYS' })).toThrow(/ALWAYS/);
+    expect(() => addColumn(mFrom, t, { name: 'bad_gen_always', type: 'GENERATED ALWAYS' })).toThrow(/ALWAYS/);
+    expect(() => addColumn(mFrom, t, { name: 'bad_utf8_always', type: '你你你AALWAYS' })).toThrow(/ALWAYS/);
+    expect(validate(mFrom)).toEqual([]);
+
+    // Up/down migration changing types between standard multi-word / fallback-keyword types and adding a column
+    const mTo = structuredClone(mFrom);
+    setColumnType(mTo, colIds.c_tstz!, 'TIMESTAMP WITHOUT TIME ZONE');
+    setColumnType(mTo, colIds.c_key!, 'GENERATED');
+    setColumnType(mTo, colIds.c_gen!, 'TIME WITHOUT TIME ZONE');
+    addColumn(mTo, t, { name: 'c_added_tstz', type: 'TIMESTAMP WITH TIME ZONE' });
+    expect(validate(mTo)).toEqual([]);
 
     const h = openSqliteDb(':memory:');
     try {
-      for (const s of createAll(m)) await sqliteEngine.execStepSql(h.db, s.sql);
-      const snap = await readSqliteSnapshot(h.db);
-      const reimported = reconcileIds(m, importSqliteSnapshot(snap));
-      expect(plan(reimported, m)).toEqual([]);
-      expect(validate(reimported)).toEqual([]);
+      for (const s of createAll(mFrom)) await sqliteEngine.execStepSql(h.db, s.sql);
+      const snapInitial = await readSqliteSnapshot(h.db);
+      const reimportedInitial = reconcileIds(mFrom, importSqliteSnapshot(snapInitial));
+      expect(plan(reimportedInitial, mFrom)).toEqual([]);
+      expect(validate(reimportedInitial)).toEqual([]);
+
+      // Up migration: mFrom -> mTo
+      const upSteps = plan(mFrom, mTo);
+      expect(upSteps.length).toBeGreaterThan(0);
+      for (const s of upSteps) await sqliteEngine.execStepSql(h.db, s.sql);
+      const snapUp = await readSqliteSnapshot(h.db);
+      expect(snapUp.tables.valid_types?.columns.c_tstz?.type).toBe('TIMESTAMP WITHOUT TIME ZONE');
+      expect(snapUp.tables.valid_types?.columns.c_key?.type).toBe('GENERATED');
+      expect(snapUp.tables.valid_types?.columns.c_gen?.type).toBe('TIME WITHOUT TIME ZONE');
+      expect(snapUp.tables.valid_types?.columns.c_added_tstz?.type).toBe('TIMESTAMP WITH TIME ZONE');
+      const reimportedUp = reconcileIds(mTo, importSqliteSnapshot(snapUp));
+      expect(plan(reimportedUp, mTo)).toEqual([]);
+      expect(validate(reimportedUp)).toEqual([]);
+
+      // Down migration: mTo -> mFrom
+      const downSteps = plan(mTo, mFrom);
+      expect(downSteps.length).toBeGreaterThan(0);
+      for (const s of downSteps) await sqliteEngine.execStepSql(h.db, s.sql);
+      const snapDown = await readSqliteSnapshot(h.db);
+      expect(diffSqliteSnapshots(snapDown, snapInitial)).toEqual([]);
+      const reimportedDown = reconcileIds(mFrom, importSqliteSnapshot(snapDown));
+      expect(plan(reimportedDown, mFrom)).toEqual([]);
+      expect(validate(reimportedDown)).toEqual([]);
+    } finally {
+      h.close();
+    }
+  });
+
+  it('Issue #179 guard: validateSqliteColumnType matches real SQLite roundtrip 100% across all SQLITE_KEYWORDS', async () => {
+    const constraints = [
+      '',
+      ' NOT NULL',
+      ' PRIMARY KEY',
+      ' UNIQUE',
+      ' DEFAULT 1',
+      ' CHECK (c > 0)',
+      ' COLLATE NOCASE',
+      ' REFERENCES p(id)',
+      ' GENERATED ALWAYS AS (1) VIRTUAL',
+      ' CONSTRAINT pk_c PRIMARY KEY',
+    ];
+    type ColMeta = {
+      notnull: number;
+      dflt_value: string | null;
+      pk: number;
+      hidden: number;
+      idx: string[];
+      fk: number;
+    };
+
+    const h = openSqliteDb(':memory:');
+    try {
+      await h.db.exec('CREATE TABLE p (id INTEGER PRIMARY KEY)');
+      const baselines: ColMeta[] = [];
+      for (let i = 0; i < constraints.length; i++) {
+        const tbl = `base_${i}`;
+        await h.db.exec(`CREATE TABLE ${tbl} (x INT, c TEXT${constraints[i]})`);
+        const info = (
+          await h.db.query<{
+            type: string;
+            notnull: number;
+            dflt_value: string | null;
+            pk: number;
+            hidden: number;
+          }>(`PRAGMA table_xinfo(${tbl})`)
+        )[1]!;
+        const idx = (await h.db.query<{ origin: string }>(`PRAGMA index_list(${tbl})`))
+          .map((r) => r.origin)
+          .sort();
+        const fk = (await h.db.query(`PRAGMA foreign_key_list(${tbl})`)).length;
+        baselines.push({
+          notnull: info.notnull,
+          dflt_value: info.dflt_value,
+          pk: info.pk,
+          hidden: info.hidden,
+          idx,
+          fk,
+        });
+      }
+
+      const probe = async (typeExpr: string, ci: number): Promise<boolean> => {
+        const base = baselines[ci]!;
+        try {
+          await h.db.exec(`CREATE TABLE probe_t (x INT, c ${typeExpr}${constraints[ci]})`);
+        } catch {
+          return false;
+        }
+        try {
+          const info = (
+            await h.db.query<{
+              type: string;
+              notnull: number;
+              dflt_value: string | null;
+              pk: number;
+              hidden: number;
+            }>('PRAGMA table_xinfo(probe_t)')
+          )[1]!;
+          if (info.type !== typeExpr) return false;
+          if (
+            info.notnull !== base.notnull ||
+            info.dflt_value !== base.dflt_value ||
+            info.pk !== base.pk ||
+            info.hidden !== base.hidden
+          ) {
+            return false;
+          }
+          const idx = (await h.db.query<{ origin: string }>('PRAGMA index_list(probe_t)'))
+            .map((r) => r.origin)
+            .sort();
+          if (idx.length !== base.idx.length || idx.some((v, idxI) => v !== base.idx[idxI])) return false;
+          const fk = (await h.db.query('PRAGMA foreign_key_list(probe_t)')).length;
+          return fk === base.fk;
+        } finally {
+          await h.db.exec('DROP TABLE IF EXISTS probe_t');
+        }
+      };
+
+      const mismatches: string[] = [];
+      for (const kw of SQLITE_KEYWORDS) {
+        const KW = kw.toUpperCase();
+        const patterns = [
+          KW,
+          `${KW} FOO`,
+          `FOO ${KW} BAR`,
+          `FOO ${KW}`,
+          `${KW}(10)`,
+          `FOO ${KW}(10, 2)`,
+          `${KW} FOO(10)`,
+        ];
+        const validatorAccepts = validateSqliteColumnType(KW) === null;
+        let allPositionsOk = true;
+        for (const expr of patterns) {
+          for (let ci = 0; ci < constraints.length; ci++) {
+            if (!(await probe(expr, ci))) {
+              allPositionsOk = false;
+              break;
+            }
+          }
+          if (!allPositionsOk) break;
+        }
+        if (validatorAccepts !== allPositionsOk) {
+          mismatches.push(`${kw}: validator=${validatorAccepts}, sqlite=${allPositionsOk}`);
+        }
+      }
+      expect(mismatches).toEqual([]);
     } finally {
       h.close();
     }
