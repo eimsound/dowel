@@ -8,6 +8,17 @@ import { effectiveRole, loadRoleContext, projectRow } from '../roles.ts';
 import type { ExtraIn, Peer } from '../rooms.ts';
 import type { AppContext, Env } from './context.ts';
 
+const utf8Decoder = new TextDecoder();
+
+const decodeMessageText = (data: unknown): string | null => {
+  if (typeof data === 'string') return data;
+  if (data instanceof ArrayBuffer) return utf8Decoder.decode(data);
+  if (ArrayBuffer.isView(data)) {
+    return utf8Decoder.decode(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+  }
+  return null;
+};
+
 export const registerSync = (app: Hono<Env>, ctx: AppContext) => {
   const { rooms, upgradeWebSocket } = ctx;
 
@@ -48,7 +59,9 @@ export const registerSync = (app: Hono<Env>, ctx: AppContext) => {
           if (!peer || !project) return;
           let msg: unknown;
           try {
-            msg = JSON.parse(String(e.data));
+            const text = decodeMessageText(e.data);
+            if (text === null) return;
+            msg = JSON.parse(text);
           } catch {
             return;
           }
