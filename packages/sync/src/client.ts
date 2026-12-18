@@ -1,14 +1,16 @@
 // 客户端：已确认状态 + 待确认修改队列；收到服务器的提交后在新状态上重放队列（rebase）。
-import { EditError, type Model, MutableModelIndex, newId } from '@dowel/core';
+import { EditError, type Model, MutableModelIndex, newId, withModelIndex } from '@dowel/core';
 
 import {
   applyChanges,
+  type Change,
   type Commit,
   exceedsUtf8Bytes,
   execute,
   MAX_SYNC_MESSAGE_BYTES,
   type Op,
   opReads,
+  ownObj,
   type ToClient,
   type ToServer,
   utf8Bytes,
@@ -58,6 +60,12 @@ export class SyncClient {
   private early = new Map<number, Commit>();
   private listeners = new Set<() => void>();
   private confirmedIndex: MutableModelIndex | null = null;
+  /**
+   * 乐观视图（this.view !== this.confirmed）的独立可变索引，与 confirmedIndex 彻底隔离：
+   * 仅随成功的乐观 mutate 与 rebuild 重放增量前进，绝不污染 confirmedIndex；
+   * 视图回到 confirmed、收到 snapshot 或开始 rebuild 时清空，避免任何陈旧索引。
+   */
+  private viewIndex: MutableModelIndex | null = null;
   send: (m: ToServer) => void = () => {};
   private readonly maxMessageBytes: number;
 
@@ -75,6 +83,18 @@ export class SyncClient {
     return this.confirmedIndex;
   }
 
+  private getViewIndex(): MutableModelIndex {
+    if (this.view === this.confirmed) return this.getConfirmedIndex();
+    if (!this.viewIndex) {
+      this.viewIndex = new MutableModelIndex(this.view);
+    }
+    return this.viewIndex;
+  }
+
+  private emit() {
+    for (const fn of this.listeners) fn();
+  }
+
   subscribe(fn: () => void): () => void {
     this.listeners.add(fn);
     return () => this.listeners.delete(fn);
@@ -86,9 +106,13 @@ export class SyncClient {
    * （服务端会以 1009 断开这样的连接，重连后重发同一条又会被断开，所以必须在进队列之前拒绝）。
    */
   mutate(name: string, args: unknown, basis?: Versions): number {
-    const baseIdx = this.pending.length === 0 ? this.getConfirmedIndex() : undefined;
+    const baseIdx = this.getViewIndex();
     const { next, changes } = execute(this.view, name, args, baseIdx);
-    let reads = opReads(this.view, this.viewVersions, args, changes, name);
+    let reads = withModelIndex(
+      this.view,
+      () => opReads(this.view, this.viewVersions, args, changes, name),
+      baseIdx,
+    );
     if (basis) reads = reads.map(([id, v]) => [id, Object.hasOwn(basis, id) ? basis[id]! : v]);
     const rawOp: Op = { client: this.id, n: this.nextN, name, args, reads };
     const frame = JSON.stringify({ t: 'op', op: rawOp } satisfies ToServer);
@@ -98,14 +122,16 @@ export class SyncClient {
     this.nextN++;
     const op: PendingOp = { ...rawOp, stale: false };
     this.pending.push(op);
+    const prevView = this.view;
     this.view = next;
+    if (this.viewIndex) advanceIndex(this.viewIndex, prevView, next, changes);
     const nextVv = this.viewVersions === this.versions ? { ...this.versions } : this.viewVersions;
     for (const c of changes) {
       if (c.obj) nextVv[c.id] = `p:${op.client}:${op.n}` as Ver;
       else delete nextVv[c.id];
     }
     this.viewVersions = nextVv;
-    for (const fn of this.listeners) fn();
+    this.emit();
     if (this.online && this.ready) this.send({ t: 'op', op: rawOp });
     return op.n;
   }
@@ -122,16 +148,23 @@ export class SyncClient {
       for (const r of m.rejected)
         if (this.pending.some((p) => p.n === r.n)) this.notices.push({ n: r.n, message: r.message });
       const rejected = new Set(m.rejected.map((r) => r.n));
+      const prevLen = this.pending.length;
       this.pending = this.pending.filter((p) => p.n > m.lastProcessed || !rejected.has(p.n));
+      const pendingChanged = this.pending.length !== prevLen;
       if (!this.forceSnapshot) {
         for (const p of this.pending) if (p.n > m.lastProcessed) this.send({ t: 'op', op: stripLocal(p) });
         this.ready = true;
+      }
+      if (!pendingChanged) {
+        this.emit();
+        return;
       }
     } else if (m.t === 'snapshot') {
       this.confirmed = m.model;
       this.versions = m.versions;
       this.seq = m.seq;
       this.confirmedIndex = null;
+      this.viewIndex = null;
       for (const k of this.early.keys()) if (k <= m.seq) this.early.delete(k);
       this.pending = this.pending.filter((p) => p.n > m.lastProcessed);
       if (this.forceSnapshot) {
@@ -144,7 +177,9 @@ export class SyncClient {
     } else if (m.t === 'commit') {
       if (m.seq <= this.seq) return;
       this.early.set(m.seq, m);
+      let applied = false;
       for (let c = this.early.get(this.seq + 1); c; c = this.early.get(this.seq + 1)) {
+        applied = true;
         this.early.delete(c.seq);
         if (this.confirmed === this.view) {
           this.confirmed = { ...this.confirmed, objects: { ...this.confirmed.objects } };
@@ -153,7 +188,7 @@ export class SyncClient {
         const batch = this.confirmedIndex
           ? c.changes.map((ch) => ({
               id: ch.id,
-              prev: this.confirmed.objects[ch.id],
+              prev: ownObj(this.confirmed, ch.id),
               next: ch.obj ?? undefined,
             }))
           : null;
@@ -161,32 +196,42 @@ export class SyncClient {
         if (batch) {
           for (let i = 0; i < batch.length; i++) {
             const ch = c.changes[i]!;
-            batch[i]!.next = ch.obj ? this.confirmed.objects[ch.id] : undefined;
+            batch[i]!.next = ch.obj ? ownObj(this.confirmed, ch.id) : undefined;
           }
           this.confirmedIndex!.applyBatch(this.confirmed, batch);
         }
         this.seq = c.seq;
         if (c.client === this.id) this.pending = this.pending.filter((p) => p.n !== c.n);
       }
+      if (!applied) return;
     } else {
-      if (this.pending.some((p) => p.n === m.n)) this.notices.push({ n: m.n, message: m.message });
+      if (!this.pending.some((p) => p.n === m.n)) {
+        this.emit();
+        return;
+      }
+      this.notices.push({ n: m.n, message: m.message });
       this.pending = this.pending.filter((p) => p.n !== m.n);
     }
     this.rebuild();
   }
 
   private rebuild() {
+    this.viewIndex = null;
     if (!this.pending.length) {
       this.view = this.confirmed;
       this.viewVersions = this.versions;
     } else {
       let view = this.confirmed;
+      let idx: MutableModelIndex | null = null;
       const vv: Versions = { ...this.versions };
       for (const op of this.pending) {
         try {
-          const baseIdx = view === this.confirmed ? this.getConfirmedIndex() : undefined;
+          const baseIdx =
+            view === this.confirmed ? this.getConfirmedIndex() : (idx ??= new MutableModelIndex(view));
           const { next, changes } = execute(view, op.name, op.args, baseIdx);
+          const prevView = view;
           view = next;
+          if (idx) advanceIndex(idx, prevView, next, changes);
           for (const c of changes) {
             if (c.obj) vv[c.id] = `p:${op.client}:${op.n}` as Ver;
             else delete vv[c.id];
@@ -199,8 +244,9 @@ export class SyncClient {
       }
       this.view = view;
       this.viewVersions = vv;
+      this.viewIndex = view === this.confirmed ? null : idx;
     }
-    for (const fn of this.listeners) fn();
+    this.emit();
   }
 
   /**
@@ -229,6 +275,18 @@ export class SyncClient {
     this.ready = false;
   }
 }
+
+const advanceIndex = (idx: MutableModelIndex, prev: Model, next: Model, changes: readonly Change[]) => {
+  if (changes.length === 0) return;
+  idx.applyBatch(
+    next,
+    changes.map((c) => ({
+      id: c.id,
+      prev: ownObj(prev, c.id),
+      next: c.obj ? ownObj(next, c.id) : undefined,
+    })),
+  );
+};
 
 const stripLocal = (p: PendingOp): Op => ({
   client: p.client,
