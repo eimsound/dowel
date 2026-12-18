@@ -359,25 +359,28 @@ export const mssqlPlan = (from: Model, to: Model, opts?: MssqlPlanOptions): Step
         }
         if (o.kind === 'sequence') {
           const ws = was(o);
-          if (ws.options.type === o.options.type) {
-            const seqLabel = `${get(to, o.parent, 'schema').name}.${o.name}`;
-            const fromEff = resolveMssqlSeqOpts(ws.options, seqLabel);
-            const toEff = toSeqEff.get(o.id)!;
-            if (fromEff.start < toEff.min || fromEff.start > toEff.max) {
+          const seqLabel = `${get(to, o.parent, 'schema').name}.${o.name}`;
+          if (ws.options.type !== o.options.type) {
+            throw new PlanError(
+              `SQL Server ALTER SEQUENCE 不允许修改序列 ${seqLabel} 的数据类型（${SEQ_TYPE_SQL[ws.options.type]} -> ${SEQ_TYPE_SQL[o.options.type]}），且静默执行 DROP SEQUENCE + CREATE SEQUENCE 会重置线上运行态计数器（并影响引用它的默认约束与权限）；请新建目标类型的序列并迁移引用，或在确认安全后手动删除并重建序列`,
+            );
+          }
+          const fromEff = resolveMssqlSeqOpts(ws.options, seqLabel);
+          const toEff = toSeqEff.get(o.id)!;
+          if (fromEff.start < toEff.min || fromEff.start > toEff.max) {
+            throw new PlanError(
+              `SQL Server 不允许通过 ALTER SEQUENCE 将序列 ${seqLabel} 的有效范围 [${toEff.min}, ${toEff.max}] 收紧到排除原起始值 ${fromEff.start}（引擎会报 11703，且 Dowel 绝不静默生成会重置运行态计数器的 RESTART WITH）；请调整边界使其包含 ${fromEff.start}，或手动新建 / 删除重建序列`,
+            );
+          }
+          if (fromEff.start !== toEff.start) {
+            if (o.options.start === null) {
               throw new PlanError(
-                `SQL Server 不允许通过 ALTER SEQUENCE 将序列 ${seqLabel} 的有效范围 [${toEff.min}, ${toEff.max}] 收紧到排除原起始值 ${fromEff.start}（引擎会报 11703，且 Dowel 绝不静默生成会重置运行态计数器的 RESTART WITH）；请调整边界使其包含 ${fromEff.start}，或手动新建 / 删除重建序列`,
+                `SQL Server ALTER SEQUENCE 不支持 START WITH，无法在不重置运行态计数器的前提下将序列 ${seqLabel} 的有效起始值从 ${fromEff.start} 改为 ${toEff.start}（Dowel 绝不静默生成 RESTART WITH）；若仅需放宽边界或反转递增方向而不改变起点，请显式保留 start 为 ${fromEff.start}；确需修改起始值请手动新建或删除重建序列`,
               );
             }
-            if (fromEff.start !== toEff.start) {
-              if (o.options.start === null) {
-                throw new PlanError(
-                  `SQL Server ALTER SEQUENCE 不支持 START WITH，无法在不重置运行态计数器的前提下将序列 ${seqLabel} 的有效起始值从 ${fromEff.start} 改为 ${toEff.start}（Dowel 绝不静默生成 RESTART WITH）；若仅需放宽边界或反转递增方向而不改变起点，请显式保留 start 为 ${fromEff.start}；确需修改起始值请手动新建或删除重建序列`,
-                );
-              }
-              throw new PlanError(
-                `SQL Server ALTER SEQUENCE 不支持 START WITH，无法在不重置运行态计数器的前提下将序列 ${seqLabel} 的起始值从 ${fromEff.start} 修改为 ${toEff.start}（Dowel 绝不静默生成 RESTART WITH）；若仅修改其他选项请保持 start 为 ${fromEff.start}，确需修改起始值请手动新建或删除重建序列`,
-              );
-            }
+            throw new PlanError(
+              `SQL Server ALTER SEQUENCE 不支持 START WITH，无法在不重置运行态计数器的前提下将序列 ${seqLabel} 的起始值从 ${fromEff.start} 修改为 ${toEff.start}（Dowel 绝不静默生成 RESTART WITH）；若仅修改其他选项请保持 start 为 ${fromEff.start}，确需修改起始值请手动新建或删除重建序列`,
+            );
           }
         }
       }
@@ -513,7 +516,7 @@ export const mssqlPlan = (from: Model, to: Model, opts?: MssqlPlanOptions): Step
         return s;
       };
 
-      // ───── 预分析：列修改、计算列重建、序列重建、依赖拆除集合 ─────
+      // ───── 预分析：列修改、计算列重建、依赖拆除集合 ─────
       const colAltered = new Set<string>();
       const rowguidChanged = new Set<string>();
       for (const o of common) {
@@ -581,14 +584,6 @@ export const mssqlPlan = (from: Model, to: Model, opts?: MssqlPlanOptions): Step
         }
       }
       for (const id of regen) colAltered.delete(id);
-
-      // 序列类型变化需要重建（SQL Server 不允许 ALTER SEQUENCE 改数据类型）
-      const seqRebuild = new Set<string>();
-      for (const o of common) {
-        if (o.kind !== 'sequence') continue;
-        const w = was(o);
-        if (w.options.type !== o.options.type) seqRebuild.add(o.id);
-      }
 
       const usesCols = (o: Obj, set: Set<string>): boolean => {
         switch (o.kind) {
@@ -706,7 +701,6 @@ export const mssqlPlan = (from: Model, to: Model, opts?: MssqlPlanOptions): Step
         ...rebuild,
         ...colAltered,
         ...regen,
-        ...seqRebuild,
         ...renamedColIds,
         ...opaqueChanged,
         ...common
@@ -782,7 +776,7 @@ export const mssqlPlan = (from: Model, to: Model, opts?: MssqlPlanOptions): Step
         delete cur.objects[o.id];
       }
 
-      // ───── P2b 提前拆除受影响列上的带名 DEFAULT 约束（删列、改列、换默认值、引用待重建序列、列转计算列前必须先删 DF） ─────
+      // ───── P2b 提前拆除受影响列上的带名 DEFAULT 约束（删列、改列、换默认值、引用已删/改名/跨 schema 序列、列转计算列前必须先删 DF） ─────
       const dropDefaultOnCur = (c: Column) => {
         if (!c.default) return;
         const t = tableOf(c.parent);
@@ -796,7 +790,7 @@ export const mssqlPlan = (from: Model, to: Model, opts?: MssqlPlanOptions): Step
       };
 
       const seqMovedOrRenamed = (seqId: string): boolean => {
-        if (seqRebuild.has(seqId) || isRemoved(seqId)) return true;
+        if (isRemoved(seqId)) return true;
         const fs = find(from, seqId);
         const ts = find(to, seqId);
         if (fs?.kind !== 'sequence' || ts?.kind !== 'sequence') return true;
@@ -809,7 +803,7 @@ export const mssqlPlan = (from: Model, to: Model, opts?: MssqlPlanOptions): Step
       for (const c of all(cur, 'column')) {
         if (!c.default || tableRemoved(c)) continue;
         const target = inTo(c.id) ? (to.objects[c.id] as Column) : null;
-        const refsSeqRebuild = 'nextval' in c.default && seqMovedOrRenamed(c.default.nextval);
+        const refsSeqMovedOrDropped = 'nextval' in c.default && seqMovedOrRenamed(c.default.nextval);
         const defaultValueChanged =
           !target ||
           !target.default ||
@@ -823,7 +817,7 @@ export const mssqlPlan = (from: Model, to: Model, opts?: MssqlPlanOptions): Step
           isRemoved(c.id) ||
           colAltered.has(c.id) ||
           regen.has(c.id) ||
-          refsSeqRebuild ||
+          refsSeqMovedOrDropped ||
           defaultValueChanged
         ) {
           dropDefaultOnCur(c);
@@ -858,18 +852,12 @@ export const mssqlPlan = (from: Model, to: Model, opts?: MssqlPlanOptions): Step
         delete cur.objects[o.id];
       }
 
-      // ───── P5c 删除早期不透明对象（已移除或变更的）、需重建的序列及已移除序列（必须在 P6b schema 改名与 P10 建表前完成） ─────
+      // ───── P5c 删除早期不透明对象（已移除或变更的）及已移除序列（必须在 P6b schema 改名与 P10 建表前完成） ─────
       const earlyDrops = all(from, 'opaque').filter(
         (o) => !isLate(o) && (isRemoved(o.id) || opaqueChanged.has(o.id)) && Object.hasOwn(cur.objects, o.id),
       );
       for (const o of topo(earlyDrops).reverse()) dropOpaque(get(cur, o.id, 'opaque'));
 
-      for (const id of seqRebuild) {
-        if (!Object.hasOwn(cur.objects, id)) continue;
-        get(cur, id, 'sequence');
-        emit('dropSequence', id, `DROP SEQUENCE ${S(id)}`);
-        delete cur.objects[id];
-      }
       for (const o of removed) {
         if (o.kind !== 'sequence' || !Object.hasOwn(cur.objects, o.id)) continue;
         emit('dropSequence', o.id, `DROP SEQUENCE ${S(o.id)}`);
