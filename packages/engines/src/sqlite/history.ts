@@ -1,6 +1,6 @@
 // SQLite 目标库里的 Dowel 迁移历史：同库 `dowel_` 前缀表（dowel_meta / dowel_projects / dowel_versions / dowel_history / dowel_claims），
 // 与 PG `dowel.*` 字段语义 1:1 对齐；历史与认领表用 BEFORE UPDATE / BEFORE DELETE 触发器（RAISE(ABORT, ...)）保护只追加语义。
-import { type Model } from '@dowel/core';
+import { type Model, type VersionEngineDiff } from '@dowel/core';
 
 import { HISTORY_FORMAT, readSteps } from '../history-common.ts';
 import { canonicalSteps, stepsChecksum } from '../steps.ts';
@@ -43,6 +43,8 @@ const toVersionRow = (r: Record<string, unknown>): HistoryVersionRow => {
     checksum: asStr(r.checksum),
     model: parseJson<Model>(r.model),
     fingerprint: asStr(r.fingerprint),
+    engineVersion: asOptStr(r.engine_version),
+    versionDiff: r.version_diff ? parseJson<VersionEngineDiff | null>(r.version_diff) : null,
     publishedAt: asStr(r.published_at),
     publishedBy: asOptStr(r.published_by),
   };
@@ -149,6 +151,8 @@ const ensureHistory = async (db: Db): Promise<void> => {
         checksum TEXT NOT NULL,
         model TEXT NOT NULL,
         fingerprint TEXT NOT NULL,
+        engine_version TEXT,
+        version_diff TEXT,
         published_at TEXT NOT NULL,
         published_by TEXT,
         PRIMARY KEY (project_id, version_id),
@@ -288,8 +292,8 @@ const recordVersion = async (db: Db, row: HistoryVersionRow): Promise<void> => {
     await db.query(
       `INSERT INTO dowel_versions
          (project_id, version_id, number, parent_id, name, scope, up_steps, down_steps, checksum, model,
-          fingerprint, published_at, published_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          fingerprint, engine_version, version_diff, published_at, published_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         row.projectId,
         row.versionId,
@@ -302,6 +306,8 @@ const recordVersion = async (db: Db, row: HistoryVersionRow): Promise<void> => {
         row.checksum,
         JSON.stringify(row.model),
         row.fingerprint,
+        row.engineVersion ?? null,
+        row.versionDiff ? JSON.stringify(row.versionDiff) : null,
         row.publishedAt,
         row.publishedBy,
       ],

@@ -12,7 +12,7 @@ import { ApiError, api } from '../api.ts';
 import { DiffList } from './ExecDialog.tsx';
 import { Modal } from './Modal.tsx';
 import { Banner, Sql } from './ui.tsx';
-import { useVersionName, VersionNumber } from './VersionStatus.tsx';
+import { ReverifyUpgradeHint, useVersionName, VersionNumber } from './VersionStatus.tsx';
 
 export const MARK_TITLE = {
   forward: 'dr.mark.forward',
@@ -239,6 +239,7 @@ export const MarkDialog = ({
             {check.res.details?.diff && (
               <DiffList items={check.res.details.diff} total={check.res.details.diffTotal} />
             )}
+            <ReverifyUpgradeHint version={check.res.details?.unverifiedEngineVersion} />
           </div>
         )}
 
@@ -332,6 +333,7 @@ export const MarkDialog = ({
               {error.message}
             </Banner>
             {error.diff?.diff && <DiffList items={error.diff.diff} total={error.diff.diffTotal} />}
+            <ReverifyUpgradeHint version={error.diff?.unverifiedEngineVersion} />
           </div>
         )}
       </div>

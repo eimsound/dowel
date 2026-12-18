@@ -1,7 +1,7 @@
 // SQLite 服务端目标库驱动：支持内存影子库（免环境配置）与受 DOWEL_SQLITE_ROOTS 目录白名单保护的本地 SQLite 文件目标库。
 import path from 'node:path';
 
-import type { TargetInfo, VerifyReport } from '@dowel/api';
+import type { TargetInfo } from '@dowel/api';
 import type { Model } from '@dowel/core';
 import {
   type Db,
@@ -48,8 +48,8 @@ export const sqliteMemoryShadow = (): Shadow => {
   };
   return {
     importSql: (sql) => withMem((ops) => ops.importSql(sql)),
-    verify: (from, to, opts): Promise<VerifyReport> => withMem((ops) => ops.verify(from, to, opts)),
-    verifyScripts: (from, to, up, down, options): Promise<VerifyReport> =>
+    verify: (from, to, opts) => withMem((ops) => ops.verify(from, to, opts)),
+    verifyScripts: (from, to, up, down, options) =>
       withMem((ops) => ops.verifyScripts(from, to, up, down, options)),
     canonicalize: (prev, next) => withMem((ops) => ops.canonicalize(prev, next)),
     close: async () => {

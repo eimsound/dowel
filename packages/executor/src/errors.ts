@@ -100,6 +100,11 @@ export interface ExecutorErrorDetails {
   /** unverified（按版本把关，ADR 0017 决定 5）：目标库的数据库完整版本号（读不到为 null）与这个版本已通过验证的完整版本号 */
   engineVersion?: string | null;
   verifiedOn?: string[];
+  /**
+   * ADR 09：漂移或标记不一致时，若目标库处于该版本尚未验证过且无差异记录的数据库完整版本号（例如目标库刚原地升级），
+   * 回退用基准模型比较并附上此版本号，供界面提示用户先在版本详情页重新验证以采集新版本的读回真相。
+   */
+  unverifiedEngineVersion?: string;
 }
 
 export class ExecutorError extends Error {

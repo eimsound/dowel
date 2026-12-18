@@ -1,6 +1,7 @@
 // 版本的验证状态标记和验证报告：版本列表、详情、发布对话框共用。
 // 术语见 GLOSSARY：版本、迁移、发布、影子库。
 import type {
+  EngineVersionDiffSummary,
   ReadbackDiffItem,
   StoredVerifyReport,
   UncoveredEnvironment,
@@ -175,6 +176,84 @@ export const ReadbackTable = ({ items }: { items: ReadbackDiffItem[] }) => {
         </table>
       </div>
     </div>
+  );
+};
+
+/**
+ * 数据库版本差异（ADR 09）：外部影子库方言在多版本 / 原地升级后读回与基准模型存在差异时中性展示，
+ * 不作为错误也不阻止发布。每条完整引擎版本使用原生非互斥 <details>/<summary>，展开可核对基准值与引擎读回值。
+ */
+export const EngineVersionDiffs = ({ diffs }: { diffs: EngineVersionDiffSummary[] | undefined }) => {
+  const { t } = useTranslation();
+  if (!diffs?.length) return null;
+  const shown = (v: string | null) => (v === null ? t('dlg.readbackNull') : v);
+  return (
+    <div className="space-y-1.5" data-testid="engine-version-diffs">
+      {diffs.map((d) => (
+        <details key={d.engineVersion} className="rounded-sm border border-border bg-panel">
+          <summary className="flex cursor-pointer items-center gap-2 px-3 py-2 text-xs select-none">
+            <span className="chip font-mono" style={{ fontVariantLigatures: 'none' }}>
+              {d.engineVersion}
+            </span>
+            <span className="text-text-2">{t('dlg.engineDiffSummary', { count: d.total })}</span>
+          </summary>
+          <div className="border-t border-border px-3 py-2">
+            <div className="overflow-x-auto">
+              <table
+                className="w-full border-collapse text-left font-mono text-xs"
+                style={{ fontVariantLigatures: 'none' }}
+              >
+                <thead>
+                  <tr className="border-b border-border text-text-2">
+                    <th scope="col" className="pr-3 pb-1.5 font-sans font-medium">
+                      {t('dlg.engineDiffObject')}
+                    </th>
+                    <th scope="col" className="pr-3 pb-1.5 font-sans font-medium">
+                      {t('dlg.engineDiffProperty')}
+                    </th>
+                    <th scope="col" className="pr-3 pb-1.5 font-sans font-medium">
+                      {t('dlg.engineDiffBase')}
+                    </th>
+                    <th scope="col" className="pb-1.5 font-sans font-medium">
+                      {t('dlg.engineDiffActual')}
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {d.items.map((x, i) => (
+                    <tr
+                      key={`${x.object}:${x.property}:${i}`}
+                      className="border-b border-border/60 align-top last:border-b-0"
+                    >
+                      <td className="py-1.5 pr-3 break-all">{x.object}</td>
+                      <td className="py-1.5 pr-3">{x.property}</td>
+                      <td className="py-1.5 pr-3 break-all whitespace-pre-wrap">{shown(x.baseValue)}</td>
+                      <td className="py-1.5 break-all whitespace-pre-wrap">{shown(x.actualValue)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            {d.total > d.items.length && (
+              <p className="mt-1.5 mb-0 text-xs text-text-3">
+                {t('dlg.engineDiffTruncated', { shown: d.items.length, total: d.total })}
+              </p>
+            )}
+          </div>
+        </details>
+      ))}
+    </div>
+  );
+};
+
+/** 原地升级后尚未在该数据库完整版本上重新验证时的引导提示（ADR 09 决定 5） */
+export const ReverifyUpgradeHint = ({ version }: { version: string | undefined }) => {
+  const { t } = useTranslation();
+  if (!version) return null;
+  return (
+    <Banner kind="info" role="status">
+      {t('dlg.reverifyUpgradeHint', { version })}
+    </Banner>
   );
 };
 

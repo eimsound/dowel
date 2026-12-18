@@ -19,7 +19,16 @@ import {
   type WizardEvent,
   type WizardStage,
 } from '@dowel/api';
-import { createSchema, emptyModel, getDialect, hasDialect, type Model, newId } from '@dowel/core';
+import {
+  createSchema,
+  emptyModel,
+  getDialect,
+  hasDialect,
+  isVersionEngineDiffEmpty,
+  type Model,
+  newId,
+  type VersionEngineDiff,
+} from '@dowel/core';
 import { ScopeError } from '@dowel/engines';
 import type { Hono } from 'hono';
 import { HTTPException } from 'hono/http-exception';
@@ -49,6 +58,7 @@ import {
   inspectTarget,
   pullSchema,
 } from '../targets.ts';
+import { saveVersionEngineDiff } from '../version-diffs.ts';
 import { type AppContext, body, connectionLimit, createProjectGroup, type Env } from './context.ts';
 import { runTakeover } from './takeover.ts';
 
@@ -254,20 +264,31 @@ export const registerWizard = (app: Hono<Env>, ctx: AppContext) => {
 
         const baseline = imported ? freezeBaseline(model, scope, baselinePlanOpts) : null;
         let baselineReport: StoredVerifyReport | null = null;
+        let baselineEngineDiff: { engineVersion: string; diff: VersionEngineDiff } | null = null;
         if (baseline) {
           try {
             // database 路径本来没有用到影子库（SQL Server 拆分可空性时可能已经准备过）：和 sql 路径、forProject 用同一份选择逻辑
             const verifier = await ensureShadow();
-            // 与发布、重新验证同一套闭环验证（含读回核对，ADR 0017 决定 4）；不通过或没有影子库都不阻止建项目，
+            // 与发布、重新验证同一套闭环验证（ADR 09）；不通过或没有影子库都不阻止建项目，
             // 基线标为未验证——这是唯一“没验证就存在”的版本（模型是从数据库读出来的，不是手写的）
-            baselineReport = storedReport(
-              await verifier.shadow.verifyScripts(baseline.from, model, baseline.up, [], {
-                checkDown: false,
-                scope,
-                ...(targetMysqlVersionNum !== null ? { mysqlVersionNum: targetMysqlVersionNum } : {}),
-              }),
-              shadowLabel,
-            );
+            const rawReport = await verifier.shadow.verifyScripts(baseline.from, model, baseline.up, [], {
+              checkDown: false,
+              scope,
+              ...(targetMysqlVersionNum !== null ? { mysqlVersionNum: targetMysqlVersionNum } : {}),
+            });
+            baselineReport = storedReport(rawReport, shadowLabel);
+            if (
+              needsExternalShadow &&
+              rawReport.ok &&
+              rawReport.engineVersion &&
+              rawReport.capturedDiffs?.up &&
+              !isVersionEngineDiffEmpty(rawReport.capturedDiffs.up)
+            ) {
+              baselineEngineDiff = {
+                engineVersion: rawReport.engineVersion,
+                diff: rawReport.capturedDiffs.up,
+              };
+            }
           } catch (e) {
             // 白名单拒绝（HTTPException）、密钥解密失败（SecretError）、影子库配置变更与服务停机与发布一致：
             // 继续抛出，向导以 error 事件结束（绝不吞成未验证基线并继续建项目）
@@ -343,6 +364,7 @@ export const registerWizard = (app: Hono<Env>, ctx: AppContext) => {
           // 没有影子库或验证失败就留空（“未验证”），失败的报告存进 verify_report。只写平台库，绝不写目标库
           if (baseline) {
             const frozen = baseline;
+            const baselineId = newId();
             const now = baselineReport?.ok ? baselineReport.at : null;
             await tx.query(
               `insert into versions (id, project_id, branch_id, seq, name, model, created_by, number, parent_id,
@@ -350,7 +372,7 @@ export const registerWizard = (app: Hono<Env>, ctx: AppContext) => {
                values ($1, $2, $3, 0, $4, $5::text::jsonb, $6, 0, null, $7::text::jsonb, $8::text::jsonb, $9, $10,
                        $11::text::jsonb, $12::text::jsonb)`,
               [
-                newId(),
+                baselineId,
                 project.id,
                 branch,
                 BASELINE_VERSION_NAME,
@@ -364,6 +386,15 @@ export const registerWizard = (app: Hono<Env>, ctx: AppContext) => {
                 scope ? JSON.stringify(scope) : null,
               ],
             );
+            if (baselineEngineDiff && now) {
+              await saveVersionEngineDiff(
+                tx,
+                baselineId,
+                baselineEngineDiff.engineVersion,
+                baselineEngineDiff.diff,
+                now,
+              );
+            }
           }
         });
 

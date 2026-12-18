@@ -54,3 +54,4 @@ export * from './sqlite/plan.ts';
 export * from './sqlite/quote.ts';
 export * from './sqlite/types.ts';
 export * from './sqlite/versioning.ts';
+export * from './version-diff.ts';

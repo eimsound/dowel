@@ -6,7 +6,7 @@
 // - 同一父版本下的不同子版本允许共存（对应已作废的岔路）；仅多个根或同号不同 versionId 判 history_fork；
 // - 从根到全局最大编号的唯一路径自动识别为活跃主链，其余岔路自动识别为已作废。
 // 纯函数，不读任何库：输入是各环境读出来的 TargetState。
-import { stableJson } from '@dowel/core';
+import { isVersionEngineDiffEmpty, stableJson, type VersionEngineDiff } from '@dowel/core';
 import { activePath, type HistoryVersionRow, indexTree, routeBetween, verifyChain } from '@dowel/engines';
 
 import { ExecutorError } from './errors.ts';
@@ -27,6 +27,11 @@ export interface MergedHistory {
   retired: string[];
   /** 每个来源环境：它的当前版本、是否停在已作废岔路上、距离活跃链头还差几个升级步骤 */
   envs: { name: string; current: string | null; behind: number; onRetired: boolean }[];
+  /**
+   * 按版本 ID 与数据库完整版本号汇总的目标库增量差异（ADR 09）：
+   * 各环境 `dowel.versions` 里记录的 `(engineVersion, versionDiff)` 互不冲突地汇聚到这里，供接手写入平台库 `version_engine_diffs`。
+   */
+  engineDiffs: Record<string, Record<string, VersionEngineDiff>>;
 }
 
 const label = (r: HistoryVersionRow) => `v${r.number}「${r.name}」`;
@@ -61,10 +66,23 @@ export const mergeHistories = (sources: MergeSource[]): MergedHistory => {
         `环境“${s.name}”的历史里当前版本 ${s.state.current} 不在它自己的版本记录里`,
       );
   }
-  // 2. 按版本 ID 合并，内容必须一致
+  // 2. 按版本 ID 合并，内容必须一致（仅严格校验基准模型 / checksum / scope 等，各环境的 engineVersion / versionDiff 按版本汇聚不冲突）
   const byId = new Map<string, { row: HistoryVersionRow; env: string }>();
+  const engineDiffs: Record<string, Record<string, VersionEngineDiff>> = {};
+  const collectDiff = (row: HistoryVersionRow) => {
+    if (!row.engineVersion || !row.versionDiff || isVersionEngineDiffEmpty(row.versionDiff)) return;
+    let perVer = engineDiffs[row.versionId];
+    if (!perVer) {
+      perVer = {};
+      engineDiffs[row.versionId] = perVer;
+    }
+    if (!Object.hasOwn(perVer, row.engineVersion)) {
+      perVer[row.engineVersion] = row.versionDiff;
+    }
+  };
   for (const s of sources)
     for (const row of s.state.versions) {
+      collectDiff(row);
       const seen = byId.get(row.versionId);
       if (!seen) {
         byId.set(row.versionId, { row, env: s.name });
@@ -132,5 +150,6 @@ export const mergeHistories = (sources: MergeSource[]): MergedHistory => {
             : 0;
       return { name: s.name, current: cur, behind, onRetired };
     }),
+    engineDiffs,
   };
 };

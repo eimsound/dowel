@@ -5,12 +5,14 @@ import {
   type Dialect,
   engineFullVersion,
   findInstanceLevelStep,
+  getDialect,
   instanceLevelDescription,
   type Model,
   type PlanOptions,
   plan,
   publicMajorOf,
   type Step,
+  type VersionEngineDiff,
 } from '@dowel/core';
 import {
   type AnalyzeOptions,
@@ -24,7 +26,7 @@ import {
   type StepRisk,
   type TargetSnapshot,
 } from '@dowel/engines';
-import { type ReadbackDiff, readbackDiff } from '@dowel/executor';
+import { type ReadbackDiff, readbackCheck } from '@dowel/executor';
 
 export {
   type AnalyzeOptions,
@@ -121,11 +123,18 @@ export interface VerifyResult {
    * 取自升级后读回的快照；验证记录按它逐条记录
    */
   engineVersion?: string | null;
+  /** 本次验证的方言（供 verifyPassed 区分外部影子库方言与 SQLite 门禁，ADR 09） */
+  dialect?: Dialect;
   /**
-   * 读回核对（ADR 0017 决定 2）：升级后读回的结构 对 目标版本模型（`up`）、回滚后读回的结构 对 原版本模型（`down`），
-   * 用的是执行读回校验的同一个比较（executor `diffAgainst`）。total > 0 即验证失败
+   * 读回核对（ADR 07 / ADR 09）：升级后读回的结构 对 目标版本模型（`up`）、回滚后读回的结构 对 原版本模型（`down`），
+   * 用的是执行读回校验的同一个比较（executor `diffAgainst`）。SQLite 保持严格零差异门禁；外部影子库方言改为记录 `versionDiffs`。
    */
   readback?: { up: ReadbackDiff; down: ReadbackDiff };
+  /**
+   * 外部影子库方言在闭环一致性通过后采集的增量读回差异（ADR 09）：
+   * `up` 相对目标版本基准模型 `to`，`down` 相对父版本基准模型 `from`；无差异或 SQLite 时为 `null`。
+   */
+  versionDiffs?: { up: VersionEngineDiff | null; down: VersionEngineDiff | null };
 }
 
 const NO_READBACK_DIFF: ReadbackDiff = { total: 0, items: [], details: [] };
@@ -175,21 +184,29 @@ export const verify = async (
   const fromSnap = await buildTarget(db, from, buildOpts);
   await runSteps(db, up, dialect);
   const afterUp = await engine.readSnapshot(db);
-  const upReadback = readbackDiff(await readbackSnapshot(engine, db, afterUp, scope), to);
+  const upCheck = readbackCheck(await readbackSnapshot(engine, db, afterUp, scope), to);
   await runSteps(db, down, dialect);
   const afterDown = await engine.readSnapshot(db);
-  const downReadback = readbackDiff(await readbackSnapshot(engine, db, afterDown, scope), from);
+  const downCheck = readbackCheck(await readbackSnapshot(engine, db, afterDown, scope), from);
   const norm = (snap: TargetSnapshot, model: Model) =>
     engine.normalizeForVerify ? engine.normalizeForVerify(snap, model) : snap;
+  const upDiff = engine.diffSnapshots(norm(afterUp, to), norm(toSnap, to));
+  const downDiff = engine.diffSnapshots(norm(afterDown, from), norm(fromSnap, from));
+  const requiresExternal = getDialect(dialect).capabilities.requiresExternalShadow;
   return {
+    dialect,
     up,
     down,
-    upDiff: engine.diffSnapshots(norm(afterUp, to), norm(toSnap, to)),
-    downDiff: engine.diffSnapshots(norm(afterDown, from), norm(fromSnap, from)),
+    upDiff,
+    downDiff,
     shadowMajor,
     shadowVersionNum,
     engineVersion: engineVersionOf(dialect, afterUp),
-    readback: { up: upReadback, down: downReadback },
+    readback: { up: upCheck.readback, down: downCheck.readback },
+    versionDiffs: {
+      up: requiresExternal && !upDiff.length ? upCheck.versionDiff : null,
+      down: requiresExternal && !downDiff.length ? downCheck.versionDiff : null,
+    },
   };
 };
 
@@ -249,12 +266,14 @@ export const verifyScripts = async (
   await runSteps(db, upSteps, dialect);
   const afterUp = await engine.readSnapshot(db);
   const engineVersion = engineVersionOf(dialect, afterUp);
-  const upReadback = readbackDiff(await readbackSnapshot(engine, db, afterUp, options.scope), to);
+  const upCheck = readbackCheck(await readbackSnapshot(engine, db, afterUp, options.scope), to);
   const norm = (snap: TargetSnapshot, model: Model) =>
     engine.normalizeForVerify ? engine.normalizeForVerify(snap, model) : snap;
   const upDiff = engine.diffSnapshots(norm(afterUp, to), norm(toSnap, to));
+  const requiresExternal = getDialect(dialect).capabilities.requiresExternalShadow;
   if (options.checkDown === false || upDiff.length)
     return {
+      dialect,
       up: upSteps,
       down: downSteps,
       upDiff,
@@ -262,26 +281,45 @@ export const verifyScripts = async (
       shadowMajor,
       shadowVersionNum,
       engineVersion,
-      readback: { up: upReadback, down: NO_READBACK_DIFF },
+      readback: { up: upCheck.readback, down: NO_READBACK_DIFF },
+      versionDiffs: {
+        up: requiresExternal && !upDiff.length ? upCheck.versionDiff : null,
+        down: null,
+      },
     };
   await runSteps(db, downSteps, dialect);
   const afterDown = await engine.readSnapshot(db);
-  const downReadback = readbackDiff(await readbackSnapshot(engine, db, afterDown, options.scope), from);
+  const downCheck = readbackCheck(await readbackSnapshot(engine, db, afterDown, options.scope), from);
+  const downDiff = engine.diffSnapshots(norm(afterDown, from), norm(fromSnap, from));
   return {
+    dialect,
     up: upSteps,
     down: downSteps,
     upDiff,
-    downDiff: engine.diffSnapshots(norm(afterDown, from), norm(fromSnap, from)),
+    downDiff,
     shadowMajor,
     shadowVersionNum,
     engineVersion,
-    readback: { up: upReadback, down: downReadback },
+    readback: { up: upCheck.readback, down: downCheck.readback },
+    versionDiffs: {
+      up: requiresExternal && !upDiff.length ? upCheck.versionDiff : null,
+      down: requiresExternal && !downDiff.length ? downCheck.versionDiff : null,
+    },
   };
 };
 
-/** 闭环验证是否通过：两份影子库快照一致，且读回核对两个方向都没有差异 */
-export const verifyPassed = (r: Pick<VerifyResult, 'upDiff' | 'downDiff' | 'readback'>): boolean =>
-  !r.upDiff.length && !r.downDiff.length && !r.readback?.up.total && !r.readback?.down.total;
+/**
+ * 闭环验证是否通过（ADR 09）：
+ * - 外部影子库方言（PG / MySQL / SQL Server）：两方向影子库闭环快照均一致即通过（读回差异如实记录为增量差异）；
+ * - SQLite（内置单内存引擎）或未指定方言：同时要求读回核对两个方向均无差异。
+ */
+export const verifyPassed = (
+  r: Pick<VerifyResult, 'upDiff' | 'downDiff' | 'readback' | 'dialect'>,
+): boolean => {
+  if (r.upDiff.length || r.downDiff.length) return false;
+  if (r.dialect && getDialect(r.dialect).capabilities.requiresExternalShadow) return true;
+  return !r.readback?.up.total && !r.readback?.down.total;
+};
 
 /** 在影子库里建出原版本，逐步分析迁移步骤的风险（锁、重写、全表扫描） */
 export const analyze = async (

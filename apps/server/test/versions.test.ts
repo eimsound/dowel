@@ -1105,11 +1105,17 @@ describe.each([
             envId: '',
             label: g.label,
             shadow: {
-              verifyScripts: async (_from: Model, _to: Model, up: ScriptStep[], down: ScriptStep[], o) => {
+              verifyScripts: async (
+                _from: Model,
+                _to: Model,
+                up: ScriptStep[],
+                down: ScriptStep[],
+                o?: { scope?: string[] | null },
+              ) => {
                 calls.push({ label: g.label, up, down, scope: o?.scope });
                 return report(g, passing(g.actual ?? g.engineVersion, up, down));
               },
-            } as Partial<Shadow> as Shadow,
+            } as unknown as Shadow,
           })),
           skipped: [],
           environments,

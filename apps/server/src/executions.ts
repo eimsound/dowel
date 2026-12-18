@@ -345,6 +345,7 @@ export const errorEvent = (e: unknown): { error: string; code?: string; details?
       lca,
       engineVersion,
       verifiedOn,
+      unverifiedEngineVersion,
     } = e.details;
     return {
       error: e.message,
@@ -363,6 +364,7 @@ export const errorEvent = (e: unknown): { error: string; code?: string; details?
         lca,
         engineVersion,
         verifiedOn,
+        ...(unverifiedEngineVersion ? { unverifiedEngineVersion } : {}),
       },
     };
   }
@@ -500,6 +502,7 @@ const summaryOf = (
   message: rep.needsManual ? MANUAL_MESSAGE : null,
   ...(rep.firstRun ? { firstRun: true } : {}),
   ...(rep.needsManual ? { needsManual: manualOf(rep.needsManual, chain) } : {}),
+  ...(rep.unverifiedEngineVersion ? { unverifiedEngineVersion: rep.unverifiedEngineVersion } : {}),
 });
 
 /** 失败日志（缓存写不进去不能悄悄吞掉：记日志，不影响返回给用户的原错误） */
@@ -531,6 +534,9 @@ const summaryOfError = (e: ExecutorError, chain: { id: string; number: number }[
   message: e.details.needsManual ? MANUAL_MESSAGE : null,
   ...(e.code === 'first_run_drift' ? { firstRun: true } : {}),
   ...(e.details.needsManual ? { needsManual: manualOf(e.details.needsManual, chain) } : {}),
+  ...(e.details.unverifiedEngineVersion
+    ? { unverifiedEngineVersion: e.details.unverifiedEngineVersion }
+    : {}),
 });
 
 /**
@@ -909,6 +915,7 @@ const commitDrift = async (
   summary: DriftSummary | null,
   engineVersionNum?: number,
   dialect: Dialect = 'pg',
+  engineVersion?: string,
 ): Promise<CommitDriftResult> => {
   const { db } = x;
   const locked = await x.locks.withIdleLock<CommitDriftResult>(env.id, async () => {
@@ -925,12 +932,13 @@ const commitDrift = async (
     if (
       typeof engineVersionNum === 'number' &&
       Number.isInteger(engineVersionNum) &&
-      latest.engine_version_num !== engineVersionNum
+      (latest.engine_version_num !== engineVersionNum ||
+        (engineVersion !== undefined && latest.engine_version !== engineVersion))
     ) {
       await updateEnvVersion(
         db,
         env.id,
-        formatVersionNum(engineVersionNum, dialect),
+        engineVersion ?? formatVersionNum(engineVersionNum, dialect),
         engineVersionNum,
         latest.url_enc,
       );
@@ -962,6 +970,7 @@ export const checkEnvDriftDetailed = async (x: ExecContext, given: EnvRow): Prom
   let rep: DriftReport;
   let chain: ChainVersion[];
   let detectedVersionNum: number | undefined;
+  let detectedVersion: string | undefined;
   try {
     url = decrypt(env.url_enc);
     chain = await loadChain(db, env.project_id);
@@ -971,8 +980,9 @@ export const checkEnvDriftDetailed = async (x: ExecContext, given: EnvRow): Prom
       dialect,
       projectId: env.project_id,
       chain,
-      onVersion: (v) => {
+      onVersion: (v, ver) => {
         detectedVersionNum = v;
+        if (ver) detectedVersion = ver;
       },
     });
   } catch (e) {
@@ -988,8 +998,17 @@ export const checkEnvDriftDetailed = async (x: ExecContext, given: EnvRow): Prom
   const currentVersionId = rep.firstRun ? null : rep.version;
   const committed =
     rep.status === 'ok'
-      ? await commitDrift(x, env, snapshot, 'ok', null, detectedVersionNum, dialect)
-      : await commitDrift(x, env, snapshot, 'drifted', summaryOf(rep, chain), detectedVersionNum, dialect);
+      ? await commitDrift(x, env, snapshot, 'ok', null, detectedVersionNum, dialect, detectedVersion)
+      : await commitDrift(
+          x,
+          env,
+          snapshot,
+          'drifted',
+          summaryOf(rep, chain),
+          detectedVersionNum,
+          dialect,
+          detectedVersion,
+        );
   if (!committed.written) return { result: committed.result };
   return { result: committed.result, currentVersionId };
 };

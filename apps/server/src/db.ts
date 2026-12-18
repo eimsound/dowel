@@ -135,6 +135,7 @@ export const BUILTIN_COLUMN_KINDS: ReadonlyMap<string, ColumnKind> = new Map<str
   ['versions.verify_report', 'json'],
   ['versions.scope', 'json'],
   ['versions.edited', 'bool'],
+  ['version_engine_diffs.diff', 'json'],
   ['environments.production', 'bool'],
   ['environments.allow_same_instance', 'bool'],
   ['environments.drift_summary', 'json'],
@@ -1348,6 +1349,17 @@ export const MIGRATIONS: MigrationStep[] = [
       if (!cols.some((c) => c.name === 'op_summary'))
         await tx.exec('alter table room_commits add column op_summary text;');
     },
+  },
+  // ADR 09：按数据库完整版本号记录版本读回增量差异（稀疏存储：与基准模型一致时不存行；不改写 versions.model / verify_report）
+  (d) => {
+    const { ts, now, json } = types(d);
+    return `create table if not exists version_engine_diffs (
+     version_id text not null references versions on delete cascade,
+     engine_version text not null,
+     diff ${json} not null,
+     recorded_at ${ts} not null default ${now},
+     primary key (version_id, engine_version)
+   );`;
   },
 ];
 

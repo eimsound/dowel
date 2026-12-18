@@ -16,7 +16,14 @@ import {
   type StoredVerifyReport,
   type TargetInfo,
 } from '@dowel/api';
-import { type Dialect, getDialect, type Model, newId } from '@dowel/core';
+import {
+  type Dialect,
+  engineFullVersion,
+  getDialect,
+  type Model,
+  newId,
+  type VersionEngineDiff,
+} from '@dowel/core';
 import { type Db, getEngine, HistoryError, maxNumberNode } from '@dowel/engines';
 import {
   claimInstance,
@@ -50,6 +57,7 @@ import {
 } from '../shadows.ts';
 import {
   insertRestoredVersions,
+  mergeCollectedEngineDiffs,
   type PreparedShadow,
   TakeoverRejected,
   unionScopes,
@@ -62,6 +70,7 @@ import {
   dropSameInstanceShadow,
   inspectTargetOn,
 } from '../targets.ts';
+import { saveCollectedVersionDiffs } from '../version-diffs.ts';
 import { type AppContext, access, body, CodedHTTPException, connectionLimit, type Env } from './context.ts';
 
 /** 在已有目标库连接上读取历史并同步到平台库缓存（在目标库项目锁里做，拿不到锁就只读不同步） */
@@ -96,23 +105,33 @@ interface AttachShadowCandidate extends ShadowSource {
   envId?: string;
   projectId: string;
   schemas: string[] | null;
+  engineVersion: string | null;
   engineVersionNum: number | null;
 }
 
 interface PickedAttachShadow extends PreparedShadow {
   tracked: TrackedEphemeralShadow;
   borrowedEnvId: string | null;
+  engineVersion: string | null;
 }
 
+const attachCandidatePriority = (s: ShadowSource): number => {
+  if (s.shadowUrl) return 0;
+  if (!s.production) return 1;
+  if (s.allowSameInstance) return 2;
+  return 3;
+};
+
 /**
- * 挑选可用影子库并按本次候选实际将建立的外部连接数扣减连库限速：
- * - SQLite（不需要外部影子库）：直接用内存影子库（0 个连接）；
- * - 显式 shadowUrl：prepareShadow 不建连，verifyVersionChain 内建 1 个连接 → 扣 1；
- * - 同实例影子库（!production || allowSameInstance）：ensureSameInstanceShadow 建 3 个连接 + shadow 建 1 个 → 扣 4；
- * - 生产且不允许同实例：纯内存拒绝（0 个连接），不扣减配额。
+ * 按参与环境的**数据库完整版本号**分组挑选可用影子库并按实际外部连接数扣减连库限速（ADR 09 决定 7）：
+ * - SQLite（不需要外部影子库）：直接用 1 个内存影子库（0 个连接）；
+ * - 外部方言：每个不同完整版本号按 `显式 shadowUrl > 非生产 > 允许同实例生产` 挑出 1 个代表影子库，按数值版本升序；
+ *   - 显式 shadowUrl：prepareShadow 不建连，verifyVersionChain 内建 1 个连接 → 扣 1；
+ *   - 同实例影子库（!production || allowSameInstance）：ensureSameInstanceShadow 建 3 个连接 + shadow 建 1 个 → 扣 4；
+ *   - 生产且不允许同实例：纯内存拒绝（0 个连接），不扣减配额。
  * 构造出的临时私有句柄纳入 Shadows 生命周期失效跟踪（不入缓存，响应 forget / forgetProject / forgetAll / close，Issue #182）。
  */
-const pickShadowWithLimit = async (
+const pickShadowsWithLimit = async (
   c: Context<Env>,
   ctx: AppContext,
   sources: AttachShadowCandidate[],
@@ -120,7 +139,7 @@ const pickShadowWithLimit = async (
   dialect: Dialect = 'pg',
   projectId?: string,
   projectSchemas?: string[] | null,
-): Promise<PickedAttachShadow> => {
+): Promise<PickedAttachShadow[]> => {
   if (!getDialect(dialect).capabilities.requiresExternalShadow) {
     const token = ctx.shadows.ephemeralToken();
     const prepared = await prepareShadow(null, schemas, ctx.guard, dialect);
@@ -129,57 +148,100 @@ const pickShadowWithLimit = async (
       projectSchemas,
       token,
     });
-    return { ...prepared, shadow: tracked.shadow, tracked, borrowedEnvId: null };
+    return [{ ...prepared, shadow: tracked.shadow, tracked, borrowedEnvId: null, engineVersion: null }];
   }
   if (!sources.length)
     throw new TakeoverRejected(
       'shadow_unavailable',
       '没有可用的影子库：请先为至少一个环境配置独立影子库连接串，或允许使用同实例影子库',
     );
-  const ordered = [...sources.filter((s) => !!s.shadowUrl), ...sources.filter((s) => !s.shadowUrl)];
+  const groups = new Map<string | null, { num: number | null; rows: AttachShadowCandidate[] }>();
+  for (const s of sources) {
+    const key = s.engineVersion;
+    const g = groups.get(key);
+    if (g) g.rows.push(s);
+    else groups.set(key, { num: key === null ? null : s.engineVersionNum, rows: [s] });
+  }
+  const ordered = [...groups.entries()].sort(([ka, a], [kb, b]) => {
+    if (ka === null || kb === null) return ka === null ? (kb === null ? 0 : 1) : -1;
+    return (a.num ?? 0) - (b.num ?? 0) || ka.localeCompare(kb);
+  });
+
+  const picked: PickedAttachShadow[] = [];
   const reasons: string[] = [];
-  for (const env of ordered) {
-    const token = ctx.shadows.ephemeralToken();
-    const cost = env.shadowUrl ? 1 : env.production && !env.allowSameInstance ? 0 : 4;
-    if (cost > 0) connectionLimit(c, ctx, cost);
-    try {
-      let source: ShadowSource = env;
-      let envSnapshot: EphemeralEnvSnapshot | undefined;
-      if (env.envId) {
+  try {
+    for (const [engineVersion, g] of ordered) {
+      const candidates = [...g.rows].sort((a, b) => attachCandidatePriority(a) - attachCandidatePriority(b));
+      for (const env of candidates) {
+        const token = ctx.shadows.ephemeralToken();
+        const cost = env.shadowUrl ? 1 : env.production && !env.allowSameInstance ? 0 : 4;
+        if (cost > 0) connectionLimit(c, ctx, cost);
         try {
-          const fresh = await ctx.shadows.env(env.projectId, env.envId);
-          source = fresh;
-          envSnapshot = fresh;
+          let source: ShadowSource = env;
+          let envSnapshot: EphemeralEnvSnapshot | undefined;
+          if (env.envId) {
+            try {
+              const fresh = await ctx.shadows.env(env.projectId, env.envId);
+              source = fresh;
+              envSnapshot = fresh;
+            } catch (e) {
+              if (e instanceof ProjectGoneError) throw e;
+              if (e instanceof HTTPException && e.status === 404) throw new ShadowConfigChangedError();
+              throw e;
+            }
+          }
+          if (source.shadowUrl) {
+            await ctx.guard(source.url);
+            await ctx.guard(source.shadowUrl);
+          }
+          const prepared = await prepareShadow(source, schemas, ctx.guard, dialect);
+          const urls = source.shadowUrl ? [source.url, source.shadowUrl] : [source.url];
+          const tracked = await ctx.shadows.trackEphemeral(prepared.shadow, {
+            envId: env.envId,
+            projectId: env.projectId,
+            envSnapshot,
+            projectSchemas: env.envId ? undefined : env.schemas,
+            urls,
+            token,
+          });
+          picked.push({
+            ...prepared,
+            shadow: tracked.shadow,
+            tracked,
+            borrowedEnvId: env.envId ?? null,
+            engineVersion,
+          });
+          break;
         } catch (e) {
-          if (e instanceof ProjectGoneError) throw e;
-          if (e instanceof HTTPException && e.status === 404) throw new ShadowConfigChangedError();
-          throw e;
+          if (!(e instanceof ShadowError) || e instanceof ShadowConfigChangedError) throw e;
+          reasons.push(scrubSecrets(e.message));
         }
       }
-      if (source.shadowUrl) {
-        await ctx.guard(source.url);
-        await ctx.guard(source.shadowUrl);
-      }
-      const prepared = await prepareShadow(source, schemas, ctx.guard, dialect);
-      const urls = source.shadowUrl ? [source.url, source.shadowUrl] : [source.url];
-      const tracked = await ctx.shadows.trackEphemeral(prepared.shadow, {
-        envId: env.envId,
-        projectId: env.projectId,
-        envSnapshot,
-        projectSchemas: env.envId ? undefined : env.schemas,
-        urls,
-        token,
-      });
-      return { ...prepared, shadow: tracked.shadow, tracked, borrowedEnvId: env.envId ?? null };
-    } catch (e) {
-      if (!(e instanceof ShadowError) || e instanceof ShadowConfigChangedError) throw e;
-      reasons.push(scrubSecrets(e.message));
     }
+  } catch (e) {
+    for (const p of picked) {
+      await p.tracked.close().catch(() => {});
+      if (p.created && !ctx.shadows.isClosed && !(e instanceof ShadowShuttingDownError)) {
+        if (e instanceof ShadowConfigChangedError && p.borrowedEnvId !== null) continue;
+        if (p.borrowedEnvId !== null) {
+          try {
+            await p.tracked.assertValid();
+          } catch {
+            continue;
+          }
+        }
+        await dropSameInstanceShadow(p.created.targetUrl, p.created.name, ctx.guard, dialect).catch(() => {});
+      }
+    }
+    throw e;
   }
-  throw new TakeoverRejected(
-    'shadow_unavailable',
-    `找不到可用的影子库，无法验证迁移版本链：${reasons[0] ?? '没有配置影子库'}`,
-  );
+
+  if (!picked.length)
+    throw new TakeoverRejected(
+      'shadow_unavailable',
+      `找不到可用的影子库，无法验证迁移版本链：${reasons[0] ?? '没有配置影子库'}`,
+    );
+  return picked;
 };
 
 export const registerClaims = (app: Hono<Env>, ctx: AppContext) => {
@@ -272,38 +334,42 @@ export const registerClaims = (app: Hono<Env>, ctx: AppContext) => {
     //    1) 按 parentId 追溯父模型用影子库对全部缺失版本做闭环验证；缺影子库或任一版本失败 → 422 拒绝
     //    2) 若产生了新的活跃链头，检查当前工作副本是否有未发布修改；有且未确认 → 409 working_dirty_confirm，已确认但 seq 变了 → 409 working_changed
     let verifiedReports = new Map<string, StoredVerifyReport>();
-    let tracked: TrackedEphemeralShadow | null = null;
-    let createdShadow: {
+    let verifiedEngineDiffs: Record<string, Record<string, VersionEngineDiff>> = {};
+    let trackedShadows: TrackedEphemeralShadow[] = [];
+    let createdShadows: {
       targetUrl: string;
       name: string;
       borrowedEnvId: string | null;
       assertValid: () => Promise<void>;
-    } | null = null;
+    }[] = [];
     let committed = false;
     let expectedWorkingSeq: number | undefined;
 
-    const closeShadow = async () => {
-      const t = tracked;
-      tracked = null;
-      await t?.close();
+    const closeShadows = async () => {
+      const list = trackedShadows;
+      trackedShadows = [];
+      for (const t of list) await t.close().catch(() => {});
     };
-    const cleanupShadow = async (skipDrop = false) => {
-      // 先关闭本请求自己的影子库连接，再尝试删库（不带 WITH (FORCE)，避免被自身连接阻塞）
-      await closeShadow();
-      if (!committed && createdShadow) {
-        const s = createdShadow;
-        createdShadow = null;
+    const cleanupShadows = async (skipDrop = false, skipBorrowedDrop = false) => {
+      // 先关闭本请求自己的全部影子库连接，再尝试删库（不带 WITH (FORCE)，避免被自身连接阻塞）
+      await closeShadows();
+      if (!committed && createdShadows.length) {
+        const list = createdShadows;
+        createdShadows = [];
         if (!skipDrop && !ctx.shadows.isClosed) {
-          // 借用已有环境建出的同实例影子库：验证结束后的 flush / 409 / 事务失败阶段环境可能已改为生产禁同实例、被删或白名单收紧，
-          // 删库前必须复核配置与白名单，一旦失效绝不再回连该实例（Issue #182）
-          if (s.borrowedEnvId !== null) {
-            try {
-              await s.assertValid();
-            } catch {
-              return;
+          for (const s of list) {
+            if (skipBorrowedDrop && s.borrowedEnvId !== null) continue;
+            // 借用已有环境建出的同实例影子库：验证结束后的 flush / 409 / 事务失败阶段环境可能已改为生产禁同实例、被删或白名单收紧，
+            // 删库前必须复核配置与白名单，一旦失效绝不再回连该实例（Issue #182）
+            if (s.borrowedEnvId !== null) {
+              try {
+                await s.assertValid();
+              } catch {
+                continue;
+              }
             }
+            await dropSameInstanceShadow(s.targetUrl, s.name, ctx.guard, a.dialect);
           }
-          await dropSameInstanceShadow(s.targetUrl, s.name, ctx.guard, a.dialect);
         }
       }
     };
@@ -319,16 +385,21 @@ export const registerClaims = (app: Hono<Env>, ctx: AppContext) => {
             | 'production'
             | 'allow_same_instance'
             | 'shadow_url_enc'
+            | 'engine_version'
             | 'engine_version_num'
           >
         >(
-          'select id, name, url_enc, production, allow_same_instance, shadow_url_enc, engine_version_num from environments where project_id = $1 order by created_at',
+          'select id, name, url_enc, production, allow_same_instance, shadow_url_enc, engine_version, engine_version_num from environments where project_id = $1 order by created_at',
           [a.pid],
         );
         const candidates: AttachShadowCandidate[] = [
           {
             projectId: a.pid,
             schemas: a.schemas,
+            engineVersion: engineFullVersion(a.dialect, {
+              version: info.version,
+              versionNum: info.versionNum,
+            }),
             engineVersionNum: info.versionNum,
             name: b.name,
             url: b.url,
@@ -340,6 +411,10 @@ export const registerClaims = (app: Hono<Env>, ctx: AppContext) => {
             envId: e.id,
             projectId: a.pid,
             schemas: a.schemas,
+            engineVersion: engineFullVersion(a.dialect, {
+              version: e.engine_version ?? null,
+              versionNum: e.engine_version_num ?? null,
+            }),
             engineVersionNum: e.engine_version_num ?? null,
             name: e.name,
             url: decrypt(e.url_enc),
@@ -350,30 +425,47 @@ export const registerClaims = (app: Hono<Env>, ctx: AppContext) => {
         ];
         try {
           const scope = unionScopes(aheadVersions, a.schemas);
-          const prepared = await pickShadowWithLimit(c, ctx, candidates, scope, a.dialect, a.pid, a.schemas);
-          tracked = prepared.tracked;
-          createdShadow = prepared.created
-            ? {
-                ...prepared.created,
-                borrowedEnvId: prepared.borrowedEnvId,
-                assertValid: () => prepared.tracked.assertValid(),
-              }
-            : null;
-          verifiedReports = await verifyVersionChain({
-            shadow: prepared.shadow,
-            shadowLabel: prepared.label,
+          const preparedList = await pickShadowsWithLimit(
+            c,
+            ctx,
+            candidates,
+            scope,
+            a.dialect,
+            a.pid,
+            a.schemas,
+          );
+          trackedShadows = preparedList.map((p) => p.tracked);
+          createdShadows = preparedList.flatMap((p) =>
+            p.created
+              ? [
+                  {
+                    ...p.created,
+                    borrowedEnvId: p.borrowedEnvId,
+                    assertValid: () => p.tracked.assertValid(),
+                  },
+                ]
+              : [],
+          );
+          const verified = await verifyVersionChain({
+            targets: preparedList.map((p) => ({
+              shadow: p.shadow,
+              shadowLabel: p.label,
+              engineVersion: p.engineVersion,
+              beforeVersion: () => p.tracked.assertValid(),
+            })),
             versions: aheadVersions,
             existingModels: new Map(chain.map((v) => [v.id, v.model])),
-            beforeVersion: () => tracked?.assertValid(),
           });
+          verifiedReports = verified.reports;
+          verifiedEngineDiffs = verified.engineDiffs;
         } catch (e) {
           if (e instanceof TakeoverRejected) {
-            await cleanupShadow();
+            await cleanupShadows();
             return c.json({ error: scrubSecrets(e.message), code: e.code }, 422);
           }
           throw e;
         } finally {
-          await closeShadow();
+          await closeShadows();
         }
 
         if (newActiveHead) {
@@ -395,7 +487,7 @@ export const registerClaims = (app: Hono<Env>, ctx: AppContext) => {
           };
           if (isDirty(working)) {
             if (!b.confirmOverwrite) {
-              await cleanupShadow();
+              await cleanupShadows();
               return c.json(
                 {
                   error: '工作副本有未发布的修改，接入领先环境会将其覆盖到新链头，请先查看差异并确认',
@@ -406,7 +498,7 @@ export const registerClaims = (app: Hono<Env>, ctx: AppContext) => {
               );
             }
             if (b.workingSeq !== undefined && b.workingSeq !== workingSeq) {
-              await cleanupShadow();
+              await cleanupShadows();
               return c.json(
                 {
                   error: '工作副本在预览之后被改过，请重新确认差异',
@@ -417,7 +509,7 @@ export const registerClaims = (app: Hono<Env>, ctx: AppContext) => {
               );
             }
           } else if (b.confirmOverwrite && b.workingSeq !== undefined && b.workingSeq !== workingSeq) {
-            await cleanupShadow();
+            await cleanupShadows();
             return c.json(
               {
                 error: '工作副本在预览之后被改过，请重新确认差异',
@@ -462,13 +554,29 @@ export const registerClaims = (app: Hono<Env>, ctx: AppContext) => {
               throw new HTTPException(409, {
                 message: `本实例里已经有同一个版本（${clash[0]!.id}），不能重复接入`,
               });
+            const historyDiffs = ins.hasHistory ? ins.engineDiffs : {};
+            const mergedEngineDiffs = mergeCollectedEngineDiffs(historyDiffs, verifiedEngineDiffs);
             await insertRestoredVersions(tx, {
               pid: a.pid,
               branch: a.branch,
               versions: aheadVersions,
               verifiedReports,
+              engineDiffs: mergedEngineDiffs,
               retiredIds: retiredAheadSet,
             });
+          }
+          // 若目标库历史里携带了已有平台版本在某引擎版本上的读回差异，惰性补充（不覆盖平台已有记录）
+          if (ins.hasHistory && Object.keys(ins.engineDiffs).length > 0) {
+            const existingIds = new Set(chain.map((v) => v.id));
+            const existingHistoryDiffs: Record<string, Record<string, VersionEngineDiff>> = {};
+            for (const [vid, byEngine] of Object.entries(ins.engineDiffs)) {
+              if (existingIds.has(vid)) existingHistoryDiffs[vid] = byEngine;
+            }
+            if (Object.keys(existingHistoryDiffs).length > 0) {
+              await saveCollectedVersionDiffs(tx, existingHistoryDiffs, new Date().toISOString(), {
+                onlyIfAbsent: true,
+              });
+            }
           }
           const [dup] = await tx.query<{ id: string }>(
             'select id from environments where project_id = $1 and name = $2',
@@ -633,10 +741,9 @@ export const registerClaims = (app: Hono<Env>, ctx: AppContext) => {
         201,
       );
     } catch (e) {
-      const skipDrop =
-        e instanceof ShadowShuttingDownError ||
-        (e instanceof ShadowConfigChangedError && createdShadow?.borrowedEnvId != null);
-      await cleanupShadow(skipDrop);
+      const skipDrop = e instanceof ShadowShuttingDownError;
+      const skipBorrowedDrop = e instanceof ShadowConfigChangedError;
+      await cleanupShadows(skipDrop, skipBorrowedDrop);
       throw e;
     }
   });

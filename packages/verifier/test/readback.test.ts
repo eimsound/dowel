@@ -1,18 +1,21 @@
-// 闭环验证的读回核对（ADR 0017 决定 2，路径 C 的非 SQLite 部分）：真实 PG / MySQL / SQL Server。
-// 模型里写的是没规范化的原文（模拟写入入口漏了规范化），影子库读回的是数据库自己的写法：
-// 升级后的读回按执行读回校验的同一个比较（diffAgainst）对 to，不一致即验证失败，并给出对象 / 属性级明细；
-// 模型换成数据库的写法（规范形式）后验证通过。没有对应数据库时跳过（本地 DOWEL_TEST_PG/MYSQL/MSSQL=skip）。
+// 闭环验证的读回核对与每版本读回真相（ADR 09）：
+// - 外部影子库方言（PG / MySQL / SQL Server）：闭环一致即通过，差异采集为相对基准模型的增量 VersionEngineDiff；
+//   effectiveModel(to, diff) 与真实读回完全一致（零 readbackDiff），规范形式产生 null（稀疏不存行）。
+// - SQLite：单内置引擎继续严格零差异读回核对，未规范化写法仍被拒绝（readback_mismatch）。
+// 没有对应数据库时跳过（本地 DOWEL_TEST_PG/MYSQL/MSSQL=skip）。
 import {
   addCheck,
   addColumn,
   createSchema,
   createTable,
-  emptyModel,
   type Dialect,
+  effectiveModel,
+  emptyModel,
+  inspectVersionEngineDiff,
   type Model,
 } from '@dowel/core';
-import { type Db, getEngine } from '@dowel/engines';
-import { importLive } from '@dowel/executor';
+import { type Db, getEngine, openSqliteDb } from '@dowel/engines';
+import { importLive, readbackDiff } from '@dowel/executor';
 import { describe, expect, test } from 'vitest';
 
 import { createTestMssqlDb, getMssqlAdminUrl } from '../../../test/mssql.ts';
@@ -40,51 +43,84 @@ const canonical = async (db: Db, m: Model): Promise<Model> => {
   return importLive(await getEngine(m.dialect).readSnapshot(db), m);
 };
 
-const expectRawRejectedThenCanonicalPasses = async (db: Db, dialect: Exclude<Dialect, 'sqlite'>) => {
+const expectRawCapturesDiffAndCanonicalIsNull = async (db: Db, dialect: Exclude<Dialect, 'sqlite'>) => {
   const raw = 'qty>0';
   const { from, to } = pair(dialect, raw);
   const r = await verify(db, from, to);
-  expect(verifyPassed(r)).toBe(false);
-  expect(r.readback?.up.total).toBeGreaterThan(0);
-  const check = r.readback?.up.details.find((d) => d.property === 'expr');
-  expect(check, JSON.stringify(r.readback?.up.details)).toBeDefined();
-  expect(check!.modelValue).toBe(raw);
-  expect(check!.liveValue).not.toBe(raw);
-  // 回滚后回到 from（只有 schema），与原文无关：down 方向的读回没有差异
-  expect(r.readback?.down.total).toBe(0);
+  // ADR 09：外部影子库方言闭环一致即通过，同时采集增量读回差异
+  expect(verifyPassed(r)).toBe(true);
+  expect(r.upDiff).toEqual([]);
+  expect(r.downDiff).toEqual([]);
+  expect(r.versionDiffs?.up).not.toBeNull();
+  expect(r.versionDiffs?.down).toBeNull();
 
+  const inspected = inspectVersionEngineDiff(to, r.versionDiffs!.up);
+  const check = inspected.items.find((d) => d.property === 'expr');
+  expect(check, JSON.stringify(inspected.items)).toBeDefined();
+  expect(check!.baseValue).toBe(raw);
+  expect(check!.actualValue).not.toBe(raw);
+
+  // effectiveModel(to, diff) 与真实数据库读回零差异
+  const eff = effectiveModel(to, r.versionDiffs!.up);
+  await build(db, to);
+  const snap = await getEngine(dialect).readSnapshot(db);
+  expect(readbackDiff(snap, eff).total).toBe(0);
+
+  // 模型换成规范形式后：验证通过且增量差异为 null（稀疏存储不落盘）
   const fixed = await canonical(db, to);
   expect((Object.values(fixed.objects).find((o) => o.kind === 'check') as { expr: string }).expr).toBe(
-    check!.liveValue,
+    check!.actualValue,
   );
   const ok = await verify(db, from, fixed);
-  expect(ok.readback?.up.details).toEqual([]);
   expect(verifyPassed(ok)).toBe(true);
+  expect(ok.versionDiffs?.up).toBeNull();
+  expect(ok.versionDiffs?.down).toBeNull();
   expect(ok.engineVersion).toMatch(/^\d+\.\d+/);
 };
 
-describe.skipIf(!PG_URL)('PG：读回核对', () => {
-  const conn = useTestDb('ver_readback');
-  test('原文 CHECK 验证不通过并给出明细，规范形式通过', async () => {
-    await expectRawRejectedThenCanonicalPasses(conn(), 'pg');
+describe('SQLite：严格读回核对保持不变（ADR 09 决定 1）', () => {
+  test('绕过规范化的原文类型在 SQLite 上仍被读回核对拒绝', async () => {
+    const from = emptyModel('sqlite');
+    createSchema(from, 'main', 's');
+    const to = structuredClone(from);
+    const t = createTable(to, 's', 'notes', 't-notes');
+    const id = addColumn(to, t, { name: 'id', type: 'INTEGER', notNull: true, id: 'c-id' });
+    (to.objects[id] as { type: string }).type = 'integer';
+    const handle = openSqliteDb(':memory:');
+    try {
+      const r = await verify(handle.db, from, to);
+      expect(verifyPassed(r)).toBe(false);
+      expect(r.upDiff).toEqual([]);
+      expect(r.downDiff).toEqual([]);
+      expect(r.readback?.up.total).toBeGreaterThan(0);
+    } finally {
+      handle.close();
+    }
   });
 });
 
-describe('MySQL：读回核对', () => {
+describe.skipIf(!PG_URL)('PG：每版本读回真相（ADR 09）', () => {
+  const conn = useTestDb('ver_readback');
+  test('原文 CHECK 闭环通过并采集精确增量 diff，规范形式 diff 为 null', async () => {
+    await expectRawCapturesDiffAndCanonicalIsNull(conn(), 'pg');
+  });
+});
+
+describe('MySQL：每版本读回真相（ADR 09）', () => {
   const getDb = useMysqlTestDb('ver_readback');
-  test('原文 CHECK 验证不通过并给出明细，规范形式通过', async () => {
+  test('原文 CHECK 闭环通过并采集精确增量 diff，规范形式 diff 为 null', async () => {
     const handle = getDb();
     if (!handle) return;
-    await expectRawRejectedThenCanonicalPasses(handle.db, 'mysql');
+    await expectRawCapturesDiffAndCanonicalIsNull(handle.db, 'mysql');
   });
 });
 
-describe('SQL Server：读回核对', () => {
-  test('原文 CHECK 验证不通过并给出明细，规范形式通过', { timeout: 120_000 }, async () => {
+describe('SQL Server：每版本读回真相（ADR 09）', () => {
+  test('原文 CHECK 闭环通过并采集精确增量 diff，规范形式 diff 为 null', { timeout: 120_000 }, async () => {
     if (!(await getMssqlAdminUrl())) return;
     const shadow = await createTestMssqlDb('ver_readback');
     try {
-      await expectRawRejectedThenCanonicalPasses(shadow.db, 'mssql');
+      await expectRawCapturesDiffAndCanonicalIsNull(shadow.db, 'mssql');
     } finally {
       await shadow.close();
     }

@@ -1,5 +1,5 @@
-// MSSQL 版本语义：不按版本分组（单一代表影子库，能力由影子库实测主版本决定），不推导项目规划目标版本；
-// 写后静态诊断（compatibility）单独按环境最低主版本检查原生 json / vector。
+// MSSQL 版本语义：按主版本（2019 = 15 < 2022 = 16 < 2025 = 17）分组选影（与 PG / MySQL 一致，最低主版本优先），
+// 不推导项目规划目标版本；写后静态诊断（compatibility）单独按环境最低主版本检查原生 json / vector。
 import type { DialectTargetInfo, DialectVersioning } from '../dialect.ts';
 import { checkMssqlCompatibility, mssqlCapabilities, mssqlMajorOf, mssqlReleaseYear } from './types.ts';
 
@@ -20,6 +20,12 @@ const mssqlTargetInfo = (versionNums: readonly (number | null | undefined)[]): D
 };
 
 export const mssqlVersioning: DialectVersioning = {
+  matrix: {
+    groupKeyOf: mssqlMajorOf,
+    groupLabel: (major) => `SQL Server ${mssqlReleaseYear(major)}`,
+    groupGranularity: '大版本',
+    publicMajorOfGroup: () => null,
+  },
   targetPlanOptions: () => undefined,
   // 数值版本号为 major * 10000 + minor（如 160000 → '16.0'）
   formatVersionNum: (versionNum) => `${Math.floor(versionNum / 10000)}.${versionNum % 10000}`,

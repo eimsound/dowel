@@ -25,19 +25,25 @@ describe('DialectVersioning', () => {
     expect(fmt('mssql', 150004)).toBe('15.4');
   });
 
-  it('版本组：PG 按大版本、MySQL 按主次版本，MSSQL / SQLite 不分组', () => {
+  it('版本组：PG 按大版本、MySQL 按主次版本、MSSQL 按主版本（2019 < 2022 < 2025），SQLite 不分组', () => {
     expect(versionGroupKeyOf('pg', 160004)).toBe(16);
     expect(versionGroupKeyOf('pg', 90600)).toBeNull();
     expect(versionGroupKeyOf('pg', null)).toBeNull();
     expect(versionGroupKeyOf('mysql', 80413)).toBe(804);
     expect(versionGroupKeyOf('mysql', 90700)).toBe(907);
     expect(versionGroupKeyOf('mysql', 999)).toBeNull();
-    expect(versionGroupKeyOf('mssql', 160000)).toBeNull();
+    expect(versionGroupKeyOf('mssql', 150000)).toBe(15);
+    expect(versionGroupKeyOf('mssql', 160000)).toBe(16);
+    expect(versionGroupKeyOf('mssql', 170000)).toBe(17);
+    expect(versionGroupKeyOf('mssql', 99999)).toBeNull();
+    expect(versionGroupKeyOf('mssql', null)).toBeNull();
     expect(versionGroupKeyOf('sqlite', 3054001)).toBeNull();
-    expect(getDialect('mssql').versioning.matrix).toBeUndefined();
     expect(getDialect('sqlite').versioning.matrix).toBeUndefined();
     expect(getDialect('pg').versioning.matrix?.groupLabel(16)).toBe('PG 16');
     expect(getDialect('mysql').versioning.matrix?.groupLabel(804)).toBe('MySQL 8.4');
+    expect(getDialect('mssql').versioning.matrix?.groupLabel(15)).toBe('SQL Server 2019');
+    expect(getDialect('mssql').versioning.matrix?.groupLabel(16)).toBe('SQL Server 2022');
+    expect(getDialect('mssql').versioning.matrix?.groupLabel(17)).toBe('SQL Server 2025');
   });
 
   it('对外大版本只对 PG 有值', () => {
