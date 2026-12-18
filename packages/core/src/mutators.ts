@@ -46,6 +46,7 @@ export const MAX_TEXT_ARG_LENGTH = 1_000_000;
 const text = z.string().max(MAX_TEXT_ARG_LENGTH, '文本太长：单个字段最多 100 万个字符');
 
 const columnDefaultArg = z.union([z.object({ expr: text.min(1) }), z.object({ nextval: id })]);
+const columnGeneratedArg = z.object({ expr: text.min(1), stored: z.boolean() }).strict();
 const sequenceOptionsArg = SequenceOptions.extend({
   increment: text.default('1'),
   min: text.nullable().default(null),
@@ -221,6 +222,9 @@ export const mutators = {
   ),
   setIdentity: def(z.object({ id, identity: z.object({ always: z.boolean() }).nullable() }), (m, a) =>
     E.setIdentity(m, a.id, a.identity),
+  ),
+  setGenerated: def(z.object({ id, generated: columnGeneratedArg.nullable() }), (m, a) =>
+    E.setGenerated(m, a.id, a.generated),
   ),
   setColumnExt: def(z.object({ id, ext: columnExtArg.nullable() }), (m, a) => E.setColumnExt(m, a.id, a.ext)),
   moveColumn: def(z.object({ id, before: id.nullable() }), (m, a) => E.moveColumn(m, a.id, a.before)),

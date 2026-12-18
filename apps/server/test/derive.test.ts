@@ -1006,6 +1006,34 @@ describe('pendingRefreshIds：MSSQL 持久化计算列的可空性（#145）', (
     runMutator(pgCur, 'setNotNull', { id: 'g', notNull: true });
     expect(pendingRefreshIds(pg, pgCur)).toEqual([]);
   });
+
+  test('setGenerated 修改生成列表达式或存储模式触发按需规范化，MSSQL 同时清掉过期 inferredNotNull（#189）', () => {
+    const good = mssqlBase();
+    setMssqlInferredNotNull(good.objects.g as Column, true);
+    expect(pendingRefreshIds(good, structuredClone(good))).toEqual([]);
+
+    const exprEdited = structuredClone(good);
+    runMutator(exprEdited, 'setGenerated', { id: 'g', generated: { expr: '[code]', stored: true } });
+    expect((exprEdited.objects.g as Column).ext?.mssql?.inferredNotNull).toBeUndefined();
+    expect(pendingRefreshIds(good, exprEdited)).toEqual(['g']);
+
+    const storedToggled = structuredClone(good);
+    runMutator(storedToggled, 'setGenerated', { id: 'g', generated: { expr: '([code])', stored: false } });
+    expect((storedToggled.objects.g as Column).ext?.mssql?.inferredNotNull).toBeUndefined();
+    expect(pendingRefreshIds(good, storedToggled)).toEqual(['g']);
+
+    const pg = base();
+    runMutator(pg, 'addColumn', {
+      table: 't',
+      column: { id: 'g', name: 'double', type: 'integer', generated: { expr: '(total * 2)', stored: true } },
+    });
+    const pgEdited = structuredClone(pg);
+    runMutator(pgEdited, 'setGenerated', { id: 'g', generated: { expr: 'total * 3', stored: true } });
+    expect(pendingRefreshIds(pg, pgEdited)).toEqual(['g']);
+    const pgToggled = structuredClone(pg);
+    runMutator(pgToggled, 'setGenerated', { id: 'g', generated: { expr: '(total * 2)', stored: false } });
+    expect(pendingRefreshIds(pg, pgToggled)).toEqual(['g']);
+  });
 });
 
 describe('pendingRefreshIds：表达式直接引用枚举、表内没有指向它的 typeRef 列（#146）', () => {

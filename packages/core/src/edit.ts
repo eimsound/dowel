@@ -1331,6 +1331,9 @@ export const setColumnExt = (m: Model, id: string, ext: ColumnExt | null) => {
   const c = get(m, id, 'column');
   assertNotPartitionChild(m, c.parent);
   if (m.dialect === 'sqlite' && ext?.sqlite?.autoincrement) {
+    if (c.generated !== null) {
+      throw new EditError('生成列不能启用 AUTOINCREMENT');
+    }
     const t = get(m, c.parent, 'table');
     if (t.ext?.sqlite?.withoutRowid) {
       throw new EditError('WITHOUT ROWID 表不能使用 AUTOINCREMENT');
@@ -1345,6 +1348,17 @@ export const setColumnExt = (m: Model, id: string, ext: ColumnExt | null) => {
   }
   if (m.dialect === 'mysql' && ext?.mysql) {
     assertMysqlSafeOption(ext.mysql.charset, '字符集名');
+    if (c.generated !== null) {
+      if (ext.mysql.autoIncrement) throw new EditError('生成列不能设为 AUTO_INCREMENT');
+      if (ext.mysql.onUpdateCurrentTimestamp) {
+        throw new EditError('生成列不能启用 ON UPDATE CURRENT_TIMESTAMP');
+      }
+    }
+  }
+  if (m.dialect === 'mssql' && ext?.mssql && c.generated !== null) {
+    if (ext.mssql.identity) throw new EditError('计算列不能设为 IDENTITY');
+    if (ext.mssql.sparse) throw new EditError('计算列不能设为 SPARSE');
+    if (ext.mssql.rowguidcol) throw new EditError('计算列不能设为 ROWGUIDCOL');
   }
   // ext.mssql.inferredNotNull 是派生字段（ADR 0019）：忽略调用方传入的值，整体替换 ext 时保留当前值
   const inferred = c.ext?.mssql?.inferredNotNull === true;
@@ -1579,6 +1593,9 @@ export const setNotNull = (m: Model, id: string, notNull: boolean) => {
   const c = get(m, id, 'column');
   assertNotPartitionChild(m, c.parent);
   normalizePartitionFamily(m, c.parent);
+  if (notNull && m.dialect === 'mssql' && c.generated && !c.generated.stored) {
+    throw new EditError('SQL Server 非 PERSISTED 计算列不能声明 NOT NULL');
+  }
   if (!notNull) {
     if (c.identity) throw new EditError('identity 列必须 NOT NULL');
     // SQL Server 持久化计算列去掉显式 NOT NULL 后若仍由引擎推断为非空，主键照样成立（ADR 0019）
@@ -1637,6 +1654,78 @@ export const setIdentity = (m: Model, id: string, identity: { always: boolean } 
     },
   };
   refreshDerivedNames(m, c.parent);
+};
+
+export const setGenerated = (m: Model, id: string, generated: { expr: string; stored: boolean } | null) => {
+  const c = get(m, id, 'column');
+  const d = getDialect(m.dialect);
+  assertNotPartitionChild(m, c.parent);
+  normalizePartitionFamily(m, c.parent);
+  if (generated === null) {
+    if (m.dialect === 'mssql' && !c.notNull && all(m, 'primaryKey').some((k) => k.columns.includes(id))) {
+      throw new EditError('主键列必须 NOT NULL，请先显式启用非空约束再取消计算列');
+    }
+    c.generated = null;
+    if (m.dialect === 'mssql') setMssqlInferredNotNull(c, false);
+    return;
+  }
+  if (!generated.expr.trim()) throw new EditError('生成列表达式不能为空');
+  if (c.default !== null) throw new EditError('生成列不能有默认值，请先清空默认值');
+  if (c.identity !== null) throw new EditError('IDENTITY 列不能设为生成列，请先取消自增（IDENTITY）');
+  if (m.dialect === 'pg') {
+    assertNotPartitionKeyCol(m, id, '设为生成列');
+  }
+  if (m.dialect === 'sqlite' && c.ext?.sqlite?.autoincrement) {
+    throw new EditError('AUTOINCREMENT 列不能设为生成列，请先取消 AUTOINCREMENT');
+  }
+  if (m.dialect === 'mysql') {
+    if (c.ext?.mysql?.autoIncrement) {
+      throw new EditError('AUTO_INCREMENT 列不能设为生成列，请先取消 AUTO_INCREMENT');
+    }
+    if (c.ext?.mysql?.onUpdateCurrentTimestamp) {
+      throw new EditError('生成列不能启用 ON UPDATE CURRENT_TIMESTAMP，请先取消该选项');
+    }
+  }
+  if (m.dialect === 'mssql') {
+    if (c.ext?.mssql?.identity) {
+      throw new EditError('IDENTITY 列不能设为计算列，请先取消 IDENTITY');
+    }
+    if (c.ext?.mssql?.sparse) {
+      throw new EditError('SPARSE 列不能设为计算列，请先取消 SPARSE');
+    }
+    if (c.ext?.mssql?.rowguidcol) {
+      throw new EditError('ROWGUIDCOL 列不能设为计算列，请先取消 ROWGUIDCOL');
+    }
+    if (!generated.stored) {
+      if (c.notNull) {
+        throw new EditError('SQL Server 非 PERSISTED 计算列不能声明 NOT NULL，请先取消非空约束');
+      }
+      if (all(m, 'primaryKey').some((k) => k.columns.includes(id))) {
+        throw new EditError('主键列不能设为非 PERSISTED 计算列');
+      }
+    }
+  }
+  checkExprColumns(m, c.parent, generated.expr);
+  if (d.exprReferences(generated.expr, c.name)) {
+    throw new EditError(`生成列 ${c.name} 的表达式不能引用自身`);
+  }
+  if (m.dialect === 'mysql') {
+    for (const other of columnsOf(m, c.parent)) {
+      if (
+        other.id !== id &&
+        other.ext?.mysql?.autoIncrement &&
+        d.exprReferences(generated.expr, other.name)
+      ) {
+        throw new EditError(`生成列 ${c.name} 不能引用 AUTO_INCREMENT 列 ${other.name}`);
+      }
+    }
+  }
+  const next = { expr: generated.expr, stored: generated.stored };
+  const changed = !deepEqual(c.generated, next);
+  c.generated = next;
+  if (m.dialect === 'mssql' && (!next.stored || changed)) {
+    setMssqlInferredNotNull(c, false);
+  }
 };
 
 export const moveColumn = (m: Model, id: string, before: string | null) => {

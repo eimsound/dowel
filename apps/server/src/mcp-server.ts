@@ -1033,6 +1033,7 @@ const PRIMITIVE_MUTATOR_DESCRIPTION =
 const PRIMITIVE_MUTATOR_DESCRIPTIONS: Readonly<Record<string, string>> = {
   addColumn: `${PRIMITIVE_MUTATOR_DESCRIPTION} ${PG_SERIAL_TYPE_NOTE} ${SQLITE_COLUMN_TYPE_NOTE}`,
   setColumnType: `${PRIMITIVE_MUTATOR_DESCRIPTION} ${PG_SERIAL_TYPE_NOTE} ${SQLITE_COLUMN_TYPE_NOTE}`,
+  setGenerated: `${PRIMITIVE_MUTATOR_DESCRIPTION} Set, update, or clear (null) a column's generated/computed definition ({ expr, stored }). Enforces dialect mutual exclusions (cannot coexist with default, identity, serial, autoIncrement, SPARSE, ROWGUIDCOL, ON UPDATE CURRENT_TIMESTAMP, PG partition key, or SQL Server non-PERSISTED NOT NULL) and clears stale SQL Server inferredNotNull.`,
   updateSequence: `${PRIMITIVE_MUTATOR_DESCRIPTION} Partial update of sequence options (type, increment, min, max, start, cache, cycle); validates bounds and cache rules per dialect (PostgreSQL / SQL Server).`,
 };
 
