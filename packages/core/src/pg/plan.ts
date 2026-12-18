@@ -2015,10 +2015,40 @@ const planWithIndexes = (
       }
     }
   };
+  // 删列 / 删表会级联删掉 OWNED BY 该列的序列；若序列在目标模型中保留（如 serial → 生成列，或解绑/改绑后删列删表），
+  // 须先解除归属再执行 DROP COLUMN / DROP TABLE，避免 PG 级联误删且后续 P13 找不到该序列
+  const unbindSurvivingSequences = (droppingCols: ReadonlySet<string>) => {
+    if (droppingCols.size === 0) return;
+    for (const s of all(cur, 'sequence')) {
+      if (s.ownedBy !== null && droppingCols.has(s.ownedBy) && find(to, s.id)?.kind === 'sequence') {
+        emit('sequenceOwnedBy', s.id, `ALTER SEQUENCE ${qname(cur, s)} OWNED BY NONE`);
+        s.ownedBy = null;
+      }
+    }
+  };
   // ───── P3 删需要重建的生成列（先删当前仍为生成列的列，避免普通列→生成列互转时被依赖它的生成列挡住） ─────
   const regenColsToDrop = [...regen]
     .map((id) => get(cur, id, 'column'))
     .sort((x, y) => (x.generated ? 0 : 1) - (y.generated ? 0 : 1));
+  const removedTables = removed
+    .filter((o): o is Table => o.kind === 'table')
+    .sort((x, y) => partitionDepth(from, y.id) - partitionDepth(from, x.id));
+  const colsToDrop = [
+    ...removed.filter((o): o is Column => o.kind === 'column'),
+    ...Object.values(cur.objects).filter(
+      (o): o is Column => o.kind === 'column' && syntheticDetached.has(o.id) && detaching.has(o.parent),
+    ),
+  ].sort((x, y) => (x.generated ? 0 : 1) - (y.generated ? 0 : 1));
+  const preDropCols = new Set<string>(regenColsToDrop.map((c) => c.id));
+  for (const o of removedTables) {
+    if (!Object.hasOwn(cur.objects, o.id)) continue;
+    for (const c of childrenOf(cur, o.id, 'column')) preDropCols.add(c.id);
+  }
+  for (const o of colsToDrop) {
+    if (!Object.hasOwn(cur.objects, o.id) || attachKeptCols.has(o.id)) continue;
+    preDropCols.add(o.id);
+  }
+  unbindSurvivingSequences(preDropCols);
   for (const c of regenColsToDrop) {
     emit('dropColumn', c.id, `ALTER TABLE ${T(c.parent)} DROP COLUMN ${ident(c.name)}`);
     dropWithColumn(c.id);
@@ -2033,9 +2063,6 @@ const planWithIndexes = (
     );
     return ancIds.size > 0 && all(cur, 'foreignKey').some((fk) => ancIds.has(fk.refTable));
   };
-  const removedTables = removed
-    .filter((o): o is Table => o.kind === 'table')
-    .sort((x, y) => partitionDepth(from, y.id) - partitionDepth(from, x.id));
   for (const o of removedTables) {
     if (!Object.hasOwn(cur.objects, o.id)) continue;
     const curT = get(cur, o.id, 'table');
@@ -2054,12 +2081,6 @@ const planWithIndexes = (
     delete cur.objects[o.id];
   }
   // ───── P5 删列（生成列先删，它们依赖普通列） ─────
-  const colsToDrop = [
-    ...removed.filter((o): o is Column => o.kind === 'column'),
-    ...Object.values(cur.objects).filter(
-      (o): o is Column => o.kind === 'column' && syntheticDetached.has(o.id) && detaching.has(o.parent),
-    ),
-  ].sort((x, y) => (x.generated ? 0 : 1) - (y.generated ? 0 : 1));
   for (const o of colsToDrop) {
     if (!Object.hasOwn(cur.objects, o.id)) continue;
     if (attachKeptCols.has(o.id)) continue; // 将在 P12h 随 ATTACH 吸收
@@ -3161,6 +3182,7 @@ const planWithIndexes = (
         return false;
       })
       .sort((x, y) => (x.generated ? 0 : 1) - (y.generated ? 0 : 1));
+    unbindSurvivingSequences(new Set(colsToDropOnChild.map((cc) => cc.id)));
     for (const cc of colsToDropOnChild) {
       emit('dropColumn', cc.id, `ALTER TABLE ${T(tId)} DROP COLUMN ${ident(cc.name)}`);
       dropWithColumn(cc.id);

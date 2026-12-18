@@ -9,6 +9,7 @@ import {
   createSequence,
   createTable,
   dropColumn,
+  dropSequence,
   dropTable,
   EditError,
   emptyModel,
@@ -36,6 +37,7 @@ import {
   setColumnType,
   setComment,
   setDefault,
+  setGenerated,
   setIdentity,
   setNotNull,
   setSequenceOwnedBy,
@@ -1187,5 +1189,218 @@ describe('全部写入入口：runMutator / paste / batch / 剪贴板 / MCP 宏'
     expect(macros.defineTable.description).toContain('serial4 / serial8 / serial2');
     expect(macros.alterColumn.description).toContain('serial4 / serial8 / serial2');
     expect(macros.alterColumn.description).toContain('setColumnType');
+  });
+});
+
+describe('pg/plan 存活序列在删列/删表/serial→生成列前解绑', () => {
+  test('单步 serial → generated（setGenerated）：先 OWNED BY NONE 再 DROP COLUMN，且回滚恢复归属', () => {
+    const { m: from, t } = setupPg('orders');
+    addColumn(from, t, { id: 'c_a', name: 'a', type: 'integer', notNull: true });
+    const idCol = addColumn(from, t, { id: 'c_id', name: 'id', type: 'serial' });
+    const seq = pgSerialOf(from, col(from, idCol))!.sequence;
+
+    const to = structuredClone(from);
+    setDefault(to, idCol, null);
+    setGenerated(to, idCol, { expr: '(a + 1)', stored: true });
+    expect(validate(to)).toEqual([]);
+    expect((to.objects[seq.id] as Sequence).ownedBy).toBeNull();
+
+    const up = plan(from, to, { pgMajor: 18 });
+    const unbindIdx = up.findIndex(
+      (s) => s.kind === 'sequenceOwnedBy' && s.target === seq.id && s.sql.endsWith('OWNED BY NONE'),
+    );
+    const dropIdx = up.findIndex((s) => s.kind === 'dropColumn' && s.target === idCol);
+    const addIdx = up.findIndex((s) => s.kind === 'addColumn' && s.target === idCol);
+    expect(unbindIdx).toBeGreaterThanOrEqual(0);
+    expect(dropIdx).toBeGreaterThan(unbindIdx);
+    expect(addIdx).toBeGreaterThan(dropIdx);
+    // 不得重复发射 OWNED BY NONE，且不得误删序列
+    expect(up.filter((s) => s.kind === 'sequenceOwnedBy' && s.target === seq.id)).toHaveLength(1);
+    expect(up.some((s) => s.kind === 'dropSequence' && s.target === seq.id)).toBe(false);
+
+    // 回滚：重新恢复普通列 + DEFAULT nextval + OWNED BY
+    const down = plan(to, from, { pgMajor: 18 });
+    expect(down.some((s) => s.kind === 'dropColumn' && s.target === idCol)).toBe(true);
+    expect(down.some((s) => s.kind === 'addColumn' && s.target === idCol)).toBe(true);
+    expect(
+      down.some(
+        (s) =>
+          s.kind === 'sequenceOwnedBy' && s.target === seq.id && s.sql.includes(`OWNED BY public.orders.id`),
+      ),
+    ).toBe(true);
+  });
+
+  test('alterColumn({ default: null, generated }) 将 serial 列转为生成列，以及 PG 17+ 原地 SET EXPRESSION AS', () => {
+    const { m: from, t } = setupPg('items');
+    addColumn(from, t, { id: 'c_a', name: 'a', type: 'integer', notNull: true });
+    const idCol = addColumn(from, t, { id: 'c_id', name: 'id', type: 'serial' });
+    const seqId = pgSerialOf(from, col(from, idCol))!.sequence.id;
+
+    const r1 = expandMacro(from, 'alterColumn', {
+      id: idCol,
+      default: null,
+      generated: { expr: '(a * 2)', stored: true },
+    });
+    expect(r1.names).toEqual(['setDefault', 'setGenerated']);
+    expect(validate(r1.m)).toEqual([]);
+    expect((r1.m.objects[seqId] as Sequence).ownedBy).toBeNull();
+
+    const up1 = plan(from, r1.m, { pgMajor: 18 });
+    const unbindIdx = up1.findIndex((s) => s.kind === 'sequenceOwnedBy' && s.target === seqId);
+    const dropIdx = up1.findIndex((s) => s.kind === 'dropColumn' && s.target === idCol);
+    expect(unbindIdx).toBeGreaterThanOrEqual(0);
+    expect(dropIdx).toBeGreaterThan(unbindIdx);
+
+    // PG 17+ 对已是 STORED 的生成列仅修改表达式时，应继续走原地 SET EXPRESSION AS
+    const r2 = expandMacro(r1.m, 'alterColumn', {
+      id: idCol,
+      generated: { expr: '(a * 3)', stored: true },
+    });
+    expect(r2.names).toEqual(['setGenerated']);
+    const up2 = plan(r1.m, r2.m, { pgMajor: 18 });
+    expect(up2.some((s) => s.kind === 'setGeneratedExpression' && s.target === idCol)).toBe(true);
+    expect(up2.some((s) => s.kind === 'dropColumn' && s.target === idCol)).toBe(false);
+  });
+
+  test('删列或删表时序列在目标模型保留（OWNED BY NONE 或改绑他列）：删前解绑且 P13 正确改绑', () => {
+    // 1. dropColumn + 序列解绑保留
+    {
+      const { m: from, t } = setupPg('t1');
+      addColumn(from, t, { id: 'c_keep', name: 'keep', type: 'integer', notNull: true });
+      const cDrop = addColumn(from, t, { id: 'c_drop', name: 'old_id', type: 'serial' });
+      const seqId = pgSerialOf(from, col(from, cDrop))!.sequence.id;
+
+      const to = structuredClone(from);
+      setSequenceOwnedBy(to, seqId, null);
+      dropColumn(to, cDrop);
+      expect(validate(to)).toEqual([]);
+
+      const steps = plan(from, to, { pgMajor: 18 });
+      const unbindIdx = steps.findIndex(
+        (s) => s.kind === 'sequenceOwnedBy' && s.target === seqId && s.sql.endsWith('OWNED BY NONE'),
+      );
+      const dropIdx = steps.findIndex((s) => s.kind === 'dropColumn' && s.target === cDrop);
+      expect(unbindIdx).toBeGreaterThanOrEqual(0);
+      expect(dropIdx).toBeGreaterThan(unbindIdx);
+      expect(steps.filter((s) => s.kind === 'sequenceOwnedBy' && s.target === seqId)).toHaveLength(1);
+    }
+
+    // 2. dropColumn + 序列改绑到新建列（升降级均正常）
+    {
+      const { m: from, t } = setupPg('t2');
+      const cDrop = addColumn(from, t, { id: 'c_old', name: 'old_id', type: 'serial' });
+      const seqId = pgSerialOf(from, col(from, cDrop))!.sequence.id;
+
+      const to = structuredClone(from);
+      const cNew = addColumn(to, t, { id: 'c_new', name: 'new_id', type: 'integer', notNull: true });
+      setSequenceOwnedBy(to, seqId, cNew);
+      dropColumn(to, cDrop);
+      expect(validate(to)).toEqual([]);
+
+      const up = plan(from, to, { pgMajor: 18 });
+      const unbindIdx = up.findIndex(
+        (s) => s.kind === 'sequenceOwnedBy' && s.target === seqId && s.sql.endsWith('OWNED BY NONE'),
+      );
+      const dropIdx = up.findIndex((s) => s.kind === 'dropColumn' && s.target === cDrop);
+      const rebindIdx = up.findIndex(
+        (s) =>
+          s.kind === 'sequenceOwnedBy' && s.target === seqId && s.sql.includes('OWNED BY public.t2.new_id'),
+      );
+      expect(unbindIdx).toBeGreaterThanOrEqual(0);
+      expect(dropIdx).toBeGreaterThan(unbindIdx);
+      expect(rebindIdx).toBeGreaterThan(dropIdx);
+
+      // 回滚时 c_new 被删，序列同样先解绑再删 c_new，最后重绑回 c_old
+      const down = plan(to, from, { pgMajor: 18 });
+      const dUnbindIdx = down.findIndex(
+        (s) => s.kind === 'sequenceOwnedBy' && s.target === seqId && s.sql.endsWith('OWNED BY NONE'),
+      );
+      const dDropIdx = down.findIndex((s) => s.kind === 'dropColumn' && s.target === cNew);
+      const dRebindIdx = down.findIndex(
+        (s) =>
+          s.kind === 'sequenceOwnedBy' && s.target === seqId && s.sql.includes('OWNED BY public.t2.old_id'),
+      );
+      expect(dUnbindIdx).toBeGreaterThanOrEqual(0);
+      expect(dDropIdx).toBeGreaterThan(dUnbindIdx);
+      expect(dRebindIdx).toBeGreaterThan(dDropIdx);
+    }
+
+    // 3. dropTable + 序列改绑到另一张表
+    {
+      const { m: from, s, t } = setupPg('old_tbl');
+      const cOld = addColumn(from, t, { id: 'c_old', name: 'id', type: 'serial' });
+      const seqId = pgSerialOf(from, col(from, cOld))!.sequence.id;
+      const t2 = createTable(from, s, 'new_tbl', 't2');
+      const cTarget = addColumn(from, t2, { id: 'c_target', name: 'id', type: 'integer', notNull: true });
+
+      const to = structuredClone(from);
+      setSequenceOwnedBy(to, seqId, cTarget);
+      dropTable(to, t);
+      expect(validate(to)).toEqual([]);
+
+      const up = plan(from, to, { pgMajor: 18 });
+      const unbindIdx = up.findIndex(
+        (s) => s.kind === 'sequenceOwnedBy' && s.target === seqId && s.sql.endsWith('OWNED BY NONE'),
+      );
+      const dropTblIdx = up.findIndex((s) => s.kind === 'dropTable' && s.target === t);
+      const rebindIdx = up.findIndex(
+        (s) =>
+          s.kind === 'sequenceOwnedBy' && s.target === seqId && s.sql.includes('OWNED BY public.new_tbl.id'),
+      );
+      expect(unbindIdx).toBeGreaterThanOrEqual(0);
+      expect(dropTblIdx).toBeGreaterThan(unbindIdx);
+      expect(rebindIdx).toBeGreaterThan(dropTblIdx);
+    }
+  });
+
+  test('随列/表一并删除的序列不发射多余 OWNED BY NONE 与 DROP SEQUENCE', () => {
+    // 1. dropColumn 自动带走归属序列
+    {
+      const { m: from, t } = setupPg('t_drop_col');
+      addColumn(from, t, { id: 'c_keep', name: 'keep', type: 'integer' });
+      const cDrop = addColumn(from, t, { id: 'c_drop', name: 'id', type: 'serial' });
+      const seqId = pgSerialOf(from, col(from, cDrop))!.sequence.id;
+
+      const to = structuredClone(from);
+      dropColumn(to, cDrop);
+      expect(to.objects[seqId]).toBeUndefined();
+
+      const steps = plan(from, to, { pgMajor: 18 });
+      expect(steps.some((s) => s.kind === 'sequenceOwnedBy' && s.target === seqId)).toBe(false);
+      expect(steps.some((s) => s.kind === 'dropSequence' && s.target === seqId)).toBe(false);
+    }
+
+    // 2. dropTable 自动带走归属序列
+    {
+      const { m: from, t } = setupPg('t_drop_tbl');
+      const cDrop = addColumn(from, t, { id: 'c_drop', name: 'id', type: 'serial' });
+      const seqId = pgSerialOf(from, col(from, cDrop))!.sequence.id;
+
+      const to = structuredClone(from);
+      dropTable(to, t);
+      expect(to.objects[seqId]).toBeUndefined();
+
+      const steps = plan(from, to, { pgMajor: 18 });
+      expect(steps.some((s) => s.kind === 'sequenceOwnedBy' && s.target === seqId)).toBe(false);
+      expect(steps.some((s) => s.kind === 'dropSequence' && s.target === seqId)).toBe(false);
+    }
+
+    // 3. serial → generated 且显式删除该序列：交给 DROP COLUMN 级联删掉，不发多余 OWNED BY NONE
+    {
+      const { m: from, t } = setupPg('t_gen_drop_seq');
+      addColumn(from, t, { id: 'c_a', name: 'a', type: 'integer', notNull: true });
+      const idCol = addColumn(from, t, { id: 'c_id', name: 'id', type: 'serial' });
+      const seqId = pgSerialOf(from, col(from, idCol))!.sequence.id;
+
+      const to = structuredClone(from);
+      setDefault(to, idCol, null);
+      setGenerated(to, idCol, { expr: '(a + 1)', stored: true });
+      dropSequence(to, seqId);
+      expect(validate(to)).toEqual([]);
+
+      const steps = plan(from, to, { pgMajor: 18 });
+      expect(steps.some((s) => s.kind === 'sequenceOwnedBy' && s.target === seqId)).toBe(false);
+      expect(steps.some((s) => s.kind === 'dropSequence' && s.target === seqId)).toBe(false);
+    }
   });
 });
