@@ -1,17 +1,28 @@
+import fc from 'fast-check';
 import { describe, expect, test } from 'vitest';
 
 import {
+  addColumn,
+  all,
   analyzeSequenceMigrationGuard,
   createSchema,
   createSequence,
+  createTable,
+  type Dialect,
   EditError,
   effectiveSequenceBounds,
   emptyModel,
   normalizeSequenceOptions,
   parseSequenceInt,
+  plan,
+  PlanError,
   readsOf,
   runMutator,
+  SEQUENCE_TYPE_LIMITS,
   type Sequence,
+  type SequenceOptions,
+  setColumnType,
+  setSequenceOwnedBy,
   updateSequence,
   validate,
   validateSequenceOptions,
@@ -68,7 +79,7 @@ describe('序列静态校验（PG / MSSQL）', () => {
     expect(errs.map((e) => e.code)).toEqual(['dialect_unsupported']);
   });
 
-  test('校验 increment 的非零、int64 最小负值及类型上下界约束', () => {
+  test('校验 increment 的非零、PG int64 范围与 MSSQL 类型上下界及跨度约束', () => {
     const base = {
       type: 'smallint' as const,
       increment: '1',
@@ -82,19 +93,63 @@ describe('序列静态校验（PG / MSSQL）', () => {
     expect(validateSequenceOptions('pg', { ...base, increment: '0' }).map((e) => e.code)).toContain(
       'increment_zero',
     );
+
+    // PG 允许 int64 全范围（含 -9223372036854775808 与超出 smallint/integer 上下界的值）
+    expect(validateSequenceOptions('pg', { ...base, increment: '100000' })).toEqual([]);
+    expect(validateSequenceOptions('pg', { ...base, increment: '-9223372036854775808' })).toEqual([]);
     expect(
-      validateSequenceOptions('pg', {
+      validateSequenceOptions('pg', { ...base, type: 'bigint', increment: '-9223372036854775808' }),
+    ).toEqual([]);
+    expect(validateSequenceOptions('pg', { ...base, increment: '9223372036854775807' })).toEqual([]);
+    expect(
+      validateSequenceOptions('pg', { ...base, increment: '-9223372036854775809' }).map((e) => e.code),
+    ).toEqual(['increment_out_of_range']);
+    expect(
+      validateSequenceOptions('pg', { ...base, increment: '9223372036854775808' }).map((e) => e.code),
+    ).toEqual(['increment_out_of_range']);
+
+    // MSSQL 要求 increment 在序列类型范围内（Msg 11708），但允许 bigint 的 -9223372036854775808（满足跨度时）
+    expect(validateSequenceOptions('mssql', { ...base, increment: '32768' }).map((e) => e.code)).toEqual([
+      'increment_out_of_range',
+    ]);
+    expect(validateSequenceOptions('mssql', { ...base, increment: '-32769' }).map((e) => e.code)).toEqual([
+      'increment_out_of_range',
+    ]);
+    expect(
+      validateSequenceOptions('mssql', { ...base, type: 'bigint', increment: '-9223372036854775808' }),
+    ).toEqual([]);
+
+    // MSSQL 要求 |increment| <= effMax - effMin（Msg 11701）
+    expect(validateSequenceOptions('mssql', { ...base, min: '10', max: '20', increment: '10' })).toEqual([]);
+    expect(validateSequenceOptions('mssql', { ...base, min: '10', max: '20', increment: '-10' })).toEqual([]);
+    expect(
+      validateSequenceOptions('mssql', { ...base, min: '10', max: '20', increment: '11' }).map((e) => e.code),
+    ).toEqual(['increment_exceeds_span']);
+    expect(
+      validateSequenceOptions('mssql', { ...base, min: '10', max: '20', increment: '-11' }).map(
+        (e) => e.code,
+      ),
+    ).toEqual(['increment_exceeds_span']);
+    // bigint 极限跨度边界：|-9223372036854775808| === 9223372036854775807 - (-1) 通过，min=0 时差 1 失败
+    expect(
+      validateSequenceOptions('mssql', {
         ...base,
         type: 'bigint',
+        min: '-1',
+        max: '9223372036854775807',
+        increment: '-9223372036854775808',
+      }),
+    ).toEqual([]);
+    expect(
+      validateSequenceOptions('mssql', {
+        ...base,
+        type: 'bigint',
+        min: '0',
+        max: '9223372036854775807',
         increment: '-9223372036854775808',
       }).map((e) => e.code),
-    ).toEqual(['increment_min_bigint']);
-    expect(validateSequenceOptions('pg', { ...base, increment: '32768' }).map((e) => e.code)).toContain(
-      'increment_out_of_range',
-    );
-    expect(validateSequenceOptions('mssql', { ...base, increment: '-32769' }).map((e) => e.code)).toContain(
-      'increment_out_of_range',
-    );
+    ).toEqual(['increment_exceeds_span']);
+
     expect(validateSequenceOptions('pg', { ...base, increment: '1.5' }).map((e) => e.code)).toContain(
       'invalid_int',
     );
@@ -144,7 +199,7 @@ describe('序列静态校验（PG / MSSQL）', () => {
     ).toEqual(['start_out_of_range']);
   });
 
-  test('PG 与 MSSQL cache 最小值规则差异', () => {
+  test('PG 与 MSSQL cache 上下限规则差异', () => {
     const base = {
       type: 'bigint' as const,
       increment: '1',
@@ -160,9 +215,16 @@ describe('序列静态校验（PG / MSSQL）', () => {
     expect(validateSequenceOptions('mssql', { ...base, cache: '-1' }).map((e) => e.code)).toEqual([
       'cache_min_mssql',
     ]);
+    // MSSQL cache 上限为 int32 最大值 2147483647（Msg 102）；PG 支持至 int64 最大值
+    expect(validateSequenceOptions('mssql', { ...base, cache: '2147483647' })).toEqual([]);
+    expect(validateSequenceOptions('mssql', { ...base, cache: '2147483648' }).map((e) => e.code)).toEqual([
+      'cache_max_mssql',
+    ]);
+    expect(validateSequenceOptions('pg', { ...base, cache: '2147483648' })).toEqual([]);
+    expect(validateSequenceOptions('pg', { ...base, cache: '9223372036854775807' })).toEqual([]);
     expect(
       validateSequenceOptions('pg', { ...base, cache: '9223372036854775808' }).map((e) => e.code),
-    ).toEqual(['cache_max']);
+    ).toEqual(['cache_max_pg']);
   });
 });
 
@@ -263,10 +325,55 @@ describe('createSequence / updateSequence 与 validate 集成', () => {
     (ms.objects[qm] as Sequence).options.max = '10';
     expect(validate(ms).some((msg) => msg.includes('sequence bad_ms：'))).toBe(true);
   });
+
+  test('PG 将步长超过 smallint 范围的 bigserial 缩窄为 smallserial 后 validate() 与 updateSequence 均正常', () => {
+    const m = emptyModel('pg');
+    const s = createSchema(m, 'public', 's1');
+    const t = createTable(m, s, 'items');
+    const colId = addColumn(m, t, { name: 'id', type: 'bigserial' });
+    const seq = all(m, 'sequence').find((o) => o.ownedBy === colId)!;
+    expect(seq).toBeDefined();
+
+    updateSequence(m, seq.id, { increment: '100000' });
+    setColumnType(m, colId, 'smallserial');
+
+    expect(seq.options.type).toBe('smallint');
+    expect(seq.options.increment).toBe('100000');
+    expect(validate(m)).toEqual([]);
+
+    updateSequence(m, seq.id, { cycle: true });
+    expect((m.objects[seq.id] as Sequence).options.cycle).toBe(true);
+    expect(effectiveSequenceBounds('pg', (m.objects[seq.id] as Sequence).options)).toEqual({
+      min: 1n,
+      max: 32767n,
+      start: 1n,
+    });
+  });
+
+  test('MSSQL 禁止设置序列归属列（ownedBy），但允许清回 null，且 validate 捕获原始 IR 残留', () => {
+    const m = emptyModel('mssql');
+    const s = createSchema(m, 'dbo', 's1');
+    const t = createTable(m, s, 'orders');
+    const c = addColumn(m, t, { name: 'id', type: 'int', notNull: true });
+    const q = createSequence(m, s, 'orders_seq');
+
+    expect(() => setSequenceOwnedBy(m, q, c)).toThrow(EditError);
+    expect(() => runMutator(m, 'setSequenceOwnedBy', { id: q, column: c })).toThrow(EditError);
+
+    // 原始 IR 强行写入 ownedBy 时，validate() 必须报错；随后允许通过 setSequenceOwnedBy(m, q, null) 清空恢复合法
+    (m.objects[q] as Sequence).ownedBy = c;
+    expect(validate(m).some((msg) => msg.includes('sequence orders_seq') && msg.includes('OWNED BY'))).toBe(
+      true,
+    );
+
+    setSequenceOwnedBy(m, q, null);
+    expect((m.objects[q] as Sequence).ownedBy).toBeNull();
+    expect(validate(m)).toEqual([]);
+  });
 });
 
 describe('序列有效边界与迁移规划拦截分析（ADR 08 §3 / #173 / #217 / #224）', () => {
-  test('effectiveSequenceBounds 计算 PG / MSSQL 默认 min / max / start', () => {
+  test('effectiveSequenceBounds 计算 PG / MSSQL 默认 min / max / start（含 PG 大步长与 int64 极小步长）', () => {
     expect(
       effectiveSequenceBounds('pg', {
         type: 'integer',
@@ -278,6 +385,30 @@ describe('序列有效边界与迁移规划拦截分析（ADR 08 §3 / #173 / #2
         cycle: false,
       }),
     ).toEqual({ min: 1n, max: 2147483647n, start: 1n });
+
+    expect(
+      effectiveSequenceBounds('pg', {
+        type: 'smallint',
+        increment: '100000',
+        min: null,
+        max: null,
+        start: null,
+        cache: '1',
+        cycle: false,
+      }),
+    ).toEqual({ min: 1n, max: 32767n, start: 1n });
+
+    expect(
+      effectiveSequenceBounds('pg', {
+        type: 'smallint',
+        increment: '-9223372036854775808',
+        min: null,
+        max: null,
+        start: null,
+        cache: '1',
+        cycle: false,
+      }),
+    ).toEqual({ min: -32768n, max: -1n, start: -1n });
 
     expect(
       effectiveSequenceBounds('pg', {
@@ -302,6 +433,22 @@ describe('序列有效边界与迁移规划拦截分析（ADR 08 §3 / #173 / #2
         cycle: false,
       }),
     ).toEqual({ min: -2147483648n, max: 2147483647n, start: -2147483648n });
+
+    expect(
+      effectiveSequenceBounds('mssql', {
+        type: 'bigint',
+        increment: '-9223372036854775808',
+        min: null,
+        max: null,
+        start: null,
+        cache: '0',
+        cycle: false,
+      }),
+    ).toEqual({
+      min: -9223372036854775808n,
+      max: 9223372036854775807n,
+      start: 9223372036854775807n,
+    });
   });
 
   test('PG 边界收紧或回滚越界触发 blocked 守护，显式保留原起始值放宽范围不触发', () => {
@@ -375,5 +522,135 @@ describe('序列有效边界与迁移规划拦截分析（ADR 08 §3 / #173 / #2
     ]);
     expect(analyzeSequenceMigrationGuard('mssql', base, { ...base, max: '5000' })).toEqual([]);
     expect(analyzeSequenceMigrationGuard('mysql', base, base)).toEqual([]);
+  });
+
+  test('fast-check 性质测试：analyzeSequenceMigrationGuard 与真实 plan()（up & down）在 PG / MSSQL 上完全等价', () => {
+    const seqTypeArb = fc.constantFrom<SequenceOptions['type']>('smallint', 'integer', 'bigint');
+
+    const validSeqOptionsArb = (dialect: 'pg' | 'mssql'): fc.Arbitrary<SequenceOptions> =>
+      seqTypeArb.chain((type) => {
+        const [typeMin, typeMax] = SEQUENCE_TYPE_LIMITS[type];
+        const boundaryValues = [
+          typeMin,
+          typeMin + 1n,
+          -100n,
+          -10n,
+          -1n,
+          0n,
+          1n,
+          10n,
+          100n,
+          typeMax - 1n,
+          typeMax,
+        ].filter((v) => v >= typeMin && v <= typeMax);
+        const boundArb = fc.oneof(
+          fc.constant<bigint | null>(null),
+          fc.constantFrom(...boundaryValues),
+          fc.bigInt({ min: typeMin, max: typeMax }),
+        );
+        const incPool =
+          dialect === 'pg'
+            ? [-9223372036854775808n, -100000n, -5n, -1n, 1n, 5n, 100000n, 9223372036854775807n]
+            : [typeMin, -10n, -1n, 1n, 10n, typeMax];
+        const incArb = fc.oneof(
+          fc.constantFrom(...incPool),
+          fc.bigInt({ min: -1000n, max: 1000n }).filter((v) => v !== 0n),
+        );
+        return fc
+          .record({
+            rawMin: boundArb,
+            rawMax: boundArb,
+            rawInc: incArb,
+            explicitStart: fc.boolean(),
+            startRatio: fc.integer({ min: 0, max: 4 }),
+            cache:
+              dialect === 'pg'
+                ? fc.constantFrom('1', '10', '9223372036854775807')
+                : fc.constantFrom('0', '1', '2147483647'),
+            cycle: fc.boolean(),
+          })
+          .map(({ rawMin, rawMax, rawInc, explicitStart, startRatio, cache, cycle }) => {
+            const desc = rawInc < 0n;
+            const defMin = dialect === 'pg' ? (desc ? typeMin : 1n) : typeMin;
+            const defMax = dialect === 'pg' ? (desc ? -1n : typeMax) : typeMax;
+            let min = rawMin;
+            let max = rawMax;
+            let effMin = min ?? defMin;
+            let effMax = max ?? defMax;
+            if (effMin >= effMax) {
+              if (effMin < typeMax) {
+                effMax = effMin + 1n;
+                max = effMax;
+              } else {
+                effMin = effMax - 1n;
+                min = effMin;
+              }
+            }
+            const span = effMax - effMin;
+            let inc = rawInc;
+            if (dialect === 'mssql') {
+              const absInc = inc < 0n ? -inc : inc;
+              if (absInc > span || inc < typeMin || inc > typeMax) {
+                const maxAllowed = span < typeMax ? span : typeMax;
+                inc = desc ? -maxAllowed : maxAllowed;
+              }
+            }
+            const start = explicitStart ? (effMin + (span * BigInt(startRatio)) / 4n).toString() : null;
+            return {
+              type,
+              increment: inc.toString(),
+              min: min === null ? null : min.toString(),
+              max: max === null ? null : max.toString(),
+              start,
+              cache,
+              cycle,
+            };
+          })
+          .filter((opts) => validateSequenceOptions(dialect, opts).length === 0);
+      });
+
+    const makeSeqModel = (dialect: Dialect, opts: SequenceOptions) => {
+      const m = emptyModel(dialect);
+      const sch = createSchema(m, dialect === 'mssql' ? 'dbo' : 'public', 's1');
+      createSequence(m, sch, 'seq_parity', opts, 'q1');
+      return m;
+    };
+
+    const planThrows = (from: ReturnType<typeof makeSeqModel>, to: ReturnType<typeof makeSeqModel>) => {
+      try {
+        plan(from, to);
+        return false;
+      } catch (e) {
+        if (e instanceof PlanError) return true;
+        throw e;
+      }
+    };
+
+    for (const dialect of ['pg', 'mssql'] as const) {
+      fc.assert(
+        fc.property(validSeqOptionsArb(dialect), validSeqOptionsArb(dialect), (fromOpts, toOpts) => {
+          const fromModel = makeSeqModel(dialect, fromOpts);
+          const toModel = makeSeqModel(dialect, toOpts);
+          const upBlocked = planThrows(fromModel, toModel);
+          const downBlocked = planThrows(toModel, fromModel);
+          const issues = analyzeSequenceMigrationGuard(dialect, fromOpts, toOpts);
+
+          expect(issues.length > 0).toBe(upBlocked || downBlocked);
+          if (dialect === 'pg') {
+            if (upBlocked) {
+              expect(issues.map((i) => i.code)).toContain('bounds_exclude_origin_start');
+            } else if (downBlocked) {
+              expect(issues.map((i) => i.code)).toContain('pg_rollback_excludes_target_start');
+            }
+          } else {
+            expect(upBlocked).toBe(downBlocked);
+            if (fromOpts.type !== toOpts.type) {
+              expect(issues.map((i) => i.code)).toEqual(['mssql_type_change']);
+            }
+          }
+        }),
+        { numRuns: 200 },
+      );
+    }
   });
 });

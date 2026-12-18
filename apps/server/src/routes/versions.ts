@@ -16,6 +16,7 @@ import {
   versionCreateSchema,
   type VersionDetail,
   type VersionInfo,
+  type VersionModel,
   type VersionRef,
   type VersionRetireResult,
   versionRetireSchema,
@@ -185,6 +186,17 @@ export const registerVersions = (app: Hono<Env>, ctx: AppContext) => {
     const a = await access(c, ctx, 'migration.read');
     const v = await loadVersion(db, a.pid, c.req.param('vid'));
     return c.json<VersionDetail>(await versionDetailOf(db, a.pid, v));
+  });
+
+  /** 读取单个已发布版本的不可变冻结模型快照（轻量只读，供工作区基线对比与检查器使用） */
+  app.get('/api/projects/:pid/versions/:vid/model', async (c) => {
+    const a = await access(c, ctx, 'project.read');
+    const [row] = await db.query<{ id: string; model: Model }>(
+      'select id, model from versions where id = $1 and project_id = $2',
+      [c.req.param('vid'), a.pid],
+    );
+    if (!row) throw new HTTPException(404, { message: '版本不存在' });
+    return c.json<VersionModel<Model>>({ id: row.id, model: row.model });
   });
 
   /**

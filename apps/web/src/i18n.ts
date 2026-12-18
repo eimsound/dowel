@@ -1141,7 +1141,7 @@ const zh = {
     sequenceMax: '最大值',
     sequenceStart: '起始值',
     sequenceCache: '缓存',
-    sequenceCachePlaceholderMssql: '0（NO CACHE）',
+    sequenceCachePlaceholderMssql: '填 0 表示 NO CACHE',
     sequenceCycle: '循环',
     sequenceOwnedBy: '所属列',
     sequenceOwnedByNone: '不关联列（独立序列）',
@@ -1150,21 +1150,22 @@ const zh = {
       dialectUnsupported: '当前方言不支持独立序列',
       invalidInt: '请输入合法十进制整数',
       incrementZero: '步长不能为 0',
-      incrementMinBigint: '步长不能为 -9223372036854775808',
       incrementOutOfRange: '步长超出 {{type}} 范围 [{{min}}, {{max}}]',
+      incrementExceedsSpan: '步长绝对值不能大于有效范围跨度（{{span}}）',
       minOutOfRange: '最小值超出 {{type}} 范围 [{{min}}, {{max}}]',
       maxOutOfRange: '最大值超出 {{type}} 范围 [{{min}}, {{max}}]',
       minGteMax: '有效最小值（{{min}}）必须严格小于有效最大值（{{max}}）',
       startOutOfRange: '起始值必须位于有效范围 [{{min}}, {{max}}] 内',
       cacheMinPg: 'PostgreSQL 序列缓存值必须 >= 1',
       cacheMinMssql: 'SQL Server 序列缓存值必须 >= 0（0 表示 NO CACHE）',
-      cacheMax: '缓存值不能超过 9223372036854775807',
+      cacheMaxPg: 'PostgreSQL 序列缓存值不能超过 9223372036854775807',
+      cacheMaxMssql: 'SQL Server 序列缓存值不能超过 2147483647',
     },
     seqGuard: {
       mssqlTypeChange:
-        '若该序列已发布，SQL Server 不支持原地修改数据类型，迁移规划将直接拦截（不会静默删建）；请新建目标类型序列并迁移引用，或确认安全后手动删除并重建。',
+        'SQL Server 不支持原地修改已发布序列的数据类型，迁移规划将直接拦截（不会静默删建）；请新建目标类型序列并迁移引用，或确认安全后手动删除并重建。',
       mssqlStartChange:
-        '若该序列已发布，SQL Server 不支持原地修改起始值，迁移规划将直接拦截（绝不静默 RESTART）；仅放宽边界时请显式保留原起始值，确需变更请新建或手动删除重建。',
+        'SQL Server 不支持原地修改已发布序列的起始值，迁移规划将直接拦截（绝不静默 RESTART）；仅放宽边界时请显式保留原起始值，确需变更请新建或手动删除重建。',
       boundsExcludeOriginStart:
         '新范围排除了原有效起始值，迁移规划将直接拦截（绝不静默 RESTART）；请保持原起始值仍在 [min, max] 内，确需跨起点收紧请手动删除并重建序列。',
       pgRollbackExcludesTargetStart:
@@ -3722,7 +3723,7 @@ const en: typeof zh = {
     sequenceMax: 'Maximum value',
     sequenceStart: 'Start value',
     sequenceCache: 'Cache',
-    sequenceCachePlaceholderMssql: '0 (NO CACHE)',
+    sequenceCachePlaceholderMssql: 'Enter 0 for NO CACHE',
     sequenceCycle: 'Cycle',
     sequenceOwnedBy: 'Owned by',
     sequenceOwnedByNone: 'None (standalone)',
@@ -3731,21 +3732,22 @@ const en: typeof zh = {
       dialectUnsupported: 'Standalone sequences are not supported in this dialect',
       invalidInt: 'Enter a valid decimal integer',
       incrementZero: 'Increment cannot be 0',
-      incrementMinBigint: 'Increment cannot be -9223372036854775808',
       incrementOutOfRange: 'Increment is outside {{type}} range [{{min}}, {{max}}]',
+      incrementExceedsSpan: 'Absolute increment cannot exceed the effective range span ({{span}})',
       minOutOfRange: 'Minimum value is outside {{type}} range [{{min}}, {{max}}]',
       maxOutOfRange: 'Maximum value is outside {{type}} range [{{min}}, {{max}}]',
       minGteMax: 'Effective minimum ({{min}}) must be strictly less than effective maximum ({{max}})',
       startOutOfRange: 'Start value must be within effective bounds [{{min}}, {{max}}]',
       cacheMinPg: 'PostgreSQL sequence cache must be >= 1',
       cacheMinMssql: 'SQL Server sequence cache must be >= 0 (0 means NO CACHE)',
-      cacheMax: 'Cache value cannot exceed 9223372036854775807',
+      cacheMaxPg: 'PostgreSQL sequence cache cannot exceed 9223372036854775807',
+      cacheMaxMssql: 'SQL Server sequence cache cannot exceed 2147483647',
     },
     seqGuard: {
       mssqlTypeChange:
-        'If this sequence is already published, SQL Server cannot alter its data type in place and migration planning will reject the change (never silently DROP + CREATE). Create a new sequence with the target type and migrate references, or delete and recreate it manually.',
+        'SQL Server cannot alter the data type of a published sequence in place, so migration planning will reject the change (never silently DROP + CREATE). Create a new sequence with the target type and migrate references, or delete and recreate it manually.',
       mssqlStartChange:
-        'If this sequence is already published, SQL Server cannot alter the start value in place and migration planning will reject the change (never silently RESTART). Keep the original start value explicitly when only widening bounds, or recreate the sequence manually.',
+        'SQL Server cannot alter the start value of a published sequence in place, so migration planning will reject the change (never silently RESTART). Keep the original start value explicitly when only widening bounds, or recreate the sequence manually.',
       boundsExcludeOriginStart:
         'Updated bounds exclude the original effective start value, so migration planning will reject the change (never silently RESTART). Keep the original start within [min, max], or delete and recreate the sequence manually.',
       pgRollbackExcludesTargetStart:

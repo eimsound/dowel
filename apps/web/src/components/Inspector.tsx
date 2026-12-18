@@ -1,9 +1,8 @@
 // 属性面板（DESIGN.md：属性面板）：编辑选中的表、枚举、序列；不透明对象只读显示 DDL。
 // 输入框是“草稿”：获得焦点时记下所依据对象的版本，保存时一并提交——期间别人改过这些对象，保存会被拒绝（04-ir-design.md 2.3）。
-import type { CanvasSection, PublishedTables, VersionInfo } from '@dowel/api';
+import type { CanvasSection, PublishedTables, VersionInfo, VersionModel } from '@dowel/api';
 import {
   all,
-  analyzeSequenceMigrationGuard,
   buildModelIndex,
   type Column,
   childrenOf,
@@ -83,9 +82,11 @@ import {
 import { useProject } from '../project.tsx';
 import { resolveTopLevelTableId } from '../sections.ts';
 import {
+  activePublishedHeadVersionId,
   eligibleSequenceOwnerColumns,
   formatSequenceGuardIssue,
   formatSequenceOptionError,
+  sequenceMigrationGuardIssues,
   sequenceOptionPlaceholders,
   type SequenceTranslator,
   sequenceTypeLabel,
@@ -3038,7 +3039,6 @@ const SequenceInspector = ({
   const typeId = useId();
   const typeErrId = useId();
   const ownedById = useId();
-  const [baselineOptions] = useState<SequenceOptions>(() => sequence.options);
   const [rejectedType, setRejectedType] = useState<SequenceOptions['type'] | null>(null);
 
   const versions = useQuery({
@@ -3046,7 +3046,19 @@ const SequenceInspector = ({
     queryFn: () => api<VersionInfo[]>('GET', `/api/projects/${pid}/versions`),
     refetchOnMount: false,
   });
-  const hasPublishedVersions = !versions.isPending && !versions.isError && (versions.data?.length ?? 0) > 0;
+  const activeHeadVersionId =
+    !versions.isPending && !versions.isError ? activePublishedHeadVersionId(versions.data) : null;
+  const publishedHead = useQuery({
+    queryKey: ['version-model', pid, activeHeadVersionId],
+    queryFn: () =>
+      api<VersionModel<Model>>('GET', `/api/projects/${pid}/versions/${activeHeadVersionId}/model`),
+    enabled: activeHeadVersionId !== null,
+    staleTime: Number.POSITIVE_INFINITY,
+  });
+  const publishedHeadModel =
+    activeHeadVersionId !== null && !publishedHead.isPending && !publishedHead.isError
+      ? publishedHead.data.model
+      : null;
 
   const placeholders = sequenceOptionPlaceholders(model.dialect, sequence.options);
   const typeErrObj = rejectedType
@@ -3061,9 +3073,7 @@ const SequenceInspector = ({
     () => (supportsOwnership ? eligibleSequenceOwnerColumns(model, sequence) : []),
     [model, sequence, supportsOwnership],
   );
-  const guardIssues = hasPublishedVersions
-    ? analyzeSequenceMigrationGuard(model.dialect, baselineOptions, sequence.options)
-    : [];
+  const guardIssues = sequenceMigrationGuardIssues(model.dialect, publishedHeadModel, sequence);
   const currentOwnerMissing =
     sequence.ownedBy !== null && !ownerColumns.some((c) => c.id === sequence.ownedBy);
 

@@ -1,10 +1,14 @@
+import type { VersionInfo } from '@dowel/api';
 import {
   all,
+  analyzeSequenceMigrationGuard,
   defaultSequenceMinMax,
   type Dialect,
   get,
   isDescendingSequence,
+  type Model,
   parseSequenceInt,
+  resolveSequenceBounds,
   SEQUENCE_TYPE_LIMITS,
   type Sequence,
   type SequenceGuardIssue,
@@ -113,10 +117,22 @@ export const formatSequenceOptionError = (
       return t('insp.seqErr.invalidInt');
     case 'increment_zero':
       return t('insp.seqErr.incrementZero');
-    case 'increment_min_bigint':
-      return t('insp.seqErr.incrementMinBigint');
-    case 'increment_out_of_range':
+    case 'increment_out_of_range': {
+      if (dialect === 'pg') {
+        const [bigMin, bigMax] = SEQUENCE_TYPE_LIMITS.bigint;
+        return t('insp.seqErr.incrementOutOfRange', {
+          type: 'bigint',
+          min: bigMin.toString(),
+          max: bigMax.toString(),
+        });
+      }
       return t('insp.seqErr.incrementOutOfRange', range);
+    }
+    case 'increment_exceeds_span': {
+      const resolved = dialect === 'mssql' ? resolveSequenceBounds('mssql', options) : null;
+      const span = resolved && resolved.max > resolved.min ? resolved.max - resolved.min : typeMax - typeMin;
+      return t('insp.seqErr.incrementExceedsSpan', { span: span.toString() });
+    }
     case 'min_out_of_range':
       return t('insp.seqErr.minOutOfRange', range);
     case 'max_out_of_range':
@@ -147,8 +163,10 @@ export const formatSequenceOptionError = (
       return t('insp.seqErr.cacheMinPg');
     case 'cache_min_mssql':
       return t('insp.seqErr.cacheMinMssql');
-    case 'cache_max':
-      return t('insp.seqErr.cacheMax');
+    case 'cache_max_pg':
+      return t('insp.seqErr.cacheMaxPg');
+    case 'cache_max_mssql':
+      return t('insp.seqErr.cacheMaxMssql');
   }
 };
 
@@ -175,6 +193,37 @@ export const eligibleSequenceOwnerColumns = (
   return out.sort(
     (a, b) => a.tableName.localeCompare(b.tableName) || a.columnName.localeCompare(b.columnName),
   );
+};
+
+/** 从项目版本列表中找出当前活跃主链链头版本 ID（排除已作废版本；无活跃版本返回 null） */
+export const activePublishedHeadVersionId = (
+  versions: readonly Pick<VersionInfo, 'id' | 'number' | 'latest' | 'retiredAt'>[] | undefined,
+): string | null => {
+  if (!versions?.length) return null;
+  const latestActive = versions.find((v) => v.latest && v.retiredAt === null);
+  if (latestActive) return latestActive.id;
+  let best: Pick<VersionInfo, 'id' | 'number'> | null = null;
+  for (const v of versions) {
+    if (v.retiredAt !== null) continue;
+    if (!best || v.number > best.number) best = v;
+  }
+  return best?.id ?? null;
+};
+
+/**
+ * 相对当前活跃已发布链头版本模型，计算草稿序列在迁移规划期会被 PlanError 拦截的变更：
+ * - 无活跃已发布版本（或尚在加载）时返回空数组；
+ * - 序列在已发布链头中不存在（新建未发布序列）时返回空数组；
+ * - 已存在于活跃链头时，直接以该不可变版本的序列选项作为基线对比当前草稿选项。
+ */
+export const sequenceMigrationGuardIssues = (
+  dialect: Dialect,
+  publishedHeadModel: Model | null | undefined,
+  sequence: Sequence,
+): SequenceGuardIssue[] => {
+  const published = publishedHeadModel?.objects[sequence.id];
+  if (!published || published.kind !== 'sequence') return [];
+  return analyzeSequenceMigrationGuard(dialect, published.options, sequence.options);
 };
 
 /** 格式化已发布序列在迁移规划期会被拦截的守护横幅文案 */

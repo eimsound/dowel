@@ -759,6 +759,16 @@ export const publishedTablesSchema = z.object({
 });
 export type PublishedTables = z.infer<typeof publishedTablesSchema>;
 
+/** 单个已发布版本的不可变冻结模型（GET /api/projects/:pid/versions/:vid/model） */
+export const versionModelSchema = z.object({
+  id: z.string(),
+  model: z.unknown(),
+});
+export interface VersionModel<TModel = unknown> {
+  id: string;
+  model: TModel;
+}
+
 /** 项目里还没有被验证覆盖到的环境（它的数据库完整版本号没有通过的验证记录；版本未知为 null） */
 export const uncoveredEnvironmentSchema = z.object({
   id: z.string(),

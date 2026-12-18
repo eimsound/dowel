@@ -294,6 +294,9 @@ const validateMssqlModel = (m: Model): string[] => {
         break;
       case 'sequence':
         claim(`obj:${o.parent}`, o.name, o.id);
+        if (o.ownedBy !== null) {
+          errs.push(`sequence ${o.name}：SQL Server 不支持序列归属列（OWNED BY）`);
+        }
         for (const err of validateSequenceOptions('mssql', o.options)) {
           errs.push(`sequence ${o.name}：${err.message}`);
         }

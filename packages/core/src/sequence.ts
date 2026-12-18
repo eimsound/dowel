@@ -10,6 +10,7 @@ export const SEQUENCE_TYPE_LIMITS: Readonly<Record<SequenceOptions['type'], read
 
 const SEQUENCE_INT64_MIN = -9223372036854775808n;
 const SEQUENCE_INT64_MAX = 9223372036854775807n;
+const SEQUENCE_MSSQL_CACHE_MAX = 2147483647n;
 
 export type SequenceOptionField = 'type' | 'increment' | 'min' | 'max' | 'start' | 'cache';
 
@@ -17,15 +18,16 @@ export type SequenceOptionErrorCode =
   | 'dialect_unsupported'
   | 'invalid_int'
   | 'increment_zero'
-  | 'increment_min_bigint'
   | 'increment_out_of_range'
+  | 'increment_exceeds_span'
   | 'min_out_of_range'
   | 'max_out_of_range'
   | 'min_gte_max'
   | 'start_out_of_range'
   | 'cache_min_pg'
   | 'cache_min_mssql'
-  | 'cache_max';
+  | 'cache_max_pg'
+  | 'cache_max_mssql';
 
 export interface SequenceOptionError {
   field: SequenceOptionField;
@@ -134,8 +136,9 @@ export const effectiveSequenceBounds = (
 ): SequenceBounds | null => {
   if (dialect !== 'pg' && dialect !== 'mssql') return null;
   const [typeMin, typeMax] = SEQUENCE_TYPE_LIMITS[options.type];
+  const [incMin, incMax] = dialect === 'pg' ? [SEQUENCE_INT64_MIN, SEQUENCE_INT64_MAX] : [typeMin, typeMax];
   const inc = parseSequenceInt(options.increment);
-  if (inc === null || inc === 0n || inc === SEQUENCE_INT64_MIN || inc < typeMin || inc > typeMax) {
+  if (inc === null || inc === 0n || inc < incMin || inc > incMax) {
     return null;
   }
 
@@ -166,25 +169,24 @@ export const validateSequenceOptions = (
   }
 
   const [typeMin, typeMax] = SEQUENCE_TYPE_LIMITS[options.type];
+  const [incMin, incMax] = dialect === 'pg' ? [SEQUENCE_INT64_MIN, SEQUENCE_INT64_MAX] : [typeMin, typeMax];
   const errors: SequenceOptionError[] = [];
 
   const inc = parseSequenceInt(options.increment);
+  let incValid = false;
   if (inc === null) {
     errors.push({ field: 'increment', code: 'invalid_int', message: '步长必须是合法整数' });
   } else if (inc === 0n) {
     errors.push({ field: 'increment', code: 'increment_zero', message: '步长不能为 0' });
-  } else if (inc === SEQUENCE_INT64_MIN) {
-    errors.push({
-      field: 'increment',
-      code: 'increment_min_bigint',
-      message: '步长不能为 -9223372036854775808',
-    });
-  } else if (inc < typeMin || inc > typeMax) {
+  } else if (inc < incMin || inc > incMax) {
+    const incRangeType = dialect === 'pg' ? 'bigint' : options.type;
     errors.push({
       field: 'increment',
       code: 'increment_out_of_range',
-      message: `步长超出 ${options.type} 范围 [${typeMin}, ${typeMax}]`,
+      message: `步长超出 ${incRangeType} 范围 [${incMin}, ${incMax}]`,
     });
+  } else {
+    incValid = true;
   }
 
   const desc = isDescendingSequence(options.increment);
@@ -239,6 +241,18 @@ export const validateSequenceOptions = (
     }
   }
 
+  if (dialect === 'mssql' && incValid && inc !== null && boundsValid) {
+    const absInc = inc < 0n ? -inc : inc;
+    const span = effMax - effMin;
+    if (absInc > span) {
+      errors.push({
+        field: 'increment',
+        code: 'increment_exceeds_span',
+        message: `步长绝对值 (${absInc}) 不能大于有效范围跨度 (${span})`,
+      });
+    }
+  }
+
   if (options.start !== null) {
     const parsedStart = parseSequenceInt(options.start);
     if (parsedStart === null) {
@@ -260,17 +274,21 @@ export const validateSequenceOptions = (
     errors.push({ field: 'cache', code: 'invalid_int', message: '缓存值必须是合法整数' });
   } else {
     const minCache = dialect === 'pg' ? 1n : 0n;
+    const maxCache = dialect === 'mssql' ? SEQUENCE_MSSQL_CACHE_MAX : SEQUENCE_INT64_MAX;
     if (parsedCache < minCache) {
       errors.push({
         field: 'cache',
         code: dialect === 'pg' ? 'cache_min_pg' : 'cache_min_mssql',
         message: dialect === 'pg' ? 'PG 序列缓存值必须 >= 1' : 'MSSQL 序列缓存值必须 >= 0（0 表示 NO CACHE）',
       });
-    } else if (parsedCache > SEQUENCE_INT64_MAX) {
+    } else if (parsedCache > maxCache) {
       errors.push({
         field: 'cache',
-        code: 'cache_max',
-        message: '缓存值不能超过 9223372036854775807',
+        code: dialect === 'mssql' ? 'cache_max_mssql' : 'cache_max_pg',
+        message:
+          dialect === 'mssql'
+            ? `MSSQL 序列缓存值不能超过 ${SEQUENCE_MSSQL_CACHE_MAX}`
+            : `PG 序列缓存值不能超过 ${SEQUENCE_INT64_MAX}`,
       });
     }
   }
