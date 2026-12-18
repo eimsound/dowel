@@ -700,4 +700,238 @@ describe('MSSQL 影子库句柄与适配器：close() 取消活跃 Request 并�
     expect(finished).toBe(true);
     expect(tdsClosed).toBe(true);
   });
+
+  test('MSSQL 事务终结严格串行（模拟 tedious _acquiredConnection 一次性约束）：语句间隙 abort 后 fn 抛错、reserve 子事务 mid-COMMIT 时 close、beforeCommit 内 abort 均绝不二次终结', async () => {
+    // 模拟 mssql@12.8.4 tedious/transaction.js 的真实约束：
+    // begin() 持有单一 _acquiredConnection；commit()/rollback() 结束时移除监听并置空 _acquiredConnection；
+    // 若在途终结期间再发起第二次 commit()/rollback()，第一个完成后置空连接，第二个必抛 TypeError 崩溃。
+    const createStrictTx = (gates: {
+      commitStarted?: Deferred;
+      commitGate?: Deferred;
+      rollbackStarted?: Deferred;
+      rollbackGate?: Deferred;
+    }) => {
+      let acquiredConnection: { removeListener: () => void } | null = null;
+      let inFlightEnd: 'commit' | 'rollback' | null = null;
+      const stats = { commitCalls: 0, rollbackCalls: 0, crashes: [] as unknown[] };
+      const tx = {
+        begin: async () => {
+          acquiredConnection = { removeListener: () => {} };
+        },
+        commit: async () => {
+          stats.commitCalls++;
+          if (!acquiredConnection)
+            throw Object.assign(new Error('Transaction has not begun.'), { code: 'ENOTBEGUN' });
+          if (inFlightEnd) {
+            const crash = new TypeError("Cannot read properties of null (reading 'commitTransaction')");
+            stats.crashes.push(crash);
+            throw crash;
+          }
+          inFlightEnd = 'commit';
+          gates.commitStarted?.resolve();
+          await gates.commitGate?.promise;
+          try {
+            acquiredConnection!.removeListener();
+          } catch (e) {
+            stats.crashes.push(e);
+            throw e;
+          } finally {
+            acquiredConnection = null;
+            inFlightEnd = null;
+          }
+        },
+        rollback: async () => {
+          stats.rollbackCalls++;
+          if (!acquiredConnection)
+            throw Object.assign(new Error('Transaction has not begun.'), { code: 'ENOTBEGUN' });
+          if (inFlightEnd) {
+            const crash = new TypeError("Cannot read properties of null (reading 'rollbackTransaction')");
+            stats.crashes.push(crash);
+            throw crash;
+          }
+          inFlightEnd = 'rollback';
+          gates.rollbackStarted?.resolve();
+          await gates.rollbackGate?.promise;
+          try {
+            acquiredConnection!.removeListener();
+          } catch (e) {
+            stats.crashes.push(e);
+            throw e;
+          } finally {
+            acquiredConnection = null;
+            inFlightEnd = null;
+          }
+        },
+      };
+      return { tx, stats };
+    };
+
+    // 场景 A：事务语句间隙 abortMssqlDb 启动 rollback，在 rollback 完成前 fn 抛出错误
+    {
+      const rollbackStarted = deferred();
+      const rollbackGate = deferred();
+      const enteredPause = deferred();
+      const pauseGate = deferred();
+      const strict = createStrictTx({ rollbackStarted, rollbackGate });
+      mssqlMock.txFactory = () => strict.tx;
+
+      const db = fromMssql({} as never);
+      let txSettled = false;
+      const txRun = settle(
+        runMssqlTransaction(db, async () => {
+          enteredPause.resolve();
+          await pauseGate.promise;
+          throw new Error('fn failed between statements');
+        }),
+      ).then((res) => {
+        txSettled = true;
+        return res;
+      });
+
+      await enteredPause.promise;
+      abortMssqlDb(db);
+      await rollbackStarted.promise;
+
+      // rollback 仍在途时恢复 fn 并抛错：catch 必须复用同一 rollback Promise，绝不发第二次 tx.rollback()
+      pauseGate.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(strict.stats.rollbackCalls).toBe(1);
+      expect(strict.stats.commitCalls).toBe(0);
+      expect(strict.stats.crashes).toEqual([]);
+      expect(txSettled).toBe(false);
+
+      rollbackGate.resolve();
+      const err = await txRun;
+      expect(err).toBeInstanceOf(Error);
+      expect((err as Error).message).toBe('fn failed between statements');
+      expect(strict.stats).toEqual({ commitCalls: 0, rollbackCalls: 1, crashes: [] });
+    }
+
+    // 场景 B：connectMssql().db.reserve() 子连接事务处于 mid-COMMIT 期间触发 c.close()
+    {
+      const commitStarted = deferred();
+      const commitGate = deferred();
+      const strict = createStrictTx({ commitStarted, commitGate });
+      let activeChildTx = 0;
+      let childPoolCloseWaiter: (() => void) | null = null;
+      let childPoolClosed = false;
+      let poolIndex = 0;
+
+      mssqlMock.poolFactory = () => {
+        const idx = poolIndex++;
+        return {
+          on: () => {},
+          connect: async () => {},
+          close: async () => {
+            if (idx === 1 && activeChildTx > 0) {
+              await new Promise<void>((r) => {
+                childPoolCloseWaiter = r;
+              });
+            }
+            if (idx === 1) childPoolClosed = true;
+          },
+        };
+      };
+      mssqlMock.txFactory = () => ({
+        begin: async () => {
+          activeChildTx++;
+          await strict.tx.begin();
+        },
+        commit: async () => {
+          try {
+            await strict.tx.commit();
+          } finally {
+            activeChildTx--;
+            if (activeChildTx === 0) childPoolCloseWaiter?.();
+          }
+        },
+        rollback: async () => {
+          try {
+            await strict.tx.rollback();
+          } finally {
+            activeChildTx--;
+            if (activeChildTx === 0) childPoolCloseWaiter?.();
+          }
+        },
+      });
+
+      const c = connectMssql(URL, 5);
+      const child = await c.db.reserve!();
+      const txRun = runMssqlTransaction(child, async () => 'committed-ok');
+      await commitStarted.promise;
+
+      // mid-COMMIT 期间关闭父连接：级联 abortMssqlDb(child) 必须复用在途 commit Promise，绝不并发 rollback
+      const closing = c.close();
+      expect(strict.stats.commitCalls).toBe(1);
+      expect(strict.stats.rollbackCalls).toBe(0);
+      expect(strict.stats.crashes).toEqual([]);
+
+      commitGate.resolve();
+      await expect(txRun).resolves.toBe('committed-ok');
+      await closing;
+      await Promise.resolve();
+      expect(childPoolClosed).toBe(true);
+      expect(strict.stats).toEqual({ commitCalls: 1, rollbackCalls: 0, crashes: [] });
+    }
+
+    // 场景 C：beforeCommit 钩子内发生 abortMssqlDb → 必须在 tx.commit() 前拦下并只走一次 rollback
+    {
+      const rollbackGate = deferred();
+      const strict = createStrictTx({ rollbackGate });
+      mssqlMock.txFactory = () => strict.tx;
+      const afterCommit = vi.fn();
+
+      const db = fromMssql({} as never);
+      const txRun = settle(
+        runMssqlTransaction(db, async () => 'never-committed', {
+          beforeCommit: () => {
+            abortMssqlDb(db);
+          },
+          afterCommit,
+        }),
+      );
+
+      rollbackGate.resolve();
+      const err = await txRun;
+      expect(err).toBeInstanceOf(Error);
+      expect((err as { code?: string }).code).toBe('ECONNCLOSED');
+      expect(afterCommit).not.toHaveBeenCalled();
+      expect(strict.stats).toEqual({ commitCalls: 0, rollbackCalls: 1, crashes: [] });
+    }
+
+    // 场景 D：在途 Request 尚未完成取消时重复调用 abortMssqlDb → 只 cancel 一次、绝不抢跑 rollback
+    {
+      const reqEntered = deferred();
+      const reqGate = deferred<{ recordset: unknown[] }>();
+      let cancelCalls = 0;
+      const strict = createStrictTx({});
+      mssqlMock.txFactory = () => strict.tx;
+      mssqlMock.requestFactory = () => ({
+        input: () => {},
+        query: async () => {
+          reqEntered.resolve();
+          return reqGate.promise;
+        },
+        batch: async () => ({ recordset: [] }),
+        cancel: () => {
+          cancelCalls++;
+        },
+      });
+
+      const db = fromMssql({} as never);
+      const txRun = settle(runMssqlTransaction(db, () => db.query('SELECT 1')));
+      await reqEntered.promise;
+
+      abortMssqlDb(db);
+      abortMssqlDb(db);
+      expect(cancelCalls).toBe(1);
+      expect(strict.stats.rollbackCalls).toBe(0);
+
+      reqGate.reject(Object.assign(new Error('Canceled.'), { code: 'ECANCEL' }));
+      const err = await txRun;
+      expect(err).toBeInstanceOf(Error);
+      expect(strict.stats).toEqual({ commitCalls: 0, rollbackCalls: 1, crashes: [] });
+    }
+  });
 });

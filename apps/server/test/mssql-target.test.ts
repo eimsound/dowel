@@ -29,11 +29,13 @@ import {
   setMssqlInferredNotNull,
 } from '@dowel/core';
 import {
+  abortMssqlDb,
   type Db,
   getEngine,
   isMetadataOnlyMssqlSql,
   mssqlErrorNumber,
   resetMssqlShadow,
+  runMssqlTransaction,
   stripMssqlImportNoise,
 } from '@dowel/engines';
 import { diffAgainst } from '@dowel/executor';
@@ -58,6 +60,7 @@ import { scrubUrl } from '../src/targets.ts';
 import {
   claimMssqlShadow,
   claimMssqlShadowOn,
+  connectMssql,
   dropMssqlSameInstanceShadow,
   ensureSameInstanceMssqlShadow,
   inspectMssqlTarget,
@@ -1568,6 +1571,133 @@ describe(`MSSQL (${MSSQL_VERSION}) target driver & server E2E`, () => {
       await expect(
         shadow1.importSql(assertImportable('CREATE TABLE [dbo].[t_no_reconnect] ([id] int);', 'mssql')),
       ).rejects.toBeInstanceOf(ShadowConfigChangedError);
+    } finally {
+      await t.close();
+    }
+  }, 120_000);
+
+  test('Issue #180 回归守门：真实 SQL Server 上事务语句间隙 abort 后抛错、reserve 子事务 mid-COMMIT 时 close、beforeCommit 内 close 均不触发 tedious 空指针崩溃', async () => {
+    const adminUrl = await getMssqlAdminUrl();
+    if (!adminUrl) return;
+    const t = await createTestMssqlDb('srv_tx_abort_race');
+    if (!t) return;
+
+    try {
+      await t.db.exec('CREATE TABLE [dbo].[tx_race] ([id] int NOT NULL);');
+
+      // 1. 事务语句间隙 abortMssqlDb(db) 后 fn 立刻抛错（修复前 5/5 必现 tedious _acquiredConnection 空指针崩溃）
+      for (let i = 0; i < 5; i++) {
+        const conn = await connectTestMssql(t.url);
+        try {
+          let entered!: () => void;
+          const enteredP = new Promise<void>((r) => {
+            entered = r;
+          });
+          let resume!: () => void;
+          const pauseP = new Promise<void>((r) => {
+            resume = r;
+          });
+
+          const txP = runMssqlTransaction(conn.db, async () => {
+            await conn.db.exec(`INSERT INTO [dbo].[tx_race] ([id]) VALUES (${100 + i})`);
+            entered();
+            await pauseP;
+            throw new Error(`boom-${i}`);
+          }).then(
+            () => null,
+            (e: unknown) => e,
+          );
+
+          await enteredP;
+          abortMssqlDb(conn.db);
+          resume();
+
+          const err = await txP;
+          expect(err).toBeInstanceOf(Error);
+          expect((err as Error).message).toBe(`boom-${i}`);
+        } finally {
+          await conn.close();
+        }
+      }
+      const afterCase1 = await t.db.query<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM [dbo].[tx_race]');
+      expect(Number(afterCase1[0]?.cnt)).toBe(0);
+
+      // 2. connectMssql().db.reserve() 子事务处于 mid-COMMIT 期间调用 c.close()
+      //    分别覆盖 microtask（刚进入 tx.commit）与 setImmediate（提交包已在途）两个竞态窗口
+      for (let i = 0; i < 6; i++) {
+        const c = connectMssql(t.url);
+        let child: Db | null = null;
+        const closing: { p: Promise<void> | null } = { p: null };
+        try {
+          child = await c.db.reserve!();
+          const useImmediate = i % 2 === 1;
+          const txResult = await runMssqlTransaction(
+            child,
+            async () => {
+              await child!.exec(`INSERT INTO [dbo].[tx_race] ([id]) VALUES (${200 + i})`);
+              return i;
+            },
+            {
+              beforeCommit: () => {
+                if (useImmediate) {
+                  setImmediate(() => {
+                    closing.p = c.close();
+                  });
+                } else {
+                  queueMicrotask(() => {
+                    closing.p = c.close();
+                  });
+                }
+              },
+            },
+          ).then(
+            (v) => ({ ok: true as const, value: v }),
+            (e: unknown) => ({ ok: false as const, error: e }),
+          );
+
+          await (closing.p ?? c.close());
+          expect(txResult.ok).toBe(true);
+          if (txResult.ok) expect(txResult.value).toBe(i);
+        } finally {
+          child?.release?.();
+          await c.close();
+        }
+      }
+      const afterCase2 = await t.db.query<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM [dbo].[tx_race]');
+      expect(Number(afterCase2[0]?.cnt)).toBe(6);
+
+      // 3. beforeCommit 钩子同步触发 c.close() → 在 tx.commit() 前拦下并安全回滚，绝不提交脏数据
+      {
+        const c = connectMssql(t.url);
+        let child: Db | null = null;
+        const closing: { p: Promise<void> | null } = { p: null };
+        try {
+          child = await c.db.reserve!();
+          const err = await runMssqlTransaction(
+            child,
+            async () => {
+              await child!.exec('INSERT INTO [dbo].[tx_race] ([id]) VALUES (999)');
+            },
+            {
+              beforeCommit: () => {
+                closing.p = c.close();
+              },
+            },
+          ).then(
+            () => null,
+            (e: unknown) => e,
+          );
+          if (closing.p) await closing.p;
+          expect(err).toBeInstanceOf(Error);
+        } finally {
+          child?.release?.();
+          await c.close();
+        }
+      }
+      const afterCase3 = await t.db.query<{ cnt: number }>(
+        'SELECT COUNT(*) AS cnt FROM [dbo].[tx_race] WHERE [id] = 999',
+      );
+      expect(Number(afterCase3[0]?.cnt)).toBe(0);
     } finally {
       await t.close();
     }

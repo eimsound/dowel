@@ -21,7 +21,7 @@ export interface ShadowConnection<C extends TargetConnection = TargetConnection>
  *   配置已经变了，旧影子库上得出的结论不能再用。底层驱动会主动取消服务端在途语句并有界返回：
  *   - PG：记录会话 `pg_backend_pid()`，关闭时经短超时带外连接发 `pg_cancel_backend($1)` 后结束连接，及时释放 `dowel_shadow` 咨询锁；
  *   - MySQL：记录会话 `CONNECTION_ID()`，关闭时经短超时带外连接发 `KILL QUERY <id>`，先销毁活跃独占连接再结束连接池，不阻塞 `close()`；
- *   - MSSQL：追踪活跃 `Request` 与事务，关闭时主动 `request.cancel()` 并回滚/中止未结束事务，使 `ConnectionPool.close()` 尽快返回。
+ *   - MSSQL：追踪活跃 `Request`、事务与底层 TDS 连接，关闭时主动 `request.cancel()` 并经单一入口回滚空闲事务（不与在途 `commit`/`rollback` 竞态），随后关闭连接池（超时强断底层 TDS 会话以触发服务端回滚并释放 `sp_getapplock`），使 `close()` 有界返回。
  */
 export const serialShadowConnection = <C extends TargetConnection = TargetConnection>(
   connect: () => C,

@@ -34,6 +34,7 @@ export interface MssqlConnState {
   pool: sql.ConnectionPool;
   config?: sql.config;
   activeTx: sql.Transaction | null;
+  rollbackActiveTx: (() => Promise<void>) | null;
   activeRequests: Set<sql.Request>;
   reservedChildren: Set<Db>;
   aborted: boolean;
@@ -150,6 +151,8 @@ const mssqlClosedError = (): Error & { code: string } => {
   return err;
 };
 
+const CANCELED_REQUESTS = new WeakSet<sql.Request>();
+
 /** 标记 MSSQL 连接已中止：主动 cancel 全部在途 Request、回滚无在途请求的活跃事务并级联中止已借出子连接 */
 export const abortMssqlDb = (db: Db | null | undefined): void => {
   if (!db) return;
@@ -158,15 +161,16 @@ export const abortMssqlDb = (db: Db | null | undefined): void => {
   st.aborted = true;
   const hadActiveRequests = st.activeRequests.size > 0;
   for (const req of [...st.activeRequests]) {
-    st.activeRequests.delete(req);
+    if (CANCELED_REQUESTS.has(req)) continue;
+    CANCELED_REQUESTS.add(req);
     try {
       req.cancel();
     } catch {
       // 忽略取消异常（连接可能已关闭或请求尚未开始）
     }
   }
-  if (!hadActiveRequests && st.activeTx) {
-    void st.activeTx.rollback().catch(() => {});
+  if (!hadActiveRequests && st.rollbackActiveTx) {
+    void st.rollbackActiveTx().catch(() => {});
   }
   for (const child of [...st.reservedChildren]) {
     abortMssqlDb(child);
@@ -182,6 +186,7 @@ export const fromMssql = (pool: sql.ConnectionPool, config?: sql.config): Db => 
     pool,
     config,
     activeTx: null,
+    rollbackActiveTx: null,
     activeRequests: new Set(),
     reservedChildren: new Set(),
     aborted: false,
@@ -286,20 +291,46 @@ export const runMssqlTransaction = async <T>(
   if (st.aborted) throw mssqlClosedError();
   const tx = new sql.Transaction(st.pool);
   await tx.begin();
+  let ending: Promise<void> | null = null;
+  // 串行化单事务终结入口：mssql/tedious 在 commit/rollback 完成时会释放并置空 _acquiredConnection，
+  // 并发第二次终结会在驱动回调里抛未捕获 TypeError 崩溃进程；统一缓存终结 Promise 使 abortMssqlDb 与 commit/catch 永不竞态。
+  const end = (op: 'commit' | 'rollback'): Promise<void> => {
+    if (ending) return ending;
+    let raw: Promise<void>;
+    try {
+      raw = op === 'commit' ? tx.commit() : tx.rollback();
+    } catch (err) {
+      raw = Promise.reject(err);
+    }
+    const p = raw.catch((err: unknown) => {
+      // 仅 EREQINPROG 时连接仍由当前事务持有且未释放，允许请求结束后重试回滚；
+      // 其余错误下 tedious 已释放并置空 _acquiredConnection，绝不再发起第二次终结。
+      if (mssqlErrorCode(err) === 'EREQINPROG' && ending === p) {
+        ending = null;
+      }
+      throw err;
+    });
+    ending = p;
+    return p;
+  };
   const prev = st.activeTx;
+  const prevRollback = st.rollbackActiveTx;
   st.activeTx = tx;
+  st.rollbackActiveTx = () => end('rollback');
   let r: T;
   try {
     if (st.aborted) throw mssqlClosedError();
     r = await fn();
     if (st.aborted) throw mssqlClosedError();
     hooks.beforeCommit?.();
-    await tx.commit();
-    st.activeTx = prev;
+    if (st.aborted) throw mssqlClosedError();
+    await end('commit');
   } catch (e) {
-    st.activeTx = prev;
-    await tx.rollback().catch(() => {});
+    await end('rollback').catch(() => {});
     throw e;
+  } finally {
+    st.activeTx = prev;
+    st.rollbackActiveTx = prevRollback;
   }
   hooks.afterCommit?.();
   return r;
