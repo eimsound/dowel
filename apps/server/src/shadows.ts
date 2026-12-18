@@ -99,10 +99,64 @@ interface CacheEntry {
   fingerprint: string;
 }
 
+/** 构造临时句柄之前捕获的失效代际，用于关闭 prepareShadow 期间的并发失效窗口 */
+export interface EphemeralToken {
+  readonly invalidationGen: number;
+  readonly globalInvalidationGen: number;
+}
+
+/** 借用已有环境构造临时影子库时的配置快照（与 Shadows.cache 使用同一套指纹口径） */
+export type EphemeralEnvSnapshot = Pick<
+  Env,
+  'name' | 'url' | 'shadowUrl' | 'production' | 'allowSameInstance' | 'schemas' | 'engineVersionNum'
+>;
+
+export interface TrackEphemeralOptions {
+  /** 借用的已有环境 ID（仅 attach 借用项目已有环境时传入） */
+  envId?: string;
+  /** 所属项目 ID（attach 传入；takeover / wizard 新建项目尚未落库时不传） */
+  projectId?: string;
+  /** 借用已有环境建影时的配置快照（与 envId + projectId 配对，用于配置变更核对） */
+  envSnapshot?: EphemeralEnvSnapshot;
+  /** 所属项目的 schema 范围快照（attach 使用新环境无 envId 时用于跨副本复核） */
+  projectSchemas?: string[] | null;
+  /** 本临时句柄使用的外部连接地址（用于步骤间复查 SSRF 白名单 guard） */
+  urls?: readonly string[];
+  /** 在 prepareShadow 之前通过 ephemeralToken() 捕获的失效代际 */
+  token?: EphemeralToken;
+}
+
+export interface TrackedEphemeralShadow {
+  /** 受生命周期保护的包装句柄：被失效或停机关闭时按原因抛出 ShadowConfigChangedError 或 ShadowShuttingDownError */
+  shadow: Shadow;
+  /**
+   * 在多步操作（如 verifyVersionChain 每个版本之前）复核句柄是否仍然有效：
+   * 任一项不通过则立即关闭底层句柄、移出跟踪集并抛 ShadowShuttingDownError / ShadowConfigChangedError。
+   */
+  assertValid(): Promise<void>;
+  /** 主动关闭底层句柄并从 Shadows 跟踪集移除（幂等，用于 finally 清理） */
+  close(): Promise<void>;
+  /** 仅从 Shadows 跟踪集解除跟踪（不关闭底层句柄；close() 已自动解除） */
+  release(): void;
+}
+
+interface EphemeralEntry {
+  shadow: Shadow;
+  envId?: string;
+  projectId?: string;
+  fingerprint?: string;
+  projectSchemasKey?: string;
+  urls: string[];
+  reason: 'config' | 'shutdown' | null;
+  closing: Promise<void> | null;
+}
+
 /** 构造期间遇到并发失效时的最大重试次数 */
 const MAX_PREPARE_ATTEMPTS = 3;
 
-const configFingerprint = (env: Env): string =>
+const schemasKey = (schemas: string[] | null | undefined): string => JSON.stringify(schemas ?? []);
+
+const configFingerprint = (env: EphemeralEnvSnapshot): string =>
   createHash('sha256')
     .update(
       JSON.stringify({
@@ -137,8 +191,15 @@ export class Shadows {
   private unsubBus: (() => void)[] = [];
   /** 环境 ID → 影子库（每个环境一个连接） */
   private cache = new Map<string, CacheEntry>();
+  /**
+   * 仅作生命周期失效跟踪的临时私有句柄集合（attach / takeover / wizard，Issue #182）：
+   * 绝不放入长生命周期复用缓存 `this.cache`，但统一响应 forget / forgetProject / forgetAll / 跨副本事件 / close。
+   */
+  private ephemerals = new Set<EphemeralEntry>();
   /** 失效代际计数：每次外部失效 / 重连 / 关闭时递增，防止并发 prepareShadow 把旧配置句柄回写缓存 */
   private invalidationGen = 0;
+  /** 全局失效代际（forgetAll / 总线重连 / close 时递增），用于判定非 DB 临时句柄构造期间是否发生全局失效 */
+  private globalInvalidationGen = 0;
   private closed = false;
 
   constructor(db: PlatformDb, guard?: ConnectionGuard, bus?: EventBus) {
@@ -290,7 +351,7 @@ export class Shadows {
       if (this.invalidationGen !== checked) continue;
       const stale = this.cache.get(id);
       if (stale && stale === hit && (stale.projectId !== pid || stale.fingerprint !== current.fingerprint)) {
-        await this.forgetLocal(id, false);
+        await this.evictCachedLocal(id);
       }
     }
   }
@@ -395,7 +456,7 @@ export class Shadows {
           stale === existing &&
           (stale.projectId !== pid || stale.fingerprint !== entry.fingerprint)
         ) {
-          await this.forgetLocal(id, false);
+          await this.evictCachedLocal(id);
         }
         continue;
       }
@@ -594,7 +655,177 @@ export class Shadows {
     return rows.some((r) => candidatePriority(r) < 3) ? 'configured' : 'none';
   }
 
-  /** 项目的 schema 范围变了或项目被删除：关闭并移除该项目下所有环境的影子库缓存，并广播给其他副本 */
+  /** 在调用 prepareShadow 构造临时私有句柄前调用：检查服务未停机并捕获当前失效代际 */
+  ephemeralToken(): EphemeralToken {
+    if (this.closed) throw new ShadowShuttingDownError();
+    return {
+      invalidationGen: this.invalidationGen,
+      globalInvalidationGen: this.globalInvalidationGen,
+    };
+  }
+
+  /**
+   * 为 attach / takeover / wizard 创建的临时私有句柄挂载生命周期失效跟踪（Issue #182）：
+   * - 不放入复用缓存 `this.cache`；
+   * - `forget(envId)` / `forgetProject(pid)` / `forgetAll()` / 跨副本 `shadows.forget` / 总线重连 / `close()`
+   *   会立即关闭匹配的临时句柄，并按原因抛出 `ShadowConfigChangedError` 或 `ShadowShuttingDownError`；
+   * - 返回的 `assertValid()` 供多步验证（如 `verifyVersionChain`）在每个步骤前复查最新 DB 配置与 `guard`。
+   */
+  async trackEphemeral(shadow: Shadow, options: TrackEphemeralOptions = {}): Promise<TrackedEphemeralShadow> {
+    if (this.closed) {
+      await shadow.close().catch(() => {});
+      throw new ShadowShuttingDownError();
+    }
+    const entry: EphemeralEntry = {
+      shadow,
+      envId: options.envId,
+      projectId: options.projectId,
+      fingerprint: options.envSnapshot ? configFingerprint(options.envSnapshot) : undefined,
+      projectSchemasKey:
+        !options.envId && options.projectId && options.projectSchemas !== undefined
+          ? schemasKey(options.projectSchemas)
+          : undefined,
+      urls: options.urls ? [...new Set(options.urls.filter(Boolean))] : [],
+      reason: null,
+      closing: null,
+    };
+    this.ephemerals.add(entry);
+
+    const abortError = (): ShadowConfigChangedError | ShadowShuttingDownError | null => {
+      if (entry.reason === 'shutdown' || this.closed) return new ShadowShuttingDownError();
+      if (entry.reason === 'config') return new ShadowConfigChangedError();
+      return null;
+    };
+
+    const failConfig = async (): Promise<never> => {
+      const reason = this.closed || entry.reason === 'shutdown' ? 'shutdown' : 'config';
+      await this.invalidateEphemeral(entry, reason);
+      throw reason === 'shutdown' ? new ShadowShuttingDownError() : new ShadowConfigChangedError();
+    };
+
+    const assertValid = async (): Promise<void> => {
+      const pre = abortError();
+      if (pre) {
+        await this.invalidateEphemeral(entry, pre instanceof ShadowShuttingDownError ? 'shutdown' : 'config');
+        throw pre;
+      }
+      if (entry.envId && entry.projectId) {
+        let latest: Env;
+        try {
+          latest = await this.env(entry.projectId, entry.envId);
+        } catch {
+          return failConfig();
+        }
+        const mid = abortError();
+        if (mid) {
+          await this.invalidateEphemeral(
+            entry,
+            mid instanceof ShadowShuttingDownError ? 'shutdown' : 'config',
+          );
+          throw mid;
+        }
+        if (entry.fingerprint && configFingerprint(latest) !== entry.fingerprint) {
+          return failConfig();
+        }
+        if (!latest.shadowUrl && latest.production && !latest.allowSameInstance) {
+          return failConfig();
+        }
+        if (this.guard) {
+          try {
+            await this.guard(latest.url);
+            if (latest.shadowUrl) await this.guard(latest.shadowUrl);
+          } catch {
+            return failConfig();
+          }
+        }
+      } else {
+        if (entry.projectId) {
+          let row: { schemas: string[] | null } | undefined;
+          try {
+            [row] = await this.db.query<{ schemas: string[] | null }>(
+              'select schemas from projects where id = $1',
+              [entry.projectId],
+            );
+          } catch {
+            return failConfig();
+          }
+          if (!row) return failConfig();
+          if (entry.projectSchemasKey !== undefined && schemasKey(row.schemas) !== entry.projectSchemasKey) {
+            return failConfig();
+          }
+        }
+        if (this.guard && entry.urls.length) {
+          for (const url of entry.urls) {
+            try {
+              await this.guard(url);
+            } catch {
+              return failConfig();
+            }
+          }
+        }
+      }
+      const post = abortError();
+      if (post) {
+        await this.invalidateEphemeral(
+          entry,
+          post instanceof ShadowShuttingDownError ? 'shutdown' : 'config',
+        );
+        throw post;
+      }
+    };
+
+    if (options.token) {
+      if (this.globalInvalidationGen !== options.token.globalInvalidationGen) {
+        await failConfig();
+      }
+      if ((entry.envId || entry.projectId) && this.invalidationGen !== options.token.invalidationGen) {
+        await assertValid();
+      }
+    }
+
+    const release = () => {
+      this.ephemerals.delete(entry);
+    };
+    const closeTracked = async () => {
+      release();
+      if (!entry.closing) {
+        entry.closing = shadow.close().catch(() => {});
+      }
+      await entry.closing;
+    };
+    const guarded = async <T>(fn: () => Promise<T>): Promise<T> => {
+      const pre = abortError();
+      if (pre) throw pre;
+      try {
+        const res = await fn();
+        const post = abortError();
+        if (post) throw post;
+        return res;
+      } catch (e) {
+        const post = abortError();
+        if (post) throw post;
+        throw e;
+      }
+    };
+
+    const wrapped: Shadow = {
+      importSql: (sql) => guarded(() => shadow.importSql(sql)),
+      verify: (from, to, opts) => guarded(() => shadow.verify(from, to, opts)),
+      verifyScripts: (from, to, up, down, opts) =>
+        guarded(() => shadow.verifyScripts(from, to, up, down, opts)),
+      canonicalize: (prev, next) => guarded(() => shadow.canonicalize(prev, next)),
+      ...(shadow.probeMssqlNotNull
+        ? {
+            probeMssqlNotNull: (model, ids) => guarded(() => shadow.probeMssqlNotNull!(model, ids)),
+          }
+        : {}),
+      close: closeTracked,
+    };
+
+    return { shadow: wrapped, assertValid, close: closeTracked, release };
+  }
+
+  /** 项目的 schema 范围变了或项目被删除：关闭并移除该项目下所有环境的影子库缓存及临时句柄，并广播给其他副本 */
   async forgetProject(pid: string) {
     const envIds = await this.forgetProjectLocal(pid);
     await this.publish({
@@ -604,10 +835,16 @@ export class Shadows {
     });
   }
 
-  /** 关闭并移除指定环境的影子库缓存，并广播给其他副本 */
+  /** 关闭并移除指定环境的影子库缓存及临时句柄，并广播给其他副本 */
   async forget(eid: string) {
     await this.forgetLocal(eid);
     await this.publish({ t: 'shadows.forget', envIds: [eid] });
+  }
+
+  /** 关闭并移除全部影子库缓存与跟踪中的临时句柄（如实例 SSRF 白名单变更），并广播给其他副本 */
+  async forgetAll() {
+    await this.clearLocal('config');
+    await this.publish({ t: 'shadows.forget', all: true });
   }
 
   /** 测试和排查用：这个环境是否还缓存着影子库连接 */
@@ -620,6 +857,11 @@ export class Shadows {
     return this.cache.size;
   }
 
+  /** 测试和排查用：当前正在跟踪的临时私有影子库句柄数（不在缓存中） */
+  get ephemeralSize(): number {
+    return this.ephemerals.size;
+  }
+
   /** 服务是否正在停机（Shadows 已关闭） */
   get isClosed(): boolean {
     return this.closed;
@@ -629,7 +871,7 @@ export class Shadows {
     this.closed = true;
     for (const off of this.unsubBus) off();
     this.unsubBus = [];
-    await this.clearLocal();
+    await this.clearLocal('shutdown');
   }
 
   private async publish(event: ClusterEventPayload) {
@@ -645,10 +887,10 @@ export class Shadows {
     if (!this.bus || event.origin === this.bus.replicaId) return;
     if (event.t !== 'shadows.forget') return;
     if (event.all) {
-      await this.clearLocal();
+      await this.clearLocal('config');
       return;
     }
-    // 同步递增代际：事件到达时还在 prepareShadow 的 forProject 会复核最新配置再决定是否入缓存
+    // 同步递增代际：事件到达时还在 prepareShadow 的 forProject / trackEphemeral 会复核最新配置
     this.invalidationGen++;
     const ids = new Set(event.envIds ?? []);
     if (event.projectId) {
@@ -656,8 +898,17 @@ export class Shadows {
         if (entry.projectId === event.projectId) ids.add(eid);
       }
     }
+    const matchingEphemerals: EphemeralEntry[] = [];
+    for (const entry of this.ephemerals) {
+      if ((entry.envId && ids.has(entry.envId)) || (event.projectId && entry.projectId === event.projectId)) {
+        matchingEphemerals.push(entry);
+      }
+    }
     for (const eid of ids) {
       await this.revalidateLocal(eid);
+    }
+    for (const entry of matchingEphemerals) {
+      await this.revalidateEphemeral(entry);
     }
   }
 
@@ -682,17 +933,76 @@ export class Shadows {
         continue;
       }
       if (this.invalidationGen !== gen && round < MAX_PREPARE_ATTEMPTS) continue;
-      if (fingerprint !== hit.fingerprint) await this.forgetLocal(eid, false);
+      if (fingerprint !== hit.fingerprint) await this.evictCachedLocal(eid);
       return;
     }
   }
 
-  private async handleBusReconnect() {
-    await this.clearLocal();
+  /** 远端失效事件 → 按平台库最新配置与 guard 复核本地跟踪的临时私有句柄 */
+  private async revalidateEphemeral(entry: EphemeralEntry) {
+    if (!this.ephemerals.has(entry)) return;
+    const reason = () => (this.closed ? 'shutdown' : 'config');
+    if (entry.envId && entry.projectId) {
+      let latest: Env;
+      try {
+        latest = await this.env(entry.projectId, entry.envId);
+      } catch {
+        await this.invalidateEphemeral(entry, reason());
+        return;
+      }
+      if (
+        (entry.fingerprint && configFingerprint(latest) !== entry.fingerprint) ||
+        (!latest.shadowUrl && latest.production && !latest.allowSameInstance)
+      ) {
+        await this.invalidateEphemeral(entry, reason());
+        return;
+      }
+      if (this.guard) {
+        try {
+          await this.guard(latest.url);
+          if (latest.shadowUrl) await this.guard(latest.shadowUrl);
+        } catch {
+          await this.invalidateEphemeral(entry, reason());
+        }
+      }
+      return;
+    }
+    if (entry.projectId) {
+      try {
+        const [row] = await this.db.query<{ schemas: string[] | null }>(
+          'select schemas from projects where id = $1',
+          [entry.projectId],
+        );
+        if (
+          !row ||
+          (entry.projectSchemasKey !== undefined && schemasKey(row.schemas) !== entry.projectSchemasKey)
+        ) {
+          await this.invalidateEphemeral(entry, reason());
+        }
+      } catch {
+        await this.invalidateEphemeral(entry, reason());
+      }
+    }
   }
 
-  private async forgetLocal(eid: string, bump = true) {
-    if (bump) this.invalidationGen++;
+  private async handleBusReconnect() {
+    await this.clearLocal('config');
+  }
+
+  private invalidateEphemeral(entry: EphemeralEntry, reason: 'config' | 'shutdown'): Promise<void> {
+    if (reason === 'shutdown' || entry.reason === null) {
+      entry.reason = reason;
+    }
+    this.ephemerals.delete(entry);
+    if (!entry.closing) {
+      entry.closing = entry.shadow.close().catch((e) => {
+        console.error(`关闭临时影子库连接失败（env=${entry.envId ?? 'ephemeral'}）`, e);
+      });
+    }
+    return entry.closing;
+  }
+
+  private async evictCachedLocal(eid: string) {
     const hit = this.cache.get(eid);
     this.cache.delete(eid);
     if (hit) {
@@ -702,8 +1012,22 @@ export class Shadows {
     }
   }
 
+  private async forgetLocal(eid: string) {
+    this.invalidationGen++;
+    const reason = this.closed ? 'shutdown' : 'config';
+    const matchingEphemerals: EphemeralEntry[] = [];
+    for (const entry of this.ephemerals) {
+      if (entry.envId === eid) matchingEphemerals.push(entry);
+    }
+    await Promise.all([
+      this.evictCachedLocal(eid),
+      ...matchingEphemerals.map((entry) => this.invalidateEphemeral(entry, reason)),
+    ]);
+  }
+
   private async forgetProjectLocal(pid: string): Promise<string[]> {
     this.invalidationGen++;
+    const reason = this.closed ? 'shutdown' : 'config';
     const ids = new Set<string>();
     const toClose: [string, CacheEntry][] = [];
     for (const [eid, entry] of this.cache.entries()) {
@@ -713,13 +1037,21 @@ export class Shadows {
         this.cache.delete(eid);
       }
     }
-    await Promise.all(
-      toClose.map(([eid, entry]) =>
+    const matchingEphemerals: EphemeralEntry[] = [];
+    for (const entry of this.ephemerals) {
+      if (entry.projectId === pid) {
+        if (entry.envId) ids.add(entry.envId);
+        matchingEphemerals.push(entry);
+      }
+    }
+    await Promise.all([
+      ...toClose.map(([eid, entry]) =>
         entry.shadow.close().catch((e) => {
           console.error(`关闭影子库连接失败（env=${eid}）`, e);
         }),
       ),
-    );
+      ...matchingEphemerals.map((entry) => this.invalidateEphemeral(entry, reason)),
+    ]);
     const rows = await this.db
       .query<{ id: string }>('select id from environments where project_id = $1', [pid])
       .catch(() => []);
@@ -743,16 +1075,20 @@ export class Shadows {
     }
   }
 
-  private async clearLocal() {
+  private async clearLocal(reason: 'config' | 'shutdown' = 'config') {
     this.invalidationGen++;
+    this.globalInvalidationGen++;
     const entries = [...this.cache.entries()];
     this.cache.clear();
-    await Promise.all(
-      entries.map(([eid, entry]) =>
+    const ephemerals = [...this.ephemerals];
+    const effectiveReason = this.closed ? 'shutdown' : reason;
+    await Promise.all([
+      ...entries.map(([eid, entry]) =>
         entry.shadow.close().catch((e) => {
           console.error(`关闭影子库连接失败（env=${eid}）`, e);
         }),
       ),
-    );
+      ...ephemerals.map((entry) => this.invalidateEphemeral(entry, effectiveReason)),
+    ]);
   }
 }

@@ -8,6 +8,7 @@
 import {
   type ProjectCreated,
   type ProjectWizard,
+  type StoredVerifyReport,
   type TakeoverInspectResult,
   takeoverInspectSchema,
   type WizardEvent,
@@ -37,7 +38,8 @@ import { type GroupRow, pickProjectSlug, projectSlugTaken } from '../groups.ts';
 import { effectiveProjectRole, type RoleLookup } from '../roles.ts';
 import { encrypt, SecretError, scrubSecrets } from '../secrets.ts';
 import { readSettings } from '../settings.ts';
-import { type Shadow, ShadowError } from '../shadow.ts';
+import { ShadowConfigChangedError, ShadowError, ShadowShuttingDownError } from '../shadow.ts';
+import type { TrackedEphemeralShadow } from '../shadows.ts';
 import { sseSender } from '../sse.ts';
 import {
   pickShadow,
@@ -181,6 +183,7 @@ export const runTakeover = (c: Context<Env>, ctx: AppContext, b: ProjectWizard, 
     assertUrlMatchesDialect(e.url, dialect);
     if (e.shadowUrl) assertUrlMatchesDialect(e.shadowUrl, dialect);
   }
+  if (ctx.shadows.isClosed) throw new ShadowShuttingDownError();
   connectionLimit(c, ctx, environments.length);
 
   c.header('X-Accel-Buffering', 'no');
@@ -188,20 +191,22 @@ export const runTakeover = (c: Context<Env>, ctx: AppContext, b: ProjectWizard, 
     const send = sseSender<WizardEvent>(stream);
     let stage: WizardStage = 'connect';
     let committed = false;
-    let shadow: Shadow | null = null;
+    let tracked: TrackedEphemeralShadow | null = null;
     let createdShadow: { targetUrl: string; name: string } | null = null;
     const closeShadow = async () => {
-      const s = shadow;
-      shadow = null;
-      await s?.close();
+      const t = tracked;
+      tracked = null;
+      await t?.close();
     };
-    const cleanupShadow = async () => {
+    const cleanupShadow = async (skipDrop = false) => {
       // 先关闭本请求自己的影子库连接，再尝试删库（不带 WITH (FORCE)，避免被自身连接阻塞）
       await closeShadow();
       if (!committed && createdShadow) {
         const s = createdShadow;
         createdShadow = null;
-        await dropSameInstanceShadow(s.targetUrl, s.name, ctx.guard, dialect);
+        if (!skipDrop && !ctx.shadows.isClosed) {
+          await dropSameInstanceShadow(s.targetUrl, s.name, ctx.guard, dialect);
+        }
       }
     };
     const project: ProjectCreated = {
@@ -276,17 +281,29 @@ export const runTakeover = (c: Context<Env>, ctx: AppContext, b: ProjectWizard, 
         .map((v) => ({ id: v.versionId, number: v.number, name: v.name }));
       stage = 'verify';
       await send({ stage });
-      const prepared = await pickShadow(environments, unionScopes(merged.versions), ctx.guard, dialect);
-      shadow = prepared.shadow;
-      createdShadow = prepared.created;
-      const verifiedReports = await verifyVersionChain({
-        shadow,
-        shadowLabel: prepared.label,
-        versions: merged.versions,
-        onVersion: async (v, i, total) => {
-          await send({ stage: 'verify', detail: `v${v.number} (${i + 1}/${total})` });
-        },
-      });
+      let verifiedReports: Map<string, StoredVerifyReport>;
+      try {
+        const prepared = await pickShadow(
+          environments,
+          unionScopes(merged.versions),
+          ctx.guard,
+          dialect,
+          ctx.shadows,
+        );
+        tracked = prepared.tracked ?? null;
+        createdShadow = prepared.created;
+        verifiedReports = await verifyVersionChain({
+          shadow: prepared.shadow,
+          shadowLabel: prepared.label,
+          versions: merged.versions,
+          beforeVersion: () => tracked?.assertValid(),
+          onVersion: async (v, i, total) => {
+            await send({ stage: 'verify', detail: `v${v.number} (${i + 1}/${total})` });
+          },
+        });
+      } finally {
+        await closeShadow();
+      }
 
       stage = 'write';
       await send({ stage });
@@ -508,11 +525,17 @@ export const runTakeover = (c: Context<Env>, ctx: AppContext, b: ProjectWizard, 
         await send({ stage: 'done', project });
         return;
       }
-      // 提交之前失败：清理本次新建的同实例影子库
-      await cleanupShadow();
+      // 提交之前失败：清理本次新建的同实例影子库（服务停机或白名单/配置已变更时不再回连删库）
+      const skipDrop = e instanceof ShadowShuttingDownError || e instanceof ShadowConfigChangedError;
+      await cleanupShadow(skipDrop);
       let code: string | undefined;
       let message: string;
-      if (e instanceof TakeoverRejected || (e instanceof ExecutorError && e.code !== 'unexpected')) {
+      if (
+        e instanceof TakeoverRejected ||
+        e instanceof ShadowConfigChangedError ||
+        e instanceof ShadowShuttingDownError ||
+        (e instanceof ExecutorError && e.code !== 'unexpected')
+      ) {
         code = e.code;
         message = e.message;
       } else if (

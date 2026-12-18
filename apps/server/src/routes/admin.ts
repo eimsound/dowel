@@ -88,6 +88,10 @@ export const registerAdmin = (app: Hono<Env>, ctx: AppContext) => {
         message: '还没有配置任何 OIDC 登录方式，不能关闭密码登录',
       });
     const next = await writeSettings(db, b);
+    // SSRF 连接白名单变更后立即失效全部缓存与临时影子库句柄，避免已有连接继续访问新白名单禁止的地址（Issue #182）
+    if (b.connectionAllowlist !== undefined) {
+      await ctx.shadows.forgetAll();
+    }
     await audit(
       db,
       c,
