@@ -16,7 +16,7 @@ import {
 import type { Model } from '../ir.ts';
 import { type ModelIndex, partitionAncestors } from '../model.ts';
 import { tokenize } from './expr.ts';
-import { chooseName, joinNames } from './naming.ts';
+import { joinNames, makeObjectName } from './naming.ts';
 import { resolvePartitionBy } from './partition.ts';
 import { ident } from './quote.ts';
 import { parsePgSerialType } from './serial.ts';
@@ -136,54 +136,77 @@ class PgClipboardNamespace extends ClipboardNamespace {
     }
   }
 
+  private reservePgDerived(
+    scope: readonly string[],
+    name1: string,
+    name2: string | null,
+    label: string,
+    isTaken: (n: string) => boolean,
+    reserve: (n: string) => void,
+  ): void {
+    const n2 = name2 || null;
+    this.reserveDerived(
+      scope,
+      label,
+      name1,
+      n2,
+      (pass) => makeObjectName(name1, n2, pass === 0 ? label : `${label}${pass}`),
+      isTaken,
+      reserve,
+    );
+  }
+
   reserveDerivedName(input: DerivedNameInput): void {
     const { schemaId, tableId, tableName, obj } = input;
     switch (obj.kind) {
       case 'primaryKey':
-        this.addKey(
-          schemaId,
-          tableId,
-          'primaryKey',
-          chooseName(tableName, null, 'pkey', (n) => this.isKeyTaken(schemaId, tableId, 'primaryKey', n)),
+        this.reservePgDerived(
+          ['relCon', schemaId, tableId],
+          tableName,
+          null,
+          'pkey',
+          (n) => this.isKeyTaken(schemaId, tableId, 'primaryKey', n),
+          (n) => this.addKey(schemaId, tableId, 'primaryKey', n),
         );
         break;
       case 'unique':
-        this.addKey(
-          schemaId,
-          tableId,
-          'unique',
-          chooseName(tableName, joinNames(input.columnNames(obj.columns)), 'key', (n) =>
-            this.isKeyTaken(schemaId, tableId, 'unique', n),
-          ),
+        this.reservePgDerived(
+          ['relCon', schemaId, tableId],
+          tableName,
+          joinNames(input.columnNames(obj.columns)),
+          'key',
+          (n) => this.isKeyTaken(schemaId, tableId, 'unique', n),
+          (n) => this.addKey(schemaId, tableId, 'unique', n),
         );
         break;
       case 'foreignKey':
-        this.addKey(
-          schemaId,
-          tableId,
-          'foreignKey',
-          chooseName(tableName, joinNames(input.columnNames(obj.columns)), 'fkey', (n) =>
-            this.isKeyTaken(schemaId, tableId, 'foreignKey', n),
-          ),
+        this.reservePgDerived(
+          ['conProp', tableId],
+          tableName,
+          joinNames(input.columnNames(obj.columns)),
+          'fkey',
+          (n) => this.isKeyTaken(schemaId, tableId, 'foreignKey', n),
+          (n) => this.addKey(schemaId, tableId, 'foreignKey', n),
         );
         break;
       case 'check':
-        this.addKey(
-          schemaId,
-          tableId,
+        this.reservePgDerived(
+          ['conProp', tableId],
+          tableName,
+          input.singleCheckRef(obj.expr),
           'check',
-          chooseName(tableName, input.singleCheckRef(obj.expr), 'check', (n) =>
-            this.isKeyTaken(schemaId, tableId, 'check', n),
-          ),
+          (n) => this.isKeyTaken(schemaId, tableId, 'check', n),
+          (n) => this.addKey(schemaId, tableId, 'check', n),
         );
         break;
       case 'index':
-        this.addIndex(
-          schemaId,
-          tableId,
-          chooseName(tableName, joinNames(input.indexElementNames(obj)), 'idx', (n) =>
-            this.isIndexTaken(schemaId, tableId, n),
-          ),
+        this.reservePgDerived(
+          ['rel', schemaId],
+          tableName,
+          joinNames(input.indexElementNames(obj)),
+          'idx',
+          (n) => this.isIndexTaken(schemaId, tableId, n),
+          (n) => this.addIndex(schemaId, tableId, n),
         );
         break;
     }
@@ -193,16 +216,24 @@ class PgClipboardNamespace extends ClipboardNamespace {
   override prepareTableColumn(input: PastedColumnInput): PastedColumnInput['ext'] {
     const isSerial = !input.typeRef && input.type !== undefined && parsePgSerialType(input.type) !== null;
     if (input.notNull || input.hasIdentity || isSerial) {
-      const nnName = chooseName(input.tableName, input.columnName, 'not_null', (n) =>
-        this.isConTaken(input.tableId, n, true),
+      this.reservePgDerived(
+        ['conProp', input.tableId],
+        input.tableName,
+        input.columnName,
+        'not_null',
+        (n) => this.isConTaken(input.tableId, n, true),
+        (n) => this.addNotNull(input.tableId, n),
       );
-      this.addNotNull(input.tableId, nnName);
     }
     if (input.hasIdentity || isSerial) {
-      const seqName = chooseName(input.tableName, input.columnName, 'seq', (n) =>
-        this.isRelTaken(input.schemaId, n),
+      this.reservePgDerived(
+        ['rel', input.schemaId],
+        input.tableName,
+        input.columnName,
+        'seq',
+        (n) => this.isRelTaken(input.schemaId, n),
+        (n) => this.addRel(input.schemaId, n),
       );
-      this.addRel(input.schemaId, seqName);
     }
     return input.ext;
   }
