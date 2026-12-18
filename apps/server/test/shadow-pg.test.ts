@@ -532,6 +532,55 @@ describe.skipIf(!PG_URL)('pgShadow（真实 PG）', () => {
       await shadow.close();
     }
   });
+
+  test('Issue #180：在途慢查询期间 close() 主动发 pg_cancel_backend，迅速释放 dowel_shadow 咨询锁且后续影子库立即可用', async () => {
+    const shadow = pgShadow(shadowDb.url);
+    const inFlight = shadow
+      .importSql(assertImportable('DO $$ BEGIN PERFORM pg_sleep(30); END $$;', 'pg'))
+      .then(
+        () => null,
+        (e: unknown) => e,
+      );
+
+    // 等慢查询真正在 PG 后端跑起来并持有咨询锁
+    const waitUntil = Date.now() + 10_000;
+    let activePid: number | null = null;
+    while (Date.now() < waitUntil) {
+      const rows = await probe.db.query<{ pid: number }>(
+        `select pid from pg_stat_activity
+          where datname = current_database()
+            and pid <> pg_backend_pid()
+            and state = 'active'
+            and query like '%pg_sleep(30)%'`,
+      );
+      if (rows[0]?.pid) {
+        activePid = rows[0].pid;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    expect(activePid).not.toBeNull();
+    expect(await lockIsFree()).toBe(false);
+
+    const t0 = Date.now();
+    await shadow.close();
+    const elapsed = Date.now() - t0;
+
+    expect(elapsed).toBeLessThan(5_000);
+    expect(await inFlight).toBeInstanceOf(ShadowConfigChangedError);
+    expect(await lockIsFree()).toBe(true);
+
+    // 新的影子库句柄立刻可以拿到锁并正常验证
+    const next = pgShadow(shadowDb.url);
+    try {
+      const r = await next.verify(FROM, FROM);
+      expect(r.ok).toBe(true);
+    } finally {
+      await next.close();
+    }
+    // 已关闭的旧句柄仍拒绝重连
+    await expect(shadow.verify(FROM, FROM)).rejects.toBeInstanceOf(ShadowConfigChangedError);
+  });
 });
 
 describe('建 / 认领 / 检查影子库时的错误分类', () => {

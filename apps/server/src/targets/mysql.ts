@@ -476,10 +476,106 @@ export const claimMysqlShadow = async (url: string, guard?: ConnectionGuard): Pr
 };
 
 const SHADOW_LIFECYCLE_LOCK_TIMEOUT_MS = 15_000;
+const MYSQL_CANCEL_CONNECT_TIMEOUT_SEC = 2;
+const MYSQL_CANCEL_TIMEOUT_MS = 3_000;
+const MYSQL_CLOSE_TIMEOUT_MS = 2_000;
+
+const awaitBounded = async (p: Promise<unknown>, ms: number): Promise<void> => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      p.catch(() => {}),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, ms);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+};
+
+/** 经短超时带外连接发送 KILL QUERY 取消本句柄持有的 MySQL 服务端在途语句（遵守 guard、错误隔离、绝不泄漏连接） */
+const cancelMysqlQuery = async (
+  url: string,
+  connectionId: number,
+  guard?: ConnectionGuard,
+  timeoutMs = MYSQL_CANCEL_TIMEOUT_MS,
+): Promise<boolean> => {
+  if (!Number.isSafeInteger(connectionId) || connectionId <= 0) return false;
+  let cancelPool: Pool | null = null;
+  let cancelConn: Db | null = null;
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const cleanup = async () => {
+    if (cancelConn) {
+      destroyMysqlConn(cancelConn);
+      cancelConn = null;
+    }
+    const p = cancelPool;
+    cancelPool = null;
+    if (p) await awaitBounded(p.end(), 500);
+  };
+
+  try {
+    return await Promise.race([
+      (async () => {
+        await guard?.(url);
+        if (timedOut) return false;
+        const opts: PoolOptions = {
+          ...parseMysqlUrl(url, MYSQL_CANCEL_CONNECT_TIMEOUT_SEC),
+          connectionLimit: 1,
+        };
+        if (timedOut) return false;
+        const p = createPool(opts);
+        if (timedOut) {
+          await awaitBounded(p.end(), 500);
+          return false;
+        }
+        cancelPool = p;
+        const conn = await fromMysql2(p).reserve!();
+        if (timedOut) {
+          destroyMysqlConn(conn);
+          return false;
+        }
+        cancelConn = conn;
+        await conn.exec(`KILL QUERY ${Math.trunc(connectionId)}`);
+        return true;
+      })().catch(() => false),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          void cleanup();
+          resolve(false);
+        }, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    await cleanup();
+  }
+};
 
 const tryMysqlLock = async (conn: Db, name: string): Promise<boolean> => {
   const [r] = await conn.query<{ ok: number | string | null }>('SELECT GET_LOCK(?, 0) AS ok', [name]);
   return Number(r?.ok) === 1;
+};
+
+const tryMysqlLockWithId = async (
+  conn: Db,
+  name: string,
+): Promise<{ ok: boolean; connId: number | null }> => {
+  const [r] = await conn.query<{ ok: number | string | null; cid?: number | string | null }>(
+    'SELECT GET_LOCK(?, 0) AS ok, CONNECTION_ID() AS cid',
+    [name],
+  );
+  const parsed = Number(r?.cid);
+  return {
+    ok: Number(r?.ok) === 1,
+    connId: Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null,
+  };
 };
 
 const unlockMysqlLock = async (conn: Db, name: string): Promise<boolean> =>
@@ -626,6 +722,13 @@ export const dropMysqlSameInstanceShadow = async (
   }
 };
 
+interface MysqlShadowConnection extends TargetConnection {
+  isClosed(): boolean;
+  setActiveSession(rawConn: Db | null): void;
+  setActiveConnId(id: number | null): void;
+  sleep(ms: number): Promise<void>;
+}
+
 export const mysqlShadow = (
   shadowUrl: string,
   _schemas?: string[] | null,
@@ -640,32 +743,107 @@ export const mysqlShadow = (
   })();
   const runLock = mysqlShadowLockName('dowel:shadow:run:', dbName);
 
-  // 串行、懒建连、关闭后永不重连（Issue #154，见 serialShadowConnection）
-  const session = serialShadowConnection(() => connectMysql(shadowUrl, 10, guard));
+  // 串行、懒建连、关闭后永不重连（Issue #154），关闭时 KILL QUERY 并销毁活跃连接避免 pool.end() 阻塞（Issue #180）
+  const session = serialShadowConnection<MysqlShadowConnection>(() => {
+    const inner = connectMysql(shadowUrl, 10, guard);
+    let connClosed = false;
+    let activeSession: Db | null = null;
+    let activeConnId: number | null = null;
+    const wakeWaiters = new Set<() => void>();
+    return {
+      db: inner.db,
+      isClosed: () => connClosed,
+      setActiveSession: (rawConn) => {
+        if (connClosed) {
+          if (rawConn) destroyMysqlConn(rawConn);
+          activeSession = null;
+          return;
+        }
+        activeSession = rawConn;
+      },
+      setActiveConnId: (id) => {
+        activeConnId = connClosed ? null : id;
+      },
+      sleep: (ms) =>
+        new Promise<void>((resolve) => {
+          if (connClosed) {
+            resolve();
+            return;
+          }
+          const wake = () => {
+            clearTimeout(timer);
+            wakeWaiters.delete(wake);
+            resolve();
+          };
+          const timer = setTimeout(wake, ms);
+          timer.unref?.();
+          wakeWaiters.add(wake);
+        }),
+      close: async () => {
+        connClosed = true;
+        for (const wake of [...wakeWaiters]) wake();
+        const targetId = activeConnId;
+        activeConnId = null;
+        const targetSession = activeSession;
+        activeSession = null;
+        if (targetId !== null) {
+          await cancelMysqlQuery(shadowUrl, targetId, guard);
+        }
+        // 在 pool.end() 前销毁活跃独占连接，将其移出 pool._allConnections，避免 COM_QUIT 排在在途命令后阻塞 close()
+        if (targetSession) {
+          destroyMysqlConn(targetSession);
+        }
+        await awaitBounded(inner.close(), MYSQL_CLOSE_TIMEOUT_MS);
+      },
+    };
+  });
   const run = <T>(fn: (ops: ReturnType<typeof shadowOps>) => Promise<T>): Promise<T> =>
     session.run(async (conn, discard) => {
+      let rawSessionConn: Db | null = null;
       let sessionConn: Db | null = null;
       let locked = false;
       let clean = false;
+      let connId: number | null = null;
       try {
-        sessionConn = await conn.db.reserve!();
+        rawSessionConn = await conn.db.reserve!();
+        conn.setActiveSession(rawSessionConn);
+        if (conn.isClosed()) throw new ConnectError('MySQL 连接已关闭');
+        const raw = rawSessionConn;
+        sessionConn = {
+          query: async <T>(sql: string, params?: unknown[]) => {
+            if (conn.isClosed()) throw new ConnectError('MySQL 连接已关闭');
+            return raw.query<T>(sql, params);
+          },
+          exec: async (sql: string) => {
+            if (conn.isClosed()) throw new ConnectError('MySQL 连接已关闭');
+            await raw.exec(sql);
+          },
+        };
         await sessionConn.exec(`SET SESSION lock_wait_timeout = 10`);
         await sessionConn.exec(`SET SESSION max_execution_time = ${SHADOW_STATEMENT_TIMEOUT_MS}`);
         const deadline = Date.now() + 60_000;
-        while (!(await tryMysqlLock(sessionConn, runLock))) {
+        for (;;) {
+          if (conn.isClosed()) throw new ConnectError('MySQL 连接已关闭');
+          const res = await tryMysqlLockWithId(sessionConn, runLock);
+          if (res.ok) {
+            connId = res.connId;
+            break;
+          }
           if (Date.now() > deadline)
             throw new ShadowUnavailableError('MySQL 影子库正被其他检查占用，请稍后再试');
-          await new Promise((r) => setTimeout(r, 500));
+          await conn.sleep(500);
         }
         locked = true;
       } catch (e) {
-        if (sessionConn) destroyMysqlConn(sessionConn);
+        conn.setActiveSession(null);
+        if (rawSessionConn) destroyMysqlConn(rawSessionConn);
         await discard();
         throw e instanceof ShadowError
           ? e
           : new ShadowUnavailableError(`连接失败：${scrubSecrets(rawError(e))}`);
       }
 
+      conn.setActiveConnId(connId);
       try {
         if (!(await isMarked(sessionConn).catch((e) => Promise.reject(mysqlShadowSetupError(e, 'check'))))) {
           throw new ShadowError('拒绝执行：MySQL 影子库的 Dowel 标记不见了');
@@ -674,13 +852,17 @@ export const mysqlShadow = (
         clean = true;
         return result;
       } finally {
+        conn.setActiveConnId(null);
         let unlocked = true;
-        if (locked) unlocked = await unlockMysqlLock(sessionConn, runLock);
-        if (!clean || !unlocked) {
-          destroyMysqlConn(sessionConn);
+        if (locked) {
+          unlocked = conn.isClosed() ? false : await unlockMysqlLock(sessionConn, runLock);
+        }
+        conn.setActiveSession(null);
+        if (!clean || !unlocked || conn.isClosed()) {
+          destroyMysqlConn(rawSessionConn);
           await discard();
         } else {
-          sessionConn.release?.();
+          rawSessionConn.release?.();
         }
       }
     });
