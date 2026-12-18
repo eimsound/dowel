@@ -44,7 +44,7 @@ import { audit } from '../audit.ts';
 import { can, userActor } from '../authz.ts';
 import { chainFrom, freezeScripts, instanceLevelProblem, versionExecutedAnywhere } from '../chain.ts';
 import { dbNowSql, inList, isUniqueViolation, readDbNow } from '../db.ts';
-import { BranchForgottenError, type FlushSkipReason } from '../derive.ts';
+import { BranchForgottenError } from '../derive.ts';
 import { projectPlanOptions } from '../envs.ts';
 import { withPolicyLock } from '../policy.ts';
 import {
@@ -58,16 +58,18 @@ import {
 } from '../requests.ts';
 import { WorkingChangedError } from '../rooms.ts';
 import { scrubSecrets } from '../secrets.ts';
-import { ShadowConfigChangedError, ShadowError, ShadowShuttingDownError } from '../shadow.ts';
+import { ShadowConfigChangedError, ShadowError } from '../shadow.ts';
 import {
   activeHead,
   activeHeadWithModel,
   analyzeUnretire,
   buildDdlSql,
   buildMigrationPreview,
+  checkPendingNormalization,
   globalMaxNumber,
   listProjectVersions,
   loadVersion,
+  PendingNormalizationError,
   resolveModelRef,
   verifyMigration,
   verifyOnShadows,
@@ -76,26 +78,6 @@ import {
 } from '../versions.ts';
 import { type AppContext, access, body, CodedHTTPException, type Env } from './context.ts';
 const CHAIN_CHANGED = '版本链刚刚发生了变化（有人先发布了），请刷新后重试';
-
-/** flush 被跳过的原因 → 给用户看的一句话 */
-const skipReasonText = (reason: FlushSkipReason | undefined): string => {
-  switch (reason) {
-    case 'no_shadow':
-    case 'shadow_unavailable':
-      return '影子库不可用';
-    case 'canonicalize_failed':
-      return '影子库规范化报错';
-    case 'write_conflict':
-    case 'round_limit':
-      return '期间一直有人在改这些对象';
-    case 'stopped':
-      return '服务正在停机';
-    case 'forgotten':
-      return '项目已被删除';
-    default:
-      return '平台库读写失败';
-  }
-};
 
 /** 冻结脚本的一步 → 报告里的步骤（kind 固定为 frozen，target 是“up#3”这样的位置） */
 const asStep = (dir: 'up' | 'down') => (s: ScriptStep, i: number) => ({
@@ -228,22 +210,19 @@ export const registerVersions = (app: Hono<Env>, ctx: AppContext) => {
     // 规范化被跳过、仍有待规范化对象：在验证之前就拒绝（模型校验、规划这些静态错误先报，用户可以先改）；
     // 停机中（refresher 已停或 Shadows 已关闭，Issue #181）统一报 503 shutting_down，不误报 422
     if (flushed.kind === 'skipped') {
-      const pending = await refresher.pendingIn(a.branch, model);
-      if (pending.pendingCount > 0) {
-        if (flushed.skippedReason === 'stopped' || shadows.isClosed) {
-          throw new ShadowShuttingDownError();
-        }
-        // 跳过的原因是没有 / 连不上影子库：本来也验证不了，按 shadow_unavailable 指路（配置影子库或稍后重试）
-        const noShadow =
-          flushed.skippedReason === 'no_shadow' || flushed.skippedReason === 'shadow_unavailable';
+      const rej = await checkPendingNormalization(refresher, shadows, {
+        branch: a.branch,
+        model,
+        skippedReason: flushed.skippedReason,
+        action: 'publish',
+      });
+      if (rej) {
         return c.json<PublishRejected>(
           {
-            error: noShadow
-              ? `没有可用的影子库，发布前的规范化与闭环验证都做不了（还有 ${pending.pendingCount} 处待规范化），版本没有发布。请为环境配置影子库或允许使用同实例影子库；影子库暂时连不上时请稍后重试`
-              : `发布前的规范化没有完成（${skipReasonText(flushed.skippedReason)}），还有 ${pending.pendingCount} 处待规范化，版本没有发布。请稍后重试，或先在模型页点“规范化”`,
-            code: noShadow ? 'shadow_unavailable' : 'normalize_pending',
-            pending: pending.objects,
-            pendingCount: pending.pendingCount,
+            error: rej.error,
+            code: rej.code,
+            pending: rej.pending,
+            pendingCount: rej.pendingCount,
           },
           422,
         );
@@ -542,13 +521,13 @@ export const registerVersions = (app: Hono<Env>, ctx: AppContext) => {
   });
 
   /** 解析版本引用：`empty` 空模型，`head` 当前工作副本，其余按版本引用查找 */
-  const resolve = async (
+  const resolveRef = async (
     pid: string,
     branch: string,
     ref: string | undefined,
     like?: Model,
     scope?: string[] | null,
-  ): Promise<Model> => {
+  ) => {
     const r = await resolveModelRef(db, refresher, {
       pid,
       branch,
@@ -558,8 +537,15 @@ export const registerVersions = (app: Hono<Env>, ctx: AppContext) => {
       defaultRef: 'head',
     });
     if (!r.ok) throw new HTTPException(404, { message: r.message });
-    return r.model;
+    return r;
   };
+  const resolve = async (
+    pid: string,
+    branch: string,
+    ref: string | undefined,
+    like?: Model,
+    scope?: string[] | null,
+  ): Promise<Model> => (await resolveRef(pid, branch, ref, like, scope)).model;
 
   app.get('/api/projects/:pid/migration', async (c) => {
     const a = await access(c, ctx, 'migration.read');
@@ -1003,17 +989,38 @@ export const registerVersions = (app: Hono<Env>, ctx: AppContext) => {
   app.post('/api/projects/:pid/verify', async (c) => {
     const a = await access(c, ctx, 'model.verify');
     const b = await body(c, verifyRequestSchema);
-    const to = await resolve(a.pid, a.branch, b.to);
-    const from = await resolve(a.pid, a.branch, b.from, to, a.schemas);
-    return c.json<MigrationVerifyResponse>(
-      await verifyMigration(db, shadows, {
-        pid: a.pid,
-        dialect: a.dialect,
-        schemas: a.schemas,
-        from,
-        to,
-        envId: b.env,
-      }),
-    );
+    const to = await resolveRef(a.pid, a.branch, b.to);
+    const from = await resolveRef(a.pid, a.branch, b.from, to.model, a.schemas);
+    const skippedHead = to.skippedReason
+      ? { refresher, branch: a.branch, model: to.model, skippedReason: to.skippedReason }
+      : from.skippedReason
+        ? { refresher, branch: a.branch, model: from.model, skippedReason: from.skippedReason }
+        : undefined;
+    try {
+      return c.json<MigrationVerifyResponse>(
+        await verifyMigration(db, shadows, {
+          pid: a.pid,
+          dialect: a.dialect,
+          schemas: a.schemas,
+          from: from.model,
+          to: to.model,
+          envId: b.env,
+          ...(skippedHead ? { skippedHead } : {}),
+        }),
+      );
+    } catch (e) {
+      if (e instanceof PendingNormalizationError) {
+        return c.json<PublishRejected>(
+          {
+            error: e.message,
+            code: e.code,
+            pending: e.pending,
+            pendingCount: e.pendingCount,
+          },
+          422,
+        );
+      }
+      throw e;
+    }
   });
 };

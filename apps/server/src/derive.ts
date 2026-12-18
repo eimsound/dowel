@@ -16,7 +16,7 @@ import type { EventBus } from './bus.ts';
 import { emptyBaseline, fullName, needsRefresh, pendingRefreshIds } from './derive-pending.ts';
 import type { HaCoordinator } from './ha.ts';
 import type { Rooms } from './rooms.ts';
-import { type Shadow, ShadowError } from './shadow.ts';
+import { type Shadow, ShadowError, ShadowShuttingDownError } from './shadow.ts';
 
 export {
   exprsOf,
@@ -141,7 +141,7 @@ export interface ShadowHandle {
  * - 'forgotten'：查询已知分支行不存在（避免 refresher 再查一次 branches）；
  * - 'no_shadow'：项目仍在但未配置可用影子库（preConnect 失败，避免无环境项目每次 flush 多查一次 branches）；
  * - null：未知原因无影子库（如测试桩、白名单拒绝等），由 refresher 走 gone() 复核区分 forgotten / no_shadow。
- * 抛错语义：DeriveBusyError 原样抛出；RefresherStoppedError / BranchForgottenError 分别按 stopped / forgotten 跳过；
+ * 抛错语义：DeriveBusyError 原样抛出；RefresherStoppedError / ShadowShuttingDownError / BranchForgottenError 分别按 stopped / forgotten 跳过；
  * ShadowError 经 gone() 复核后按 preConnect 映射为 no_shadow / shadow_unavailable；
  * 其余错误（如平台库查询失败）经 gone() 复核后记告警并按 store_failed 跳过。
  */
@@ -509,7 +509,9 @@ export class OpaqueRefresher {
         good = await this.loadGood(branchId);
       } catch (e) {
         if (e instanceof DeriveBusyError) throw e;
-        if (e instanceof RefresherStoppedError) return skipped('stopped', last);
+        if (e instanceof RefresherStoppedError || e instanceof ShadowShuttingDownError) {
+          return skipped('stopped', last);
+        }
         if (e instanceof BranchForgottenError) {
           this.forget(branchId);
           return skipped('forgotten', last);
@@ -526,7 +528,9 @@ export class OpaqueRefresher {
         shadow = await this.shadowOf(branchId);
       } catch (e) {
         if (e instanceof DeriveBusyError) throw e;
-        if (e instanceof RefresherStoppedError) return skipped('stopped', last);
+        if (e instanceof RefresherStoppedError || e instanceof ShadowShuttingDownError) {
+          return skipped('stopped', last);
+        }
         if (e instanceof BranchForgottenError) {
           this.forget(branchId);
           return skipped('forgotten', last);
@@ -591,6 +595,9 @@ export class OpaqueRefresher {
       // 被 forget，或从平台库发现分支已删（删除方事件晚到 / 丢失时影子库可能先被关掉）：不报影子库错误
       if (await this.gone(branchId)) {
         return { kind: 'skipped', reason: 'forgotten', seq: curSeq, model: cur };
+      }
+      if (e instanceof ShadowShuttingDownError) {
+        return { kind: 'skipped', reason: 'stopped', seq: curSeq, model: cur };
       }
       // 影子库不可用是预期情况（没有环境、连不上……）：安静跳过；表达式在影子库里报错留给显式规范化报告给用户
       if (e instanceof ShadowError) {

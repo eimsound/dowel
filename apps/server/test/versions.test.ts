@@ -2576,4 +2576,95 @@ describe('Shadows 停机错误映射（#181）与跨项目 env 404 隔离（#190
       await env.cleanup();
     }
   });
+
+  test('W1-T9 回归：存在待规范化对象且仅调用 refresher.stop()（Shadows 未关闭）时，POST /versions 与 POST /verify 返回 503 shutting_down', async () => {
+    const env = await boot();
+    try {
+      const { pid } = await env.newProj('refresher-stopped', 'pg');
+      await addTable(env.created.rooms, env.db, pid);
+      await editModel(env.created.rooms, env.db, pid, (m) => {
+        const tbl = all(m, 'table').find((t) => t.name === 'orders')!;
+        addColumn(m, tbl.id, { name: 'amount', type: 'integer' });
+        addCheck(m, tbl.id, 'amount>0', 'ck_amount');
+      });
+
+      // 只停 refresher（不关 shadows），覆盖 skippedReason === 'stopped' 分支
+      env.created.refresher.stop();
+      expect(env.created.shadows.isClosed).toBe(false);
+
+      const pub = await env.call('POST', `/api/projects/${pid}/versions`, { name: 'v1' });
+      expect(pub.status, JSON.stringify(pub.data)).toBe(503);
+      expect(pub.data).toEqual({ error: '服务正在关闭，请稍后重试', code: 'shutting_down' });
+      expect(await env.db.query('select id from versions where project_id = $1', [pid])).toHaveLength(0);
+
+      const ver = await env.call('POST', `/api/projects/${pid}/verify`, { from: 'empty', to: 'head' });
+      expect(ver.status, JSON.stringify(ver.data)).toBe(503);
+      expect(ver.data).toEqual({ error: '服务正在关闭，请稍后重试', code: 'shutting_down' });
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('Issue #211：SQLite 项目 POST /verify 传入不存在或属于其他项目的 env ID 返回 404，省略或传入本项目 env 返回 200', async () => {
+    const env = await boot();
+    try {
+      const projA = await env.newProj('sqlite-env-a', 'sqlite');
+      const projB = await env.newProj('sqlite-env-b', 'sqlite');
+      await editModel(env.created.rooms, env.db, projA.pid, (m) => {
+        const schema = all(m, 'schema')[0]!.id;
+        const t = createTable(m, schema, 'items');
+        addColumn(m, t, { name: 'id', type: 'INTEGER', notNull: true });
+      });
+
+      const eidA = newId();
+      const eidB = newId();
+      await env.db.query(
+        `insert into environments (id, project_id, name, url_enc, production, allow_same_instance)
+         values ($1, $2, 'dev-a', $3, false, false)`,
+        [eidA, projA.pid, encrypt('/tmp/a.sqlite')],
+      );
+      await env.db.query(
+        `insert into environments (id, project_id, name, url_enc, production, allow_same_instance)
+         values ($1, $2, 'dev-b', $3, false, false)`,
+        [eidB, projB.pid, encrypt('/tmp/b.sqlite')],
+      );
+
+      // 不存在的 env ID → 404
+      const missing = await env.call('POST', `/api/projects/${projA.pid}/verify`, {
+        from: 'empty',
+        to: 'head',
+        env: 'env-does-not-exist',
+      });
+      expect(missing.status, JSON.stringify(missing.data)).toBe(404);
+      expect(missing.data).toEqual({ error: '环境不存在' });
+
+      // 属于其他项目的 env ID → 404
+      const foreign = await env.call('POST', `/api/projects/${projA.pid}/verify`, {
+        from: 'empty',
+        to: 'head',
+        env: eidB,
+      });
+      expect(foreign.status, JSON.stringify(foreign.data)).toBe(404);
+      expect(foreign.data).toEqual({ error: '环境不存在' });
+
+      // 属于本项目的 env ID → 200
+      const own = await env.call('POST', `/api/projects/${projA.pid}/verify`, {
+        from: 'empty',
+        to: 'head',
+        env: eidA,
+      });
+      expect(own.status, JSON.stringify(own.data)).toBe(200);
+      expect(own.data).toMatchObject({ ok: true, code: null });
+
+      // 省略 env → 200
+      const allEnvs = await env.call('POST', `/api/projects/${projA.pid}/verify`, {
+        from: 'empty',
+        to: 'head',
+      });
+      expect(allEnvs.status, JSON.stringify(allEnvs.data)).toBe(200);
+      expect(allEnvs.data).toMatchObject({ ok: true, code: null });
+    } finally {
+      await env.cleanup();
+    }
+  });
 });

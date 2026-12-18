@@ -98,6 +98,7 @@ import {
   buildMigrationPreview,
   findVersion,
   listProjectVersions,
+  PendingNormalizationError,
   resolveModelRef,
   verifyMigration,
   versionDetailOf,
@@ -1667,6 +1668,21 @@ export const createMcpServer = (
           },
           ctx.security,
         );
+      const skippedHead = toRef.skippedReason
+        ? {
+            refresher: ctx.refresher,
+            branch: row.branch,
+            model: toRef.model,
+            skippedReason: toRef.skippedReason,
+          }
+        : fromRef.skippedReason
+          ? {
+              refresher: ctx.refresher,
+              branch: row.branch,
+              model: fromRef.model,
+              skippedReason: fromRef.skippedReason,
+            }
+          : undefined;
       let result: Awaited<ReturnType<typeof verifyMigration>>;
       try {
         result = await verifyMigration(ctx.db, ctx.shadows, {
@@ -1676,6 +1692,7 @@ export const createMcpServer = (
           from: fromRef.model,
           to: toRef.model,
           envId: resolvedEnvId,
+          ...(skippedHead ? { skippedHead } : {}),
         });
       } catch (e) {
         // 鉴权后项目被并发删除（Issue #170）：还没连库，退回限速额度；项目已不存在，不再写它的审计
@@ -1683,10 +1700,29 @@ export const createMcpServer = (
           refund();
           return toolError('project_not_found', '项目不存在');
         }
+        // 指定环境在检查与验证之间被并发删除：还没连库，退回限速额度、不写审计
+        if (e instanceof HTTPException && e.status === 404) {
+          refund();
+          return toolError('environment_not_found', e.message);
+        }
+        // 静态规划失败（PlanError，Issue #211）：发生在连影子库之前，退回限速额度、不写验证审计（与 Web POST /verify 一致）
+        if (e instanceof PlanError) {
+          refund();
+          return toolError('invalid', e.message);
+        }
         // 服务正在停机（Issue #181）：可重试的 shutting_down，退回限速额度、不记为失败验证审计
         if (e instanceof ShadowShuttingDownError) {
           refund();
           return toolError(e.code, e.message);
+        }
+        // 规范化被跳过且仍有待规范化对象（Issue #210）：在连接影子库验证之前拒绝，与发布流水线一致
+        if (e instanceof PendingNormalizationError) {
+          if (e.preConnect) refund();
+          await auditVerify(false, null);
+          return toolError(e.code, e.message, {
+            pending: e.pending,
+            pendingCount: e.pendingCount,
+          });
         }
         if (e instanceof ShadowError) {
           // 在连库之前就因配置前置条件失败（没有环境、生产环境不让用同实例影子库）：退回限速额度
