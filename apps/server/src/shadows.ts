@@ -12,7 +12,7 @@ import { HTTPException } from 'hono/http-exception';
 import type { ClusterEvent, ClusterEventPayload, EventBus } from './bus.ts';
 import type { PlatformDb } from './db.ts';
 import { decrypt, scrubSecrets } from './secrets.ts';
-import { type Shadow, ShadowConfigChangedError, ShadowError, ShadowUnavailableError } from './shadow.ts';
+import { type Shadow, ShadowConfigChangedError, ShadowError, ShadowShuttingDownError } from './shadow.ts';
 import {
   type ConnectionGuard,
   getTargetDriver,
@@ -210,7 +210,11 @@ export class Shadows {
    * 只在失败路径多一次查询。
    */
   private async noEnvironmentError(pid: string): Promise<Error> {
-    if (!(await this.projectExists(pid))) return new ProjectGoneError();
+    if (this.closed) return new ShadowShuttingDownError();
+    if (!(await this.projectExists(pid))) {
+      return this.closed ? new ShadowShuttingDownError() : new ProjectGoneError();
+    }
+    if (this.closed) return new ShadowShuttingDownError();
     return new ShadowError(
       '项目还没有配置环境。导入 SQL、验证迁移都需要一个真实的数据库实例作影子库，请先在“环境”里添加项目要部署到的数据库',
       { preConnect: true },
@@ -222,7 +226,8 @@ export class Shadows {
     try {
       env = await this.env(pid, id);
     } catch (e) {
-      if (e instanceof HTTPException && e.status === 404 && this.cache.has(id)) {
+      // 仅淘汰归属当前项目的缓存条目（Issue #190）：跨项目传入别的项目的 env ID 返回 404 时绝不能驱逐对方缓存
+      if (e instanceof HTTPException && e.status === 404 && this.cache.get(id)?.projectId === pid) {
         await this.forgetLocal(id);
       }
       throw e;
@@ -260,11 +265,11 @@ export class Shadows {
   ): Promise<
     { kind: 'hit'; entry: CacheEntry } | { kind: 'prepare'; env: Env; fingerprint: string; gen: number }
   > {
-    if (this.closed) throw new ShadowUnavailableError('服务正在关闭');
+    if (this.closed) throw new ShadowShuttingDownError();
     let checked = this.invalidationGen;
     let current = await this.readValidatedEnv(pid, id);
     for (let round = 0; ; round++) {
-      if (this.closed) throw new ShadowUnavailableError('服务正在关闭');
+      if (this.closed) throw new ShadowShuttingDownError();
       const hit = this.cache.get(id);
       if (this.invalidationGen === checked) {
         if (hit && hit.projectId === pid && hit.fingerprint === current.fingerprint) {
@@ -277,7 +282,7 @@ export class Shadows {
       if (round >= MAX_PREPARE_ATTEMPTS) throw new ShadowConfigChangedError();
       checked = this.invalidationGen;
       const latest = await this.readValidatedEnv(pid, id);
-      if (this.closed) throw new ShadowUnavailableError('服务正在关闭');
+      if (this.closed) throw new ShadowShuttingDownError();
       if (latest.fingerprint !== current.fingerprint) {
         current = latest;
         continue;
@@ -292,11 +297,14 @@ export class Shadows {
 
   /** 选影子库：SQLite 直接用内存影子库（无需环境）；PG 等指定了环境用它，没指定用项目的第一个环境 */
   async forProject(pid: string, eid?: string): Promise<{ shadow: Shadow; label: string }> {
+    if (this.closed) throw new ShadowShuttingDownError();
     const dialect = await this.projectDialect(pid);
+    if (this.closed) throw new ShadowShuttingDownError();
     if (!getDialect(dialect).capabilities.requiresExternalShadow) {
       return { shadow: sqliteMemoryShadow(), label: 'SQLite :memory:' };
     }
     for (let attempt = 0; attempt < MAX_PREPARE_ATTEMPTS; attempt++) {
+      if (this.closed) throw new ShadowShuttingDownError();
       let id = eid;
       if (!id) {
         const observed = this.snapshotProjectCache(pid);
@@ -304,8 +312,10 @@ export class Shadows {
           'select id from environments where project_id = $1 order by created_at',
           [pid],
         );
+        if (this.closed) throw new ShadowShuttingDownError();
         const liveIds = new Set(rows.map((r) => r.id));
         await this.pruneRemovedForProject(observed, liveIds);
+        if (this.closed) throw new ShadowShuttingDownError();
         const first = rows[0];
         if (!first) throw await this.noEnvironmentError(pid);
         id = first.id;
@@ -315,7 +325,14 @@ export class Shadows {
       if (resolved.kind === 'hit') return resolved.entry;
       const { env, fingerprint, gen } = resolved;
 
-      const { shadow, label } = await prepareShadow(env, env.schemas, this.guard, env.dialect);
+      let prepared: PreparedShadow;
+      try {
+        prepared = await prepareShadow(env, env.schemas, this.guard, env.dialect);
+      } catch (e) {
+        if (this.closed) throw new ShadowShuttingDownError();
+        throw e;
+      }
+      const { shadow, label } = prepared;
       const entry = await this.admit(pid, id, gen, { shadow, label, projectId: pid, fingerprint });
       if (entry) return entry;
     }
@@ -338,7 +355,7 @@ export class Shadows {
     for (let round = 0; ; round++) {
       if (this.closed) {
         await drop();
-        throw new ShadowUnavailableError('服务正在关闭');
+        throw new ShadowShuttingDownError();
       }
       const existing = this.cache.get(id);
       if (existing && existing.projectId === pid && existing.fingerprint === entry.fingerprint) {
@@ -357,11 +374,12 @@ export class Shadows {
           latest = (await this.readValidatedEnv(pid, id)).fingerprint;
         } catch (e) {
           await drop();
+          if (this.closed) throw new ShadowShuttingDownError();
           throw e;
         }
         if (this.closed) {
           await drop();
-          throw new ShadowUnavailableError('服务正在关闭');
+          throw new ShadowShuttingDownError();
         }
         if (latest !== entry.fingerprint) {
           // 自己建的是旧配置：关掉重来（缓存里若是按最新配置建的条目，重试时直接命中它，不会误关）
@@ -393,7 +411,9 @@ export class Shadows {
    * SQLite 直接用内存影子库（identical）；兼容测试中直接覆写实例级 `forProject` 的场景（按第一个环境的版本算）。
    */
   async forProjectEngineVersions(pid: string): Promise<ProjectEngineShadows> {
+    if (this.closed) throw new ShadowShuttingDownError();
     const dialect = await this.projectDialect(pid);
+    if (this.closed) throw new ShadowShuttingDownError();
     const observed = this.snapshotProjectCache(pid);
     const rows = await this.db.query<{
       id: string;
@@ -408,6 +428,7 @@ export class Shadows {
          from environments where project_id = $1 order by created_at`,
       [pid],
     );
+    if (this.closed) throw new ShadowShuttingDownError();
     const fullOf = (r: (typeof rows)[number]) =>
       engineFullVersion(dialect, { version: r.engine_version, versionNum: r.engine_version_num });
     const environments: ProjectEnvVersion[] = rows.map((r) => ({
@@ -418,6 +439,7 @@ export class Shadows {
     const spec = getDialect(dialect);
     if (!spec.capabilities.requiresExternalShadow) {
       const s = this.forProject !== Shadows.prototype.forProject ? await this.forProject(pid) : null;
+      if (this.closed) throw new ShadowShuttingDownError();
       return {
         entries: [
           {
@@ -434,6 +456,7 @@ export class Shadows {
     }
     if (this.forProject !== Shadows.prototype.forProject) {
       const s = await this.forProject(pid);
+      if (this.closed) throw new ShadowShuttingDownError();
       return {
         entries: [{ engineVersion: environments[0]?.engineVersion ?? null, envId: '', ...s }],
         skipped: [],
@@ -442,6 +465,7 @@ export class Shadows {
       };
     }
     await this.pruneRemovedForProject(observed, new Set(rows.map((r) => r.id)));
+    if (this.closed) throw new ShadowShuttingDownError();
     if (!rows.length) throw await this.noEnvironmentError(pid);
     const groups = new Map<string | null, { num: number | null; rows: typeof rows }>();
     for (const r of rows) {
@@ -488,9 +512,11 @@ export class Shadows {
    * 兼容测试中直接覆写实例级 `forProject` 的场景。
    */
   async forProjectTarget(pid: string): Promise<{ shadow: Shadow; label: string }> {
+    if (this.closed) throw new ShadowShuttingDownError();
     if (this.forProject !== Shadows.prototype.forProject) return this.forProject(pid);
 
     const spec = getDialect(await this.projectDialect(pid));
+    if (this.closed) throw new ShadowShuttingDownError();
     if (!spec.capabilities.requiresExternalShadow) {
       return { shadow: sqliteMemoryShadow(), label: 'SQLite :memory:' };
     }
@@ -507,7 +533,9 @@ export class Shadows {
          from environments where project_id = $1 order by created_at`,
       [pid],
     );
+    if (this.closed) throw new ShadowShuttingDownError();
     await this.pruneRemovedForProject(observed, new Set(rows.map((r) => r.id)));
+    if (this.closed) throw new ShadowShuttingDownError();
     if (!rows.length) throw await this.noEnvironmentError(pid);
 
     const groups = new Map<number | null, typeof rows>();
@@ -522,22 +550,29 @@ export class Shadows {
     const orderedKeys: (number | null)[] = groups.has(null) ? [...knownKeys, null] : knownKeys;
 
     let firstReason: string | null = null;
+    let preConnect = true;
+    let attempted = 0;
     for (const groupKey of orderedKeys) {
       const candidates = [...(groups.get(groupKey) ?? [])].sort(
         (a, b) => candidatePriority(a) - candidatePriority(b),
       );
       for (const cand of candidates) {
+        attempted++;
         try {
           return await this.forProject(pid, cand.id);
         } catch (e) {
-          // 配置已变更是可重试的暂时状态：整体重试，不能把这个版本组当成“没有可用影子库”回退到下一组
+          // 配置已变更与服务停机等非普通 ShadowError：整体抛出，不能把这个版本组当成“没有可用影子库”回退到下一组
           if (!(e instanceof ShadowError) || e instanceof ShadowConfigChangedError) throw e;
           firstReason ??= scrubSecrets(e.message);
+          preConnect &&= e.preConnect;
         }
       }
       // 这一组一个可用的都没有：回退到下一个版本组（每组至少一个候选，firstReason 记的就是最低版本组的首个原因）
     }
-    throw new ShadowError(firstReason ?? '没有可用的影子库');
+    // 所有候选都在连库前因前置条件被拒（未发生任何建连尝试）时保留 preConnect（Issue #208）
+    throw new ShadowError(firstReason ?? '没有可用的影子库', {
+      preConnect: attempted > 0 && preConnect,
+    });
   }
 
   /**
@@ -583,6 +618,11 @@ export class Shadows {
   /** 测试和排查用：当前缓存中的影子库连接数 */
   get size(): number {
     return this.cache.size;
+  }
+
+  /** 服务是否正在停机（Shadows 已关闭） */
+  get isClosed(): boolean {
+    return this.closed;
   }
 
   async close() {

@@ -91,7 +91,7 @@ import {
 import { MCP_DISALLOWED_MUTATORS } from './rooms.ts';
 import type { AppContext, Env } from './routes/context.ts';
 import { scrubSecrets } from './secrets.ts';
-import { ShadowConfigChangedError, ShadowError } from './shadow.ts';
+import { ShadowConfigChangedError, ShadowError, ShadowShuttingDownError } from './shadow.ts';
 import { ProjectGoneError } from './shadows.ts';
 import {
   buildDdlSql,
@@ -1683,6 +1683,11 @@ export const createMcpServer = (
           refund();
           return toolError('project_not_found', '项目不存在');
         }
+        // 服务正在停机（Issue #181）：可重试的 shutting_down，退回限速额度、不记为失败验证审计
+        if (e instanceof ShadowShuttingDownError) {
+          refund();
+          return toolError(e.code, e.message);
+        }
         if (e instanceof ShadowError) {
           // 在连库之前就因配置前置条件失败（没有环境、生产环境不让用同实例影子库）：退回限速额度
           if (e.preConnect) refund();
@@ -1904,6 +1909,9 @@ export const createMcpServer = (
     } catch (e) {
       if (e instanceof BranchForgottenError || e instanceof ProjectGoneError) {
         return server.server.projectCallToolResult(toolError('project_not_found', '项目不存在'), undefined);
+      }
+      if (e instanceof ShadowShuttingDownError) {
+        return server.server.projectCallToolResult(toolError(e.code, e.message), undefined);
       }
       if (e instanceof PlanError) {
         return server.server.projectCallToolResult(toolError('invalid', e.message), undefined);

@@ -1243,6 +1243,56 @@ describe.each([
   );
 
   test.skipIf(platform !== 'sqlite')(
+    'verify_migration：服务正在停机（#181，Shadows.close）返回可重试的 shutting_down、退回限速且不写失败审计',
+    async () => {
+      const limiter = new KeyedLimiter({ limit: 1, windowMs: 60_000 });
+      const f = await setupEnv({ connectionLimiter: limiter });
+      f.restoreShadowStub();
+      const tok = await f.issueToken(f.admin.id, ['read', 'verify'], null, 'tok-shutdown');
+      await addTable(f.created.rooms, f.db, f.p1Id, 'shutdown_tbl');
+      const eid = newId();
+      await f.db.query(
+        `insert into environments (id, project_id, name, url_enc, production, allow_same_instance)
+         values ($1, $2, 'dev-shutdown', $3, false, false)`,
+        [eid, f.p1Id, encrypt('postgres://u:p@127.0.0.1:1/app')],
+      );
+
+      await f.created.shadows.close();
+
+      // 未指定 env 与指定 env 均返回可重试 shutting_down，且额度精确退回（限额 1 连续调用不触发 rate_limited）
+      const r1 = await f.callTool(tok.token, 'verify_migration', {
+        project: f.p1Id,
+        from: 'empty',
+        to: 'head',
+      });
+      expect(r1.isError).toBe(true);
+      expect(r1.structuredContent).toMatchObject({
+        code: 'shutting_down',
+        message: '服务正在关闭，请稍后重试',
+      });
+
+      const r2 = await f.callTool(tok.token, 'verify_migration', {
+        project: f.p1Id,
+        from: 'empty',
+        to: 'head',
+        env: eid,
+      });
+      expect(r2.isError).toBe(true);
+      expect(r2.structuredContent).toMatchObject({
+        code: 'shutting_down',
+        message: '服务正在关闭，请稍后重试',
+      });
+
+      expect(limiter.keyCount).toBe(0);
+      const audits = await f.db.query<{ id: string }>(
+        "select id from audit_events where action = 'model.verify' and project_id = $1",
+        [f.p1Id],
+      );
+      expect(audits).toHaveLength(0);
+    },
+  );
+
+  test.skipIf(platform !== 'sqlite')(
     'verify_migration 与发布同一把尺子（Issue #199）：按完整版本号逐组验证冻结脚本，读回不一致报 readback_mismatch；指定 env 只用它的影子库',
     async () => {
       const limiter = new KeyedLimiter({ limit: 10, windowMs: 60_000 });

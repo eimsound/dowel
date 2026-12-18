@@ -15,6 +15,7 @@ import type {
   VersionUnretireResult,
 } from '@dowel/api';
 import {
+  addCheck,
   addColumn,
   all,
   createSchema,
@@ -48,8 +49,8 @@ import { connHash } from '../src/requests.ts';
 import { encrypt, SecretError } from '../src/secrets.ts';
 import { type Shadow, ShadowError, shadowOps } from '../src/shadow.ts';
 import type { Shadows } from '../src/shadows.ts';
-import { shadowSetupError } from '../src/targets.ts';
-import { pgShadow } from '../src/targets/pg.ts';
+import { registerTargetDriver, shadowSetupError } from '../src/targets.ts';
+import { pgShadow, pgTargetDriver } from '../src/targets/pg.ts';
 import { addTable, editModel, makeUser, PASSWORD, stubPassingShadow } from './support.ts';
 
 process.env.DOWEL_SECRET ??= 'versions-test-secret-0123456789';
@@ -2383,4 +2384,196 @@ describe.each([
       ]);
     },
   );
+});
+
+describe('Shadows 停机错误映射（#181）与跨项目 env 404 隔离（#190）路由回归', () => {
+  const boot = async () => {
+    const db = await openPlatformDb(':memory:');
+    const created = createApp(db, {
+      loginLimiter: new LoginLimiter({ limit: 10_000, ipLimit: 10_000 }),
+    });
+    await makeUser(db, 'admin', { name: '管理员', role: 'admin' });
+    const loginRes = await created.app.request('/api/auth/login', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ username: 'admin', password: PASSWORD }),
+    });
+    expect(loginRes.status).toBe(200);
+    const cookie = loginRes.headers.get('set-cookie')?.split(';')[0] ?? '';
+    const call = async (method: string, path: string, json?: unknown) => {
+      const headers: Record<string, string> = { cookie };
+      if (json !== undefined) headers['content-type'] = 'application/json';
+      const r = await created.app.request(path, {
+        method,
+        headers,
+        body: json === undefined ? undefined : JSON.stringify(json),
+      });
+      const text = await r.text();
+      let data: unknown = text;
+      try {
+        data = JSON.parse(text);
+      } catch {}
+      return { status: r.status, data: data as Record<string, unknown> };
+    };
+    const g = await call('POST', '/api/groups', { slug: 'sh-g', name: '停机组', defaultRole: 'none' });
+    expect(g.status).toBe(201);
+    const groupId = g.data.id as string;
+    const newProj = async (name: string, dialect: 'pg' | 'sqlite' = 'pg') => {
+      const p = await call('POST', '/api/projects', { name, groupId, dialect });
+      expect(p.status, JSON.stringify(p.data)).toBe(201);
+      const pid = p.data.id as string;
+      const [b] = await db.query<{ id: string }>(
+        "select id from branches where project_id = $1 and name = 'main'",
+        [pid],
+      );
+      return { pid, branch: b!.id };
+    };
+    const cleanup = async () => {
+      created.refresher.stop();
+      await created.refresher.drain();
+      created.requests.stop();
+      await created.requests.drain();
+      await created.rooms.flush();
+      await created.shadows.close();
+      await created.bus.close();
+      await db.close();
+    };
+    return { db, created, call, newProj, cleanup };
+  };
+
+  test('Issue #181：Shadows 关闭后，POST /versions（无待规范化 & 有待规范化）/ 重新验证 / /verify / /import 全部返回 503 shutting_down，不发布未验证版本且不改验证状态', async () => {
+    const env = await boot();
+    try {
+      const { pid, branch } = await env.newProj('shutdown-pub', 'pg');
+      await addTable(env.created.rooms, env.db, pid);
+      const eid = newId();
+      await env.db.query(
+        `insert into environments (id, project_id, name, url_enc, production, allow_same_instance, engine_version, engine_version_num)
+         values ($1, $2, 'dev', $3, false, false, '16.4', 160004)`,
+        [eid, pid, encrypt('postgres://u:p@127.0.0.1:1/app')],
+      );
+      // 先用桩影子库发布 v1（已验证），再编辑模型准备发 v2
+      const restore = stubPassingShadow(env.created.shadows, { engineVersion: '16.4' });
+      const v1Res = await env.call('POST', `/api/projects/${pid}/versions`, { name: 'v1' });
+      restore();
+      expect(v1Res.status, JSON.stringify(v1Res.data)).toBe(201);
+      const v1Id = v1Res.data.id as string;
+      const beforeDetail = (await env.call('GET', `/api/projects/${pid}/versions/${v1Id}`)).data;
+
+      await editModel(env.created.rooms, env.db, pid, (m) => void addNote(m));
+      // 推进基线使其无待规范化对象，验证 verifyOnShadows 路径
+      await env.created.refresher.reset(branch, (await env.created.rooms.model(branch)).model);
+
+      await env.created.shadows.close();
+
+      const pubClean = await env.call('POST', `/api/projects/${pid}/versions`, { name: 'v2-clean' });
+      expect(pubClean.status, JSON.stringify(pubClean.data)).toBe(503);
+      expect(pubClean.data).toEqual({ error: '服务正在关闭，请稍后重试', code: 'shutting_down' });
+
+      // 再加入一条待规范化 CHECK，确保 flush 跳过后也不会误报 422 shadow_unavailable / normalize_pending
+      await editModel(env.created.rooms, env.db, pid, (m) => {
+        const tbl = all(m, 'table').find((t) => t.name === 'orders')!;
+        addColumn(m, tbl.id, { name: 'amount', type: 'integer' });
+        addCheck(m, tbl.id, 'amount>0', 'ck_amount');
+      });
+      const pubPending = await env.call('POST', `/api/projects/${pid}/versions`, { name: 'v2-pending' });
+      expect(pubPending.status, JSON.stringify(pubPending.data)).toBe(503);
+      expect(pubPending.data).toEqual({ error: '服务正在关闭，请稍后重试', code: 'shutting_down' });
+
+      // 绝不发布未验证版本
+      const versions = (await env.call('GET', `/api/projects/${pid}/versions`))
+        .data as unknown as VersionInfo[];
+      expect(versions).toHaveLength(1);
+
+      // 重新验证：返回 503 shutting_down 且不改写 v1 的验证状态
+      const rv = await env.call('POST', `/api/projects/${pid}/versions/${v1Id}/verify`);
+      expect(rv.status, JSON.stringify(rv.data)).toBe(503);
+      expect(rv.data).toEqual({ error: '服务正在关闭，请稍后重试', code: 'shutting_down' });
+      expect((await env.call('GET', `/api/projects/${pid}/versions/${v1Id}`)).data).toEqual(beforeDetail);
+
+      // 迁移预览验证（指定与未指定 env）与导入 SQL：全部返回 503 shutting_down
+      const mv1 = await env.call('POST', `/api/projects/${pid}/verify`, { from: 'empty', to: 'head' });
+      expect(mv1.status, JSON.stringify(mv1.data)).toBe(503);
+      expect(mv1.data).toEqual({ error: '服务正在关闭，请稍后重试', code: 'shutting_down' });
+
+      const mv2 = await env.call('POST', `/api/projects/${pid}/verify`, {
+        from: 'empty',
+        to: 'head',
+        env: eid,
+      });
+      expect(mv2.status, JSON.stringify(mv2.data)).toBe(503);
+      expect(mv2.data).toEqual({ error: '服务正在关闭，请稍后重试', code: 'shutting_down' });
+
+      const imp = await env.call('POST', `/api/projects/${pid}/import`, {
+        sql: 'create table t (id integer);',
+      });
+      expect(imp.status, JSON.stringify(imp.data)).toBe(503);
+      expect(imp.data).toEqual({ error: '服务正在关闭，请稍后重试', code: 'shutting_down' });
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('Issue #190：POST /verify 与 POST /import 传入其他项目的 env ID 返回 404，绝不驱逐或关闭归属项目的缓存影子库', async () => {
+    const env = await boot();
+    const closeSpy = vi.fn(async () => {});
+    const fakeShadow: Shadow = {
+      importSql: async () => {
+        throw new Error('not used');
+      },
+      verify: async () => {
+        throw new Error('not used');
+      },
+      verifyScripts: async () => {
+        throw new Error('not used');
+      },
+      canonicalize: async () => [],
+      close: closeSpy,
+    };
+    registerTargetDriver({
+      ...pgTargetDriver,
+      prepareShadow: async () => ({
+        shadow: fakeShadow,
+        label: 'dev-a：app_a_dowel',
+        url: 'postgres://u:p@127.0.0.1:1/app_a_dowel',
+        created: null,
+      }),
+    });
+    try {
+      const projA = await env.newProj('cross-env-a', 'pg');
+      const projB = await env.newProj('cross-env-b', 'pg');
+      await addTable(env.created.rooms, env.db, projB.pid);
+
+      const eidA = newId();
+      await env.db.query(
+        `insert into environments (id, project_id, name, url_enc, production, allow_same_instance)
+         values ($1, $2, 'dev-a', $3, false, false)`,
+        [eidA, projA.pid, encrypt('postgres://u:p@127.0.0.1:1/app_a')],
+      );
+      expect((await env.created.shadows.forProject(projA.pid, eidA)).shadow).toBe(fakeShadow);
+      expect(env.created.shadows.has(eidA)).toBe(true);
+
+      const verifyRes = await env.call('POST', `/api/projects/${projB.pid}/verify`, {
+        from: 'empty',
+        to: 'head',
+        env: eidA,
+      });
+      expect(verifyRes.status, JSON.stringify(verifyRes.data)).toBe(404);
+      expect(verifyRes.data).toEqual({ error: '环境不存在' });
+
+      const importRes = await env.call('POST', `/api/projects/${projB.pid}/import`, {
+        sql: 'create table t (id integer);',
+        env: eidA,
+      });
+      expect(importRes.status, JSON.stringify(importRes.data)).toBe(404);
+      expect(importRes.data).toEqual({ error: '环境不存在' });
+
+      expect(closeSpy).not.toHaveBeenCalled();
+      expect(env.created.shadows.has(eidA)).toBe(true);
+      expect((await env.created.shadows.forProject(projA.pid, eidA)).shadow).toBe(fakeShadow);
+    } finally {
+      registerTargetDriver(pgTargetDriver);
+      await env.cleanup();
+    }
+  });
 });

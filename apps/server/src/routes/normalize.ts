@@ -21,7 +21,12 @@ import {
   type ShadowHandle,
 } from '../derive.ts';
 import { scrubSecrets } from '../secrets.ts';
-import { ShadowConfigChangedError, ShadowError } from '../shadow.ts';
+import {
+  SHADOW_SHUTTING_DOWN,
+  ShadowConfigChangedError,
+  ShadowError,
+  ShadowShuttingDownError,
+} from '../shadow.ts';
 import { type AppContext, access, type Env } from './context.ts';
 
 export const registerNormalize = (app: Hono<Env>, ctx: AppContext) => {
@@ -116,10 +121,10 @@ export const registerNormalize = (app: Hono<Env>, ctx: AppContext) => {
         if (!resolved) refund();
         throw e;
       }
-      // 没做成任何规范化的停机 / 忙：已有明确语义，退回限速额度
-      if (e instanceof RefresherStoppedError) {
+      // 没做成任何规范化的停机 / 忙：已有明确语义，退回限速额度（Issue #181：Shadows 关闭与 Refresher 停机统一 503 shutting_down）
+      if (e instanceof RefresherStoppedError || e instanceof ShadowShuttingDownError) {
         refund();
-        return fail(503, e.message, 'shutting_down');
+        return fail(503, e.message, SHADOW_SHUTTING_DOWN);
       }
       if (e instanceof DeriveBusyError) {
         refund();

@@ -206,6 +206,8 @@ export type McpToolErrorCode =
   | 'shadow_unavailable'
   /** 影子库句柄因环境配置变更被关闭：可重试（与 HTTP 503 shadow_config_changed 一致） */
   | 'shadow_config_changed'
+  /** 服务正在停机：可重试（与 HTTP 503 shutting_down 一致） */
+  | 'shutting_down'
   | 'rate_limited'
   | 'internal';
 

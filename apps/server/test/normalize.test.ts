@@ -1,14 +1,25 @@
 // 按需规范化（ADR 0016）HTTP 端到端：编辑不触发后台影子库刷新；GET /normalize 只读状态（0 影子库 I/O）；
 // POST /normalize 显式规范化（SQLite :memory: 影子库 + 桩影子库）、权限、请求体校验、错误码映射与连接限速退回（零 Docker）。
 import type { NormalizeResult, NormalizeStatus } from '@dowel/api';
-import { addCheck, addColumn, all, createSchema, createTable, type Model, type Obj } from '@dowel/core';
+import {
+  addCheck,
+  addColumn,
+  all,
+  createSchema,
+  createTable,
+  type Model,
+  newId,
+  type Obj,
+} from '@dowel/core';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import { BranchForgottenError } from '../src/derive.ts';
 import { createApp, openPlatformDb, type PlatformDb } from '../src/index.ts';
 import { KeyedLimiter, LoginLimiter } from '../src/rate-limit.ts';
-import { type Shadow, ShadowConfigChangedError, ShadowError } from '../src/shadow.ts';
-import { pgShadow } from '../src/targets/pg.ts';
+import { encrypt } from '../src/secrets.ts';
+import { type Shadow, ShadowConfigChangedError, ShadowError, ShadowUnavailableError } from '../src/shadow.ts';
+import { registerTargetDriver } from '../src/targets.ts';
+import { pgShadow, pgTargetDriver } from '../src/targets/pg.ts';
 import { editModel, makeUser, PASSWORD } from './support.ts';
 
 process.env.DOWEL_SECRET ??= 'normalize-test-secret-0123456789';
@@ -992,6 +1003,153 @@ describe('PG 预连接失败（无 Docker）', () => {
       expect(existingCheckQueries).toBe(0);
     } finally {
       db.query = origQuery;
+    }
+  });
+
+  test('Issue #181：Shadows 关闭（停机中）POST /normalize（指定与未指定 env）均返回 503 shutting_down 并退回限速额度', async () => {
+    const { pid } = await newProject('停机中', 'pg');
+    await seedCheck(pid);
+    const eid = newId();
+    await db.query(
+      `insert into environments (id, project_id, name, url_enc, production, allow_same_instance)
+       values ($1, $2, 'dev', $3, false, false)`,
+      [eid, pid, encrypt('postgres://u:p@127.0.0.1:1/app')],
+    );
+
+    await created.shadows.close();
+    // 限额为 1：连续两次分别不指定 / 指定 env 都不应 429，说明额度被精确退回
+    const r1 = await call('POST', `/api/projects/${pid}/normalize`, {}, editorCookie);
+    expect(r1.status, JSON.stringify(r1.data)).toBe(503);
+    expect(r1.data).toEqual({ error: '服务正在关闭，请稍后重试', code: 'shutting_down' });
+
+    const r2 = await call('POST', `/api/projects/${pid}/normalize`, { env: eid }, editorCookie);
+    expect(r2.status, JSON.stringify(r2.data)).toBe(503);
+    expect(r2.data).toEqual({ error: '服务正在关闭，请稍后重试', code: 'shutting_down' });
+  });
+
+  test('Issue #190：POST /normalize 传入其他项目的 env ID 返回 404 并退回限速，绝不驱逐或关闭归属项目的缓存影子库', async () => {
+    const projA = await newProject('归属项目A', 'pg');
+    const projB = await newProject('请求项目B', 'pg');
+    await seedCheck(projB.pid);
+
+    const eidA = newId();
+    await db.query(
+      `insert into environments (id, project_id, name, url_enc, production, allow_same_instance)
+       values ($1, $2, 'dev-a', $3, false, false)`,
+      [eidA, projA.pid, encrypt('postgres://u:p@127.0.0.1:1/app_a')],
+    );
+    const closeSpy = vi.fn(async () => {});
+    const fakeShadow: Shadow = {
+      importSql: async () => {
+        throw new Error('not used');
+      },
+      verify: async () => {
+        throw new Error('not used');
+      },
+      verifyScripts: async () => {
+        throw new Error('not used');
+      },
+      canonicalize: async () => [],
+      close: closeSpy,
+    };
+    registerTargetDriver({
+      ...pgTargetDriver,
+      prepareShadow: async () => ({
+        shadow: fakeShadow,
+        label: 'dev-a：app_a_dowel',
+        url: 'postgres://u:p@127.0.0.1:1/app_a_dowel',
+        created: null,
+      }),
+    });
+    try {
+      const cached = await created.shadows.forProject(projA.pid, eidA);
+      expect(cached.shadow).toBe(fakeShadow);
+      expect(created.shadows.has(eidA)).toBe(true);
+
+      // 连续两次跨项目请求：每次都 404 且退回限速额度（限额 1 不应 429），且项目 A 的缓存句柄完好无损
+      for (let i = 0; i < 2; i++) {
+        const res = await call('POST', `/api/projects/${projB.pid}/normalize`, { env: eidA }, editorCookie);
+        expect(res.status, JSON.stringify(res.data)).toBe(404);
+        expect(res.data).toEqual({ error: '环境不存在' });
+      }
+      expect(closeSpy).not.toHaveBeenCalled();
+      expect(created.shadows.has(eidA)).toBe(true);
+      expect((await created.shadows.forProject(projA.pid, eidA)).shadow).toBe(fakeShadow);
+    } finally {
+      registerTargetDriver(pgTargetDriver);
+    }
+  });
+
+  test('Issue #208：仅配置生产且禁同实例环境时，POST /normalize 精确退回限速额度且 flush 零二次 branches 查询', async () => {
+    const { pid, branch } = await newProject('仅生产禁同实例', 'pg');
+    await seedCheck(pid);
+    await db.query(
+      `insert into environments (id, project_id, name, url_enc, production, allow_same_instance, engine_version_num)
+       values ($1, $2, 'prod-15', $3, true, false, 150007),
+              ($4, $2, 'prod-16', $5, true, false, 160004)`,
+      [
+        newId(),
+        pid,
+        encrypt('postgres://u:p@127.0.0.1:1/prod15'),
+        newId(),
+        encrypt('postgres://u:p@127.0.0.1:1/prod16'),
+      ],
+    );
+
+    // 限额为 1：全部候选都是 preConnect 拒绝，连续 3 次均 422 shadow_unavailable，不应 429
+    for (let i = 0; i < 3; i++) {
+      const res = await call('POST', `/api/projects/${pid}/normalize`, {}, editorCookie);
+      expect(res.status, JSON.stringify(res.data)).toBe(422);
+      expect(res.data).toMatchObject({ code: 'shadow_unavailable' });
+    }
+
+    // flush 侧 shadowOf 直接拿到 preConnect: true → 'no_shadow'，不触发二次 branches 复核查询
+    const origQuery = db.query.bind(db);
+    let existingCheckQueries = 0;
+    db.query = (async <T = Record<string, unknown>>(sql: string, params?: unknown[]) => {
+      if (sql.includes('from branches where id in')) existingCheckQueries++;
+      return origQuery<T>(sql, params);
+    }) as typeof db.query;
+    try {
+      const out = await created.refresher.flush(branch);
+      expect(out).toMatchObject({ kind: 'skipped', skippedReason: 'no_shadow' });
+      expect(existingCheckQueries).toBe(0);
+    } finally {
+      db.query = origQuery;
+    }
+  });
+
+  test('Issue #208：混合候选（生产禁同实例 preConnect + 非生产建连失败）不退回限速额度', async () => {
+    const { pid } = await newProject('混合失败不退回', 'pg');
+    await seedCheck(pid);
+    await db.query(
+      `insert into environments (id, project_id, name, url_enc, production, allow_same_instance, engine_version_num)
+       values ($1, $2, 'prod-15', $3, true, false, 150007),
+              ($4, $2, 'dev-16', $5, false, false, 160004)`,
+      [
+        newId(),
+        pid,
+        encrypt('postgres://u:p@127.0.0.1:1/prod15'),
+        newId(),
+        encrypt('postgres://u:p@127.0.0.1:1/dev16'),
+      ],
+    );
+    registerTargetDriver({
+      ...pgTargetDriver,
+      prepareShadow: async (env, schemas) => {
+        if (env?.production && !env.allowSameInstance) return pgTargetDriver.prepareShadow(env, schemas);
+        throw new ShadowUnavailableError('连接被拒绝');
+      },
+    });
+    try {
+      const first = await call('POST', `/api/projects/${pid}/normalize`, {}, editorCookie);
+      expect(first.status, JSON.stringify(first.data)).toBe(422);
+      expect(first.data).toMatchObject({ code: 'shadow_unavailable' });
+      // 发生过真实建连尝试（preConnect 为 false）：额度不退回，第二次触发 429
+      const second = await call('POST', `/api/projects/${pid}/normalize`, {}, editorCookie);
+      expect(second.status, JSON.stringify(second.data)).toBe(429);
+    } finally {
+      registerTargetDriver(pgTargetDriver);
     }
   });
 });
