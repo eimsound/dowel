@@ -650,6 +650,7 @@ describe('PG 规划器：ALTER SEQUENCE 范围收紧越界拦截（#173）', () 
     expect(err.message).toContain(expectedRange);
     expect(err.message).toContain('RESTART');
     expect(err.message).toContain('last_value');
+    expect(err.message).toContain('若只是放宽范围（回滚脚本会反向收紧）');
     expect(err.message).toContain('删除并重建该序列');
   });
 
@@ -685,14 +686,15 @@ describe('PG 规划器：ALTER SEQUENCE 范围收紧越界拦截（#173）', () 
     expect(errNeg.message).toContain('-100');
     expect(errNeg.message).toContain('[1, 32767]');
 
-    // 安全对比 1: bigserial (start: 100) → serial（在 int32 范围内）正常生成 START WITH 1，不发射 RESTART
+    // 安全对比 1: bigserial (start: 100) → serial（在 int32 范围内，setColumnType 保留原 start=100）正常生成 START WITH 100，不发射 RESTART
     const { m: mSafe, t: tSafe } = setupPg();
     const idSafe = addColumn(mSafe, tSafe, { id: 'c1', name: 'id', type: 'bigserial' });
     pgSerialOf(mSafe, col(mSafe, idSafe))!.sequence.options.start = '100';
     const mSafeToSerial = structuredClone(mSafe);
     setColumnType(mSafeToSerial, idSafe, 'serial');
+    expect(pgSerialOf(mSafeToSerial, col(mSafeToSerial, idSafe))!.sequence.options.start).toBe('100');
     const safeSteps = plan(mSafe, mSafeToSerial);
-    expect(safeSteps.find((s) => s.kind === 'alterSequence')?.sql).toContain('START WITH 1');
+    expect(safeSteps.find((s) => s.kind === 'alterSequence')?.sql).toContain(' START WITH 100 CACHE');
     expect(safeSteps.map((s) => s.sql).join('\n')).not.toContain('RESTART');
 
     // 安全对比 2: bigserial (start: 5000000000) 改为普通 integer（不动归属序列本身）正常规划
@@ -853,15 +855,17 @@ describe('PG 规划器：ALTER SEQUENCE 范围收紧越界拦截（#173）', () 
       expect(() => plan(to, from)).not.toThrow();
     }
 
-    // 单向放宽可规划，反向收紧报错
-    for (const [looseFrom, looseTo] of [
-      [{ min: '10' }, { min: null }],
-      [{ increment: '-1', max: '-5' }, { max: null }],
-      [{ type: 'integer' }, { type: 'bigint', start: '5000000000' }],
+    // 单向放宽可规划，反向收紧报错并提示在新版本显式保留原有效起始值（使回滚脚本也合法）
+    for (const [looseFrom, looseTo, expectedKeepStart] of [
+      [{ min: '10' }, { min: null }, '10'],
+      [{ increment: '-1', max: '-5' }, { max: null }, '-5'],
+      [{ type: 'integer' }, { type: 'bigint', start: '5000000000' }, '1'],
     ] as const) {
       const { from, to } = seqPair(looseFrom, looseTo);
       expect(() => plan(from, to)).not.toThrow();
-      expect(() => plan(to, from)).toThrow(PlanError);
+      const downErr = planErr(() => plan(to, from));
+      expect(downErr.message).toContain('若只是放宽范围（回滚脚本会反向收紧）');
+      expect(downErr.message).toContain(`start = ${expectedKeepStart}`);
     }
 
     // 默认边界下方向反转：正反两个方向均报错

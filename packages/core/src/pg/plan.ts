@@ -121,11 +121,17 @@ const assertPgSeqBoundsAllowStart = (
     clampMin <= clampMax ? [clampMin, clampMax] : [toBounds.typeMin, toBounds.typeMax];
   if (fromBounds.effStart < checkMin || fromBounds.effStart > checkMax) {
     const recreateHint = kind === 'identity' ? '先移除并重建该列的 IDENTITY 定义' : '删除并重建该序列';
+    const keepStartHint =
+      toBounds.effStart >= checkMin && toBounds.effStart <= checkMax
+        ? `（例如 start = ${toBounds.effStart}）`
+        : '';
     throw new PlanError(
       `${targetLabel} 的原有效起始值 ${fromBounds.effStart} 落在目标有效范围 [${checkMin}, ${checkMax}] 之外：` +
         `PostgreSQL 在不执行 RESTART 的情况下会拒绝将范围收紧到未推进序列当前值（last_value）之外，` +
         `而 Dowel 绝不静默生成会重置线上计数器的 RESTART。` +
-        `请调整目标范围使原有效起始值保持在范围内；若确需改变范围起点，请先${recreateHint}，或在确认线上数据安全后手工执行 RESTART`,
+        `请调整目标范围使其包含 ${fromBounds.effStart}；` +
+        `若只是放宽范围（回滚脚本会反向收紧），请在新版本中显式保留原有效起始值${keepStartHint}使其落在 [${checkMin}, ${checkMax}] 内；` +
+        `若确需跨起始值收紧范围，请先${recreateHint}，或在确认线上数据安全后手工执行 RESTART`,
     );
   }
 };

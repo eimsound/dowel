@@ -313,9 +313,10 @@ describe.skipIf(!PG_URL)('导入 → 重建 往返一致', () => {
     const m2 = structuredClone(m);
     setColumnType(m2, id, 'serial');
     expect(validate(m2)).toEqual([]);
-    expect(pgSerialOf(m2, m2.objects[id] as Column)!.sequence.options.start).toBeNull();
+    expect(pgSerialOf(m2, m2.objects[id] as Column)!.sequence.options.start).toBe('100');
     const r = await verify(db(), m, m2);
     expect(r.up.map((s) => s.sql).join('\n')).not.toContain('RESTART');
+    expect(r.down.map((s) => s.sql).join('\n')).not.toContain('RESTART');
     expect(r.upDiff).toEqual([]);
     expect(r.downDiff).toEqual([]);
   });
