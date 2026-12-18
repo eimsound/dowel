@@ -419,4 +419,223 @@ describe('multi-dialect core foundation & SQLite planner', () => {
     expect(mutators.addColumn.args.shape.column.shape.type.description).toContain(SQLITE_COLUMN_TYPE_NOTE);
     expect(mutators.setColumnType.args.shape.type.description).toContain(SQLITE_COLUMN_TYPE_NOTE);
   });
+
+  it('Issue #177: rejects redundant SQLite UNIQUE matching non-rowid-alias PK across all mutators and validate()', () => {
+    // 1. Regular table with single-column INTEGER PK (rowid alias) allows same-column UNIQUE,
+    //    but blocks toggling WITHOUT ROWID or changing column type away from INTEGER
+    const m = emptyModel('sqlite');
+    const main = createSchema(m, 'main');
+    const t = createTable(m, main, 'rowid_t');
+    const id = addColumn(m, t, { name: 'id', type: 'INTEGER', notNull: true });
+    const other = addColumn(m, t, { name: 'other', type: 'TEXT', notNull: true });
+    addPrimaryKey(m, t, [id]);
+    addUnique(m, t, [id]);
+    expect(validate(m)).toEqual([]);
+
+    expect(() => setTableExt(m, t, { sqlite: { withoutRowid: true } })).toThrow(/WITHOUT ROWID/);
+    expect((m.objects[t] as { ext?: unknown }).ext).toBeUndefined();
+
+    setColumnExt(m, id, { sqlite: { autoincrement: true } });
+    for (const badType of ['INT', 'BIGINT', 'TEXT', '']) {
+      expect(() => setColumnType(m, id, badType), `change INTEGER -> ${badType}`).toThrow(/唯一约束/);
+      // Failed setColumnType must not partially mutate type or clear autoincrement
+      expect((m.objects[id] as { type: string }).type).toBe('INTEGER');
+      expect(
+        (m.objects[id] as { ext?: { sqlite?: { autoincrement?: boolean } } }).ext?.sqlite?.autoincrement,
+      ).toBe(true);
+    }
+    expect(validate(m)).toEqual([]);
+
+    // 2. Non-rowid-alias single-column PKs (INT / BIGINT / TEXT / untyped / WITHOUT ROWID INTEGER)
+    //    reject addUnique on the same column
+    for (const [name, ty, withoutRowid] of [
+      ['pk_int', 'INT', false],
+      ['pk_bigint', 'BIGINT', false],
+      ['pk_text', 'TEXT', false],
+      ['pk_untyped', '', false],
+      ['pk_wr_integer', 'INTEGER', true],
+    ] as const) {
+      const m2 = emptyModel('sqlite');
+      const s2 = createSchema(m2, 'main');
+      const tbl = createTable(m2, s2, name);
+      const col = addColumn(m2, tbl, { name: 'id', type: ty, notNull: true });
+      addPrimaryKey(m2, tbl, [col]);
+      if (withoutRowid) setTableExt(m2, tbl, { sqlite: { withoutRowid: true } });
+      expect(() => addUnique(m2, tbl, [col]), `addUnique on ${name}`).toThrow(/UNIQUE/);
+      expect(validate(m2)).toEqual([]);
+    }
+
+    // 3. Reverse branch: existing UNIQUE(c) blocks addPrimaryKey([c]) / setPrimaryKey([c]) when non-rowid-alias,
+    //    without mutating col.notNull or existing PK
+    const mRev = emptyModel('sqlite');
+    const sRev = createSchema(mRev, 'main');
+    const tRev = createTable(mRev, sRev, 'rev_t');
+    const cInt = addColumn(mRev, tRev, { name: 'c_int', type: 'INT', notNull: false });
+    const cText = addColumn(mRev, tRev, { name: 'c_text', type: 'TEXT', notNull: false });
+    const cInteger = addColumn(mRev, tRev, { name: 'c_integer', type: 'INTEGER', notNull: false });
+    addUnique(mRev, tRev, [cInt]);
+    addUnique(mRev, tRev, [cText]);
+    addUnique(mRev, tRev, [cInteger]);
+
+    expect(() => addPrimaryKey(mRev, tRev, [cInt])).toThrow(/唯一约束/);
+    expect((mRev.objects[cInt] as { notNull: boolean }).notNull).toBe(false);
+    expect(() => addPrimaryKey(mRev, tRev, [cText])).toThrow(/唯一约束/);
+    expect((mRev.objects[cText] as { notNull: boolean }).notNull).toBe(false);
+
+    // Adding rowid-alias INTEGER PK on cInteger IS allowed
+    addPrimaryKey(mRev, tRev, [cInteger]);
+    expect(validate(mRev)).toEqual([]);
+
+    // Swapping PK via setPrimaryKey onto cText (which has UNIQUE) is rejected without mutating cText.notNull
+    expect(() => setPrimaryKey(mRev, tRev, [cText])).toThrow(/唯一约束/);
+    expect((mRev.objects[cText] as { notNull: boolean }).notNull).toBe(false);
+    expect(validate(mRev)).toEqual([]);
+
+    // 4. Composite PK: same column order rejected; different column order allowed (normal & WITHOUT ROWID)
+    const mComp = emptyModel('sqlite');
+    const sComp = createSchema(mComp, 'main');
+    const tComp = createTable(mComp, sComp, 'comp_t');
+    const a = addColumn(mComp, tComp, { name: 'a', type: 'INTEGER', notNull: true });
+    const b = addColumn(mComp, tComp, { name: 'b', type: 'INTEGER', notNull: true });
+    addPrimaryKey(mComp, tComp, [a, b]);
+    expect(() => addUnique(mComp, tComp, [a, b])).toThrow(/UNIQUE/);
+    // Reversed order (b, a) is NOT merged by SQLite and is allowed even with WITHOUT ROWID
+    addUnique(mComp, tComp, [b, a]);
+    setTableExt(mComp, tComp, { sqlite: { withoutRowid: true } });
+    expect(validate(mComp)).toEqual([]);
+    // Swapping PK to [b, a] now matches UNIQUE(b, a) and must be rejected
+    expect(() => setPrimaryKey(mComp, tComp, [b, a])).toThrow(/唯一约束/);
+
+    // 5. defineTable macro rejects redundant UNIQUE on non-rowid-alias PK
+    const mMac = emptyModel('sqlite');
+    createSchema(mMac, 'main', 's');
+    expect(() =>
+      runMacro(
+        mMac,
+        'defineTable',
+        {
+          name: 'bad_mac',
+          columns: [{ name: 'id', type: 'TEXT', notNull: true }],
+          primaryKey: { columns: ['id'] },
+          uniques: [{ columns: ['id'] }],
+        },
+        new Map(),
+      ),
+    ).toThrow(/UNIQUE/);
+
+    // 6. Direct IR bypass is caught by validate()
+    (m.objects[id] as { type: string }).type = 'BIGINT';
+    expect(validate(m)).toContainEqual(expect.stringMatching(/合并进主键索引/));
+    (m.objects[id] as { type: string }).type = 'INTEGER';
+    // Adding an unrelated column still passes when valid
+    expect(other).toBeTruthy();
+    expect(validate(m)).toEqual([]);
+  });
+
+  it('Issue #179: blocks quoted SQL keywords and special quoted SQLite column types across edit, macros, validate, and plan', () => {
+    const m = emptyModel('sqlite');
+    const main = createSchema(m, 'main', 's');
+    const t = createTable(m, main, 'types_t');
+    const okCol = addColumn(m, t, { name: 'ok', type: 'INTEGER' });
+
+    // Valid SQLite types continue to work identically
+    const validCases: [string, string][] = [
+      ['', ''],
+      ['   ', ''],
+      ['INTEGER', 'INTEGER'],
+      ['INT', 'INT'],
+      ['BIGINT', 'BIGINT'],
+      ['VARCHAR(255)', 'VARCHAR(255)'],
+      ['NUMERIC(10, 2)', 'NUMERIC(10, 2)'],
+      ['NUMERIC(+10, -2)', 'NUMERIC(+10, -2)'],
+      ['DOUBLE PRECISION', 'DOUBLE PRECISION'],
+      ['UNSIGNED BIG INT', 'UNSIGNED BIG INT'],
+      ['"MyType"', 'MYTYPE'],
+      ['[weird]', 'WEIRD'],
+      ['`bt`', 'BT'],
+      ["'Text'", 'TEXT'],
+      ['"INTEGER"', 'INTEGER'],
+    ];
+    for (const [raw, expected] of validCases) {
+      setColumnType(m, okCol, raw);
+      expect((m.objects[okCol] as { type: string }).type, raw).toBe(expected);
+    }
+    expect(validate(m)).toEqual([]);
+
+    // Quoted SQL keywords, unquoted SQL keywords, special quoted forms, and malformed types are all rejected
+    const rejectedCases = [
+      '"primary key"',
+      '"not null"',
+      '"unique"',
+      '"null"',
+      '"select"',
+      '"default"',
+      '"check"',
+      '"references"',
+      '"generated"',
+      '"collate"',
+      '"constraint"',
+      '[primary key]',
+      '`unique`',
+      "'not null'",
+      '"int primary key"',
+      'primary key',
+      'not null',
+      'unique',
+      'null',
+      'select',
+      'generated always',
+      'int primary key',
+      'text unique',
+      'int, x text',
+      '"varchar"(10)',
+      '[varchar](10)',
+      '`varchar`(10)',
+      "'varchar'(10)",
+      '"a""b"',
+      "'a''b'",
+      '"123"',
+      '"a-b"',
+      '"varchar(10)"',
+      '"int 2"',
+      '""',
+      "''",
+      '[]',
+      '``',
+      '"   "',
+      '"a" "b"',
+      'foo "bar"',
+      '"unclosed',
+      'varchar()',
+      'numeric(10, 2, 3)',
+      'varchar(abc)',
+    ];
+    for (const bad of rejectedCases) {
+      expect(() => addColumn(m, t, { name: 'bad_col', type: bad }), `addColumn(${bad})`).toThrow();
+      expect(() => setColumnType(m, okCol, bad), `setColumnType(${bad})`).toThrow();
+      expect(
+        () =>
+          runMacro(
+            structuredClone(m),
+            'defineTable',
+            { name: 'bad_tbl', columns: [{ name: 'c', type: bad }] },
+            new Map(),
+          ),
+        `defineTable(${bad})`,
+      ).toThrow();
+      expect(
+        () => runMacro(structuredClone(m), 'alterColumn', { id: okCol, type: bad }, new Map()),
+        `alterColumn(${bad})`,
+      ).toThrow();
+    }
+
+    // Raw IR bypass is caught by both validate() and createAll() (PlanError)
+    for (const rawBad of ['"PRIMARY KEY"', 'PRIMARY KEY', '"MyType"', '"VARCHAR"(10)', '""', '"A""B"']) {
+      (m.objects[okCol] as { type: string }).type = rawBad;
+      expect(validate(m), `validate(${rawBad})`).not.toEqual([]);
+      expect(() => createAll(m), `createAll(${rawBad})`).toThrow();
+    }
+    (m.objects[okCol] as { type: string }).type = 'INTEGER';
+    expect(validate(m)).toEqual([]);
+  });
 });

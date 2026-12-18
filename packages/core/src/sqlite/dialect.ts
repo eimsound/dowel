@@ -46,7 +46,13 @@ import {
   sqliteRenameQualifiedInExpr,
   sqliteTokenize,
 } from './quote.ts';
-import { SQLITE_COMMON_TYPES, SQLITE_STRICT_TYPES, sqliteNormalizeType } from './types.ts';
+import {
+  isSqliteUniqueMergedIntoPk,
+  SQLITE_COMMON_TYPES,
+  SQLITE_STRICT_TYPES,
+  sqliteNormalizeType,
+  validateSqliteColumnType,
+} from './types.ts';
 import { sqliteVersioning } from './versioning.ts';
 
 const EMPTY_MAIN_ID = 'dowel:empty-database:main';
@@ -244,12 +250,25 @@ const validateSqliteModel = (m: Model): string[] => {
     const pks = childrenOf(m, t.id, 'primaryKey');
     const pk = pks[0] ?? null;
     const cols = columnsOf(m, t.id);
+    const colMap = new Map(cols.map((c) => [c.id, c]));
     if (cols.length === 0) errs.push(`表 ${t.name}：SQLite 表至少需要一列`);
     if (t.ext?.sqlite?.withoutRowid && !pk) {
       errs.push(`表 ${t.name}：WITHOUT ROWID 表必须定义 PRIMARY KEY`);
     }
+    if (pk) {
+      for (const u of childrenOf(m, t.id, 'unique')) {
+        if (isSqliteUniqueMergedIntoPk(t, pk.columns, u.columns, (cid) => colMap.get(cid))) {
+          errs.push(
+            `表 ${t.name} 唯一约束 ${u.name}：SQLite 会将与非 rowid 别名主键列顺序完全相同的 UNIQUE 约束合并进主键索引（origin = 'pk'），导致读回丢失，不能重复声明`,
+          );
+        }
+      }
+    }
     for (const c of cols) {
-      if (t.ext?.sqlite?.strict) {
+      const typeErr = validateSqliteColumnType(c.type);
+      if (typeErr) {
+        errs.push(`表 ${t.name} 列 ${c.name}：${typeErr}`);
+      } else if (t.ext?.sqlite?.strict) {
         const normalized = c.type.trim().toUpperCase();
         if (!normalized) {
           errs.push(

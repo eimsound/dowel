@@ -563,4 +563,136 @@ describe('@dowel/engines SQLite adapter', () => {
       rawH.close();
     }
   });
+
+  it('Issue #177: verifies exact SQLite 3.54 PK+UNIQUE merge behavior and roundtrips allowed combinations with zero diff', async () => {
+    // 1. Real SQLite verification: non-rowid-alias PK + same-order UNIQUE merges into origin='pk' (no origin='u')
+    const mergedCases = [
+      'CREATE TABLE t (a INT PRIMARY KEY, UNIQUE(a))',
+      'CREATE TABLE t (a BIGINT PRIMARY KEY, UNIQUE(a))',
+      'CREATE TABLE t (a TEXT PRIMARY KEY, UNIQUE(a))',
+      'CREATE TABLE t (a PRIMARY KEY, UNIQUE(a))',
+      'CREATE TABLE t (a INTEGER PRIMARY KEY, UNIQUE(a)) WITHOUT ROWID',
+      'CREATE TABLE t (a INTEGER, b INTEGER, PRIMARY KEY(a, b), UNIQUE(a, b))',
+      'CREATE TABLE t (a INTEGER, b INTEGER, PRIMARY KEY(a, b), UNIQUE(a, b)) WITHOUT ROWID',
+    ];
+    for (const sql of mergedCases) {
+      const h = openSqliteDb(':memory:');
+      try {
+        await h.db.exec(sql);
+        const idxs = await h.db.query<{ origin: string }>('PRAGMA index_list(t)');
+        expect(
+          idxs.map((i) => i.origin),
+          sql,
+        ).toEqual(['pk']);
+      } finally {
+        h.close();
+      }
+    }
+
+    // 2. Allowed combinations: single-col INTEGER PK + UNIQUE(a) (rowid alias),
+    //    and composite PK(a, b) + UNIQUE(b, a) (different column order, both normal and WITHOUT ROWID)
+    const m = emptyModel('sqlite');
+    const main = createSchema(m, 'main');
+
+    const tRowid = createTable(m, main, 'rowid_uq');
+    const rId = addColumn(m, tRowid, { name: 'id', type: 'INTEGER', notNull: true });
+    addPrimaryKey(m, tRowid, [rId]);
+    addUnique(m, tRowid, [rId]);
+
+    const tComp = createTable(m, main, 'comp_uq');
+    const ca = addColumn(m, tComp, { name: 'a', type: 'INTEGER', notNull: true });
+    const cb = addColumn(m, tComp, { name: 'b', type: 'TEXT', notNull: true });
+    addPrimaryKey(m, tComp, [ca, cb]);
+    addUnique(m, tComp, [cb, ca]);
+
+    const tCompWr = createTable(m, main, 'comp_uq_wr');
+    const wa = addColumn(m, tCompWr, { name: 'a', type: 'INTEGER', notNull: true });
+    const wb = addColumn(m, tCompWr, { name: 'b', type: 'TEXT', notNull: true });
+    addPrimaryKey(m, tCompWr, [wa, wb]);
+    addUnique(m, tCompWr, [wb, wa]);
+    setTableExt(m, tCompWr, { sqlite: { withoutRowid: true } });
+
+    expect(validate(m)).toEqual([]);
+
+    const h = openSqliteDb(':memory:');
+    try {
+      for (const s of createAll(m)) await sqliteEngine.execStepSql(h.db, s.sql);
+      const snap = await readSqliteSnapshot(h.db);
+      expect(snap.tables.rowid_uq?.uniques).toEqual([{ name: null, columns: ['id'] }]);
+      expect(snap.tables.comp_uq?.primaryKey?.columns).toEqual(['a', 'b']);
+      expect(snap.tables.comp_uq?.uniques).toEqual([{ name: null, columns: ['b', 'a'] }]);
+      expect(snap.tables.comp_uq_wr?.primaryKey?.columns).toEqual(['a', 'b']);
+      expect(snap.tables.comp_uq_wr?.uniques).toEqual([{ name: null, columns: ['b', 'a'] }]);
+
+      const reimported = reconcileIds(m, importSqliteSnapshot(snap));
+      expect(plan(reimported, m)).toEqual([]);
+      expect(validate(reimported)).toEqual([]);
+    } finally {
+      h.close();
+    }
+  });
+
+  it('Issue #179: verifies SQLite 3.54 quoted type readback quirks and zero-diff roundtrip of all valid types', async () => {
+    // 1. Real SQLite verification of why special quoted types & quoted keywords must be rejected
+    const hProbe = openSqliteDb(':memory:');
+    try {
+      await hProbe.db.exec(`
+        CREATE TABLE qprobe (
+          c_param "varchar"(10),
+          c_esc "a""b",
+          c_num "123",
+          c_dash "a-b",
+          c_empty "",
+          c_kw "primary key"
+        );
+      `);
+      const xinfo = await hProbe.db.query<{ name: string; type: string }>('PRAGMA table_xinfo(qprobe)');
+      const types = Object.fromEntries(xinfo.map((r) => [r.name, r.type]));
+      expect(types).toEqual({
+        c_param: 'varchar',
+        c_esc: 'a"b',
+        c_num: '123',
+        c_dash: 'a-b',
+        c_empty: '',
+        c_kw: 'primary key',
+      });
+    } finally {
+      hProbe.close();
+    }
+
+    // 2. All valid SQLite types roundtrip through createAll -> readSqliteSnapshot -> import -> plan with 0 diff
+    const m = emptyModel('sqlite');
+    const main = createSchema(m, 'main');
+    const t = createTable(m, main, 'valid_types');
+    const cols: [string, string][] = [
+      ['c_untyped', ''],
+      ['c_integer', 'INTEGER'],
+      ['c_int', 'INT'],
+      ['c_bigint', 'BIGINT'],
+      ['c_varchar', 'VARCHAR(255)'],
+      ['c_numeric', 'NUMERIC(10, 2)'],
+      ['c_signed', 'NUMERIC(+10, -2)'],
+      ['c_double', 'DOUBLE PRECISION'],
+      ['c_ubig', 'UNSIGNED BIG INT'],
+      ['c_q1', '"MyType"'],
+      ['c_q2', '[weird]'],
+      ['c_q3', '`bt`'],
+      ['c_q4', "'Text'"],
+    ];
+    for (const [name, ty] of cols) {
+      addColumn(m, t, { name, type: ty });
+    }
+    expect(validate(m)).toEqual([]);
+
+    const h = openSqliteDb(':memory:');
+    try {
+      for (const s of createAll(m)) await sqliteEngine.execStepSql(h.db, s.sql);
+      const snap = await readSqliteSnapshot(h.db);
+      const reimported = reconcileIds(m, importSqliteSnapshot(snap));
+      expect(plan(reimported, m)).toEqual([]);
+      expect(validate(reimported)).toEqual([]);
+    } finally {
+      h.close();
+    }
+  });
 });

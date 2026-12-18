@@ -1,5 +1,7 @@
-// SQLite 类型亲和性与规范化。
+// SQLite 类型亲和性、规范化、列类型校验与主键/唯一约束语义辅助。
 // SQLite 非 STRICT 表按类型亲和性存储，STRICT 表仅允许 INT / INTEGER / REAL / TEXT / BLOB / ANY。
+import type { Column, Table } from '../ir.ts';
+import { SQLITE_KEYWORDS } from './quote.ts';
 
 export const SQLITE_STRICT_TYPES: ReadonlySet<string> = new Set([
   'INT',
@@ -10,7 +12,30 @@ export const SQLITE_STRICT_TYPES: ReadonlySet<string> = new Set([
   'ANY',
 ]);
 
-const PLAIN_TYPE_RE = /^[A-Za-z_][A-Za-z0-9_]*(?: [A-Za-z0-9_]+)*$/;
+/** SQLite 合法的单个非引号类型词（与 sqliteTokenize 一致，禁止以数字开头） */
+const SQLITE_TYPE_WORD_RE = /^[A-Za-z_\u0080-\uFFFD][A-Za-z0-9_$\u0080-\uFFFD]*$/;
+
+/** SQLite 类型修饰参数里的有符号数字字面量（允许 +/- 后的单空格，线性时间无回溯） */
+const SQLITE_SIGNED_NUMBER_RE =
+  /^(?:[+-] ?)?(?:0[Xx][0-9A-Fa-f]+|\d+(?:\.\d*)?(?:[Ee][+-]?\d+)?|\.\d+(?:[Ee][+-]?\d+)?)$/;
+
+const QUOTE_CHAR_RE = /["'`[\]]/;
+
+const isPlainTypeWords = (s: string): boolean => {
+  if (!s) return false;
+  for (const word of s.split(' ')) {
+    if (!SQLITE_TYPE_WORD_RE.test(word)) return false;
+  }
+  return true;
+};
+
+const findSqliteTypeKeyword = (s: string): string | null => {
+  if (!s) return null;
+  for (const word of s.split(' ')) {
+    if (SQLITE_KEYWORDS.has(word.toLowerCase())) return word;
+  }
+  return null;
+};
 
 /**
  * 若整段字符串是一个合法的单段引号标识符（"..."、'...'、`...`、[... ]），
@@ -47,8 +72,9 @@ const unquoteSingleToken = (s: string): string | null => {
 /**
  * 规范化 SQLite 列类型名（只做不改语义的写法统一，不做任何别名折叠）：
  * - 去首尾空白并把连续空白折叠为单空格，整体大写；
- * - 若整段是一个带引号的普通类型名（"MyType"、[weird]、`bt`、'Text'）则去掉引号，与 PRAGMA table_xinfo 读回一致；
- * - 含数字/符号/未闭合或外部带参数（如 "varchar"(10)、"a""b"）时保留引号；
+ * - 若整段是一个带引号的普通非关键字类型名（"MyType"、[weird]、`bt`、'Text'）则去掉引号，与 PRAGMA table_xinfo 读回一致；
+ * - 含 SQL 关键字（如 "primary key"、"unique"）、数字/符号/空引号/未闭合或外部带参数（如 "varchar"(10)、"a""b"）时保留引号，
+ *   绝不把带引号关键字去引号成会改变 DDL 语义的裸关键字；
  * - 空串或纯空白返回 ''（非 STRICT 表允许的无类型列）。
  */
 export const sqliteNormalizeType = (input: string): string => {
@@ -58,10 +84,109 @@ export const sqliteNormalizeType = (input: string): string => {
   const unquoted = unquoteSingleToken(s);
   if (unquoted !== null) {
     const inner = unquoted.trim().replace(/\s+/g, ' ');
-    if (PLAIN_TYPE_RE.test(inner)) return inner;
+    if (isPlainTypeWords(inner) && findSqliteTypeKeyword(inner) === null) return inner;
   }
   return s;
 };
+
+/**
+ * 校验 SQLite 列类型是否合法且可无损读回（不含 STRICT 白名单校验，'' 视为合法无类型列）：
+ * - 拒绝所有残留引号形态（空引号 ""/''/[]、带引号 SQL 关键字如 "primary key"/"unique"、
+ *   特殊引号类型如 "varchar"(10)/"a""b"/"123"/"a-b" 及未规范化的带引号名），因为 SQLite 读回会剥离/截断引号导致不一致；
+ * - 拒绝裸 SQL 关键字（如 primary key / not null / unique / generated 等）或非法语法，防止改写列约束语义或生成非法 DDL；
+ * - 接受空串 ''、不带引号的普通类型名（含多词如 DOUBLE PRECISION / UNSIGNED BIG INT）及最多 2 个有符号数字长度参数（如 VARCHAR(255) / NUMERIC(10, 2)）。
+ */
+export const validateSqliteColumnType = (type: string, rawInput?: string): string | null => {
+  const s = type.trim().replace(/\s+/g, ' ');
+  if (!s) return null;
+  const display = rawInput ?? type;
+
+  if (QUOTE_CHAR_RE.test(s)) {
+    const unquoted = unquoteSingleToken(s);
+    if (unquoted !== null) {
+      const inner = unquoted.trim().replace(/\s+/g, ' ');
+      if (!inner) {
+        return `SQLite 列类型 ${display} 为空引号；如需声明无类型列请直接使用空字符串 ""`;
+      }
+      if (isPlainTypeWords(inner)) {
+        const kw = findSqliteTypeKeyword(inner);
+        if (kw !== null) {
+          return `SQLite 列类型 ${display} 包含 SQL 关键字 ${kw.toUpperCase()}；SQLite 读回会剥离引号，不能使用带引号的关键字作为列类型`;
+        }
+        return `SQLite 列类型 ${display} 不应保留引号，请使用规范写法 ${inner.toUpperCase()}`;
+      }
+      return `SQLite 列类型 ${display} 是特殊带引号类型名；SQLite 读回会剥离引号或改写内容导致读回不一致，请使用不带引号的标准类型名（如 INTEGER、TEXT、VARCHAR(255)）`;
+    }
+    return `SQLite 列类型 ${display} 包含引号且不是合法的单一普通类型名；SQLite 读回会截断或剥离引号部分导致读回不一致，请改用不带引号的标准写法（如 VARCHAR(10)）`;
+  }
+
+  const openIdx = s.indexOf('(');
+  const closeIdx = s.indexOf(')');
+  if (openIdx === -1 && closeIdx === -1) {
+    if (!isPlainTypeWords(s)) {
+      return `SQLite 列类型 ${display} 格式不合法（仅允许普通类型名及可选数字长度参数，如 INTEGER、DOUBLE PRECISION、VARCHAR(255)、NUMERIC(10, 2)）`;
+    }
+    const kw = findSqliteTypeKeyword(s);
+    if (kw !== null) {
+      return `SQLite 列类型 ${display} 包含 SQL 关键字 ${kw.toUpperCase()}，会改变列约束语义或导致 DDL 语法错误`;
+    }
+    return null;
+  }
+
+  if (openIdx <= 0 || closeIdx !== s.length - 1 || s.indexOf('(', openIdx + 1) !== -1) {
+    return `SQLite 列类型 ${display} 格式不合法（仅允许普通类型名及最多 2 个数字长度参数，如 VARCHAR(255)、NUMERIC(10, 2)）`;
+  }
+
+  const base = s.slice(0, openIdx).trim();
+  if (!isPlainTypeWords(base)) {
+    return `SQLite 列类型 ${display} 格式不合法（仅允许普通类型名及最多 2 个数字长度参数，如 VARCHAR(255)、NUMERIC(10, 2)）`;
+  }
+  const kw = findSqliteTypeKeyword(base);
+  if (kw !== null) {
+    return `SQLite 列类型 ${display} 包含 SQL 关键字 ${kw.toUpperCase()}，会改变列约束语义或导致 DDL 语法错误`;
+  }
+
+  const inner = s.slice(openIdx + 1, closeIdx).trim();
+  if (!inner) {
+    return `SQLite 列类型 ${display} 的括号参数不能为空（如 VARCHAR(255)、NUMERIC(10, 2)）`;
+  }
+  const parts = inner.split(',').map((p) => p.trim());
+  if (parts.length > 2 || parts.some((p) => !SQLITE_SIGNED_NUMBER_RE.test(p))) {
+    return `SQLite 列类型 ${display} 的长度参数不合法（仅允许 1 至 2 个数字参数，如 VARCHAR(255)、NUMERIC(10, 2)）`;
+  }
+  return null;
+};
+
+/** 判断两列序列是否列与顺序完全一致 */
+export const sameSqliteColumnOrder = (a: readonly string[], b: readonly string[]): boolean =>
+  a.length === b.length && a.every((id, i) => id === b[i]);
+
+/**
+ * 判断 SQLite 主键是否为 rowid 别名（仅非 WITHOUT ROWID 表的单列 INTEGER 主键）。
+ * 除 rowid 别名主键外，SQLite 都会为主键创建内部索引（origin = 'pk'），
+ * 并将列顺序完全相同的 UNIQUE 约束合并进该 pk 索引，导致快照读回丢失 UNIQUE 约束（Issue #177）。
+ */
+export const isSqliteRowidAliasPk = (
+  table: Pick<Table, 'ext'>,
+  pkColumns: readonly string[],
+  colById: (id: string) => Pick<Column, 'type'> | undefined,
+): boolean => {
+  if (table.ext?.sqlite?.withoutRowid) return false;
+  if (pkColumns.length !== 1) return false;
+  const col = colById(pkColumns[0]!);
+  return col?.type.trim().toUpperCase() === 'INTEGER';
+};
+
+/** 判断给定的 UNIQUE 列序列是否会被 SQLite 合并进主键索引（origin = 'pk'） */
+export const isSqliteUniqueMergedIntoPk = (
+  table: Pick<Table, 'ext'>,
+  pkColumns: readonly string[],
+  uniqueColumns: readonly string[],
+  colById: (id: string) => Pick<Column, 'type'> | undefined,
+): boolean =>
+  pkColumns.length > 0 &&
+  !isSqliteRowidAliasPk(table, pkColumns, colById) &&
+  sameSqliteColumnOrder(uniqueColumns, pkColumns);
 
 const BUILTIN_COLLATIONS: ReadonlySet<string> = new Set(['binary', 'nocase', 'rtrim']);
 
@@ -77,4 +202,4 @@ export const SQLITE_COMMON_TYPES: readonly string[] = ['INTEGER', 'TEXT', 'REAL'
 
 /** 给 MCP / AI 调用方的 SQLite 列类型写入规则说明（宏与原语 mutator 的参数描述共用） */
 export const SQLITE_COLUMN_TYPE_NOTE =
-  'SQLite: the declared type is kept as written (uppercased, whitespace collapsed; a fully quoted plain name is unquoted). Aliases are not folded — INT / BIGINT / BOOLEAN / VARCHAR(n) stay as given. Only a single-column INTEGER primary key is a rowid alias and only it may use ext.sqlite.autoincrement; INT / BIGINT primary keys are not rowid aliases. On non-STRICT tables `type: ""` declares an untyped column (BLOB affinity, not the same as ANY or TEXT); STRICT tables require INT, INTEGER, REAL, TEXT, BLOB or ANY.';
+  'SQLite: the declared type is kept as written (uppercased, whitespace collapsed; a fully quoted plain non-keyword name is unquoted). Aliases are not folded — INT / BIGINT / BOOLEAN / VARCHAR(n) stay as given. Quoted SQL keywords and special quoted forms (e.g. `"primary key"`, `"varchar"(10)`, `""`) are rejected; use unquoted type names (e.g. `VARCHAR(10)`) or `type: ""` for untyped columns. Only a single-column INTEGER primary key is a rowid alias and only it may use ext.sqlite.autoincrement; INT / BIGINT primary keys are not rowid aliases. On non-STRICT tables `type: ""` declares an untyped column (BLOB affinity, not the same as ANY or TEXT); STRICT tables require INT, INTEGER, REAL, TEXT, BLOB or ANY.';
