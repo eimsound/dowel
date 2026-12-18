@@ -8,6 +8,7 @@ import {
   type McpToolName,
 } from '@dowel/api';
 import {
+  addCheck,
   addColumn,
   all,
   BATCH_OPS_LIMIT,
@@ -1410,6 +1411,296 @@ describe.each([
         verifiedOn: ['16.4'],
         uncovered: [],
       });
+    },
+  );
+
+  test.skipIf(platform !== 'sqlite')(
+    'Issue #210：resolveModelRef 遇到 flush skipped(forgotten) 统一报 project_not_found / ResourceNotFound，verify_migration 遇到待规范化跳过报 normalize_pending / shadow_unavailable / shutting_down',
+    async () => {
+      const limiter = new KeyedLimiter({ limit: 2, windowMs: 60_000 });
+      const f = await setupEnv({ connectionLimiter: limiter });
+      f.restoreShadowStub();
+      const tok = await f.issueToken(f.admin.id, ['read', 'verify'], null, 'tok-210');
+      await editModel(f.created.rooms, f.db, f.p1Id, (m) => {
+        const sid = all(m, 'schema')[0]!.id;
+        const tid = createTable(m, sid, 'pending_tbl');
+        addColumn(m, tid, { name: 'id', type: 'integer', notNull: true });
+        addColumn(m, tid, { name: 'qty', type: 'integer', default: { expr: '(1 + 1)' } });
+        addCheck(m, tid, '  qty > 0  ');
+      });
+
+      const forProjectEngineVersions = vi.spyOn(f.created.shadows, 'forProjectEngineVersions');
+
+      // 1. flush skipped('forgotten') → get_ddl / preview_migration / verify_migration 统一返回 project_not_found，project-ddl 资源报找不到
+      const mockForgotten = () =>
+        vi.spyOn(f.created.refresher, 'flush').mockImplementationOnce(async (b) => {
+          const { model, seq } = await f.created.rooms.model(b);
+          return { kind: 'skipped', skippedReason: 'forgotten', seq, model };
+        });
+
+      mockForgotten();
+      const ddlRes = await f.callTool(tok.token, 'get_ddl', { project: f.p1Id, version: 'head' });
+      expect(ddlRes.isError).toBe(true);
+      expect(ddlRes.structuredContent?.code).toBe('project_not_found');
+
+      mockForgotten();
+      const migRes = await f.callTool(tok.token, 'preview_migration', {
+        project: f.p1Id,
+        from: 'empty',
+        to: 'head',
+      });
+      expect(migRes.isError).toBe(true);
+      expect(migRes.structuredContent?.code).toBe('project_not_found');
+
+      mockForgotten();
+      const verForgotten = await f.callTool(tok.token, 'verify_migration', {
+        project: f.p1Id,
+        from: 'empty',
+        to: 'head',
+      });
+      expect(verForgotten.isError).toBe(true);
+      expect(verForgotten.structuredContent?.code).toBe('project_not_found');
+      // 退回限速、不写审计
+      expect(limiter.keyCount).toBe(0);
+
+      mockForgotten();
+      const ddlResource = await parseRpc(
+        await f.mcpPost(tok.token, {
+          jsonrpc: '2.0',
+          id: 99,
+          method: 'resources/read',
+          params: { uri: 'dowel://projects/acme/orders/ddl' },
+        }),
+      );
+      expect(ddlResource.error).toBeDefined();
+      expect(ddlResource.error?.message).toContain('项目不存在');
+
+      // 2. flush skipped('no_shadow') 且有待规范化对象 → shadow_unavailable + 退回限速，不连影子库
+      vi.spyOn(f.created.refresher, 'flush').mockImplementationOnce(async (b) => {
+        const { model, seq } = await f.created.rooms.model(b);
+        return { kind: 'skipped', skippedReason: 'no_shadow', seq, model };
+      });
+      const verNoShadow = await f.callTool(tok.token, 'verify_migration', {
+        project: f.p1Id,
+        from: 'empty',
+        to: 'head',
+      });
+      expect(verNoShadow.isError).toBe(true);
+      expect(verNoShadow.structuredContent).toMatchObject({
+        code: 'shadow_unavailable',
+        pendingCount: 2,
+      });
+      expect(limiter.keyCount).toBe(0);
+      expect(forProjectEngineVersions).not.toHaveBeenCalled();
+
+      // 3. flush skipped('canonicalize_failed') 且有待规范化对象 → normalize_pending（带 pending 清单），不连影子库
+      vi.spyOn(f.created.refresher, 'flush').mockImplementationOnce(async (b) => {
+        const { model, seq } = await f.created.rooms.model(b);
+        return { kind: 'skipped', skippedReason: 'canonicalize_failed', seq, model };
+      });
+      const verPending = await f.callTool(tok.token, 'verify_migration', {
+        project: f.p1Id,
+        from: 'empty',
+        to: 'head',
+      });
+      expect(verPending.isError).toBe(true);
+      expect(verPending.structuredContent).toMatchObject({
+        code: 'normalize_pending',
+        pendingCount: 2,
+      });
+      expect(forProjectEngineVersions).not.toHaveBeenCalled();
+
+      // 4. refresher.stop() 且有待规范化对象（Shadows 仍未关闭）→ shutting_down，退回限速且不写审计
+      const auditsBeforeStop = await f.db.query<{ id: string }>(
+        "select id from audit_events where action = 'model.verify' and project_id = $1",
+        [f.p1Id],
+      );
+      const limiterBeforeStop = limiter.keyCount;
+      f.created.refresher.stop();
+      const verStopped = await f.callTool(tok.token, 'verify_migration', {
+        project: f.p1Id,
+        from: 'empty',
+        to: 'head',
+      });
+      expect(verStopped.isError).toBe(true);
+      expect(verStopped.structuredContent).toMatchObject({
+        code: 'shutting_down',
+        message: '服务正在关闭，请稍后重试',
+      });
+      expect(limiter.keyCount).toBe(limiterBeforeStop);
+      const auditsAfterStop = await f.db.query<{ id: string }>(
+        "select id from audit_events where action = 'model.verify' and project_id = $1",
+        [f.p1Id],
+      );
+      expect(auditsAfterStop).toHaveLength(auditsBeforeStop.length);
+      expect(forProjectEngineVersions).not.toHaveBeenCalled();
+    },
+  );
+
+  test.skipIf(platform !== 'sqlite')(
+    'Issue #211：verify_migration 遇到 PlanError 退回限速且不写审计；混合失败（一组 preConnect、另一组连库失败）不退回限速；SQLite 不存在的 env 返回 environment_not_found',
+    async () => {
+      // 1. PlanError（发生在连接影子库之前）：退回限速额度，不写 model.verify 审计
+      const planLimiter = new KeyedLimiter({ limit: 1, windowMs: 60_000 });
+      const fPlan = await setupEnv({ connectionLimiter: planLimiter });
+      fPlan.restoreShadowStub();
+      const tokPlan = await fPlan.issueToken(fPlan.admin.id, ['read', 'verify'], null, 'tok-plan');
+      let planTblId = '';
+      let planColId = '';
+      await editModel(fPlan.created.rooms, fPlan.db, fPlan.p1Id, (m) => {
+        const sid = all(m, 'schema')[0]!.id;
+        planTblId = createTable(m, sid, 'plan_err_tbl');
+        planColId = addColumn(m, planTblId, { name: 'id', type: 'integer', notNull: true });
+      });
+      const v1Model = (await fPlan.created.rooms.model(fPlan.branch1)).model;
+      await fPlan.db.query(
+        `insert into versions (id, project_id, branch_id, seq, name, model, number, up_steps, down_steps, checksum)
+         values ($1, $2, $3, 1, 'v1', $4::text::jsonb, 1, '[]'::text::jsonb, '[]'::text::jsonb, 'chk')`,
+        [newId(), fPlan.p1Id, fPlan.branch1, JSON.stringify(v1Model)],
+      );
+      // 在 head 上把普通表改成范围分区表：plan(v1, head) 必然抛真实 PlanError（暂不支持将普通表与分区表互转）
+      await editModel(fPlan.created.rooms, fPlan.db, fPlan.p1Id, (m) => {
+        (m.objects[planTblId] as Table).partitionBy = {
+          strategy: 'range',
+          keys: [{ column: planColId, expr: null, opclass: null, collation: null }],
+        };
+      });
+      await fPlan.created.refresher.reset(
+        fPlan.branch1,
+        (await fPlan.created.rooms.model(fPlan.branch1)).model,
+      );
+      const spyShadow = vi.spyOn(fPlan.created.shadows, 'forProjectEngineVersions');
+
+      for (let i = 0; i < 3; i++) {
+        const res = await fPlan.callTool(tokPlan.token, 'verify_migration', {
+          project: fPlan.p1Id,
+          from: 'v1',
+          to: 'head',
+        });
+        expect(res.isError).toBe(true);
+        expect(res.structuredContent?.code).toBe('invalid');
+      }
+      expect(planLimiter.keyCount).toBe(0);
+      expect(spyShadow).not.toHaveBeenCalled();
+      const planAudits = await fPlan.db.query<{ id: string }>(
+        "select id from audit_events where action = 'model.verify' and project_id = $1",
+        [fPlan.p1Id],
+      );
+      expect(planAudits).toHaveLength(0);
+
+      // 2a. 混合失败（选影阶段一组 preConnect 失败，另一组连库失败）：不退回限速额度
+      const mixedLimiterA = new KeyedLimiter({ limit: 1, windowMs: 60_000 });
+      const fMixA = await setupEnv({ connectionLimiter: mixedLimiterA });
+      fMixA.restoreShadowStub();
+      const tokMixA = await fMixA.issueToken(fMixA.admin.id, ['read', 'verify'], null, 'tok-mix-a');
+      await addTable(fMixA.created.rooms, fMixA.db, fMixA.p1Id, 'mix_a_tbl');
+      fMixA.created.shadows.forProjectEngineVersions = async () => ({
+        entries: [],
+        skipped: [
+          { engineVersion: '16.4', reason: '生产环境不允许使用同实例影子库', preConnect: true },
+          { engineVersion: '17.2', reason: '影子库不可用：连接被拒绝', preConnect: false },
+        ],
+        environments: [
+          { id: 'e1', name: 'prod', engineVersion: '16.4' },
+          { id: 'e2', name: 'dev', engineVersion: '17.2' },
+        ],
+        identical: false,
+      });
+      const mixA1 = await fMixA.callTool(tokMixA.token, 'verify_migration', {
+        project: fMixA.p1Id,
+        from: 'empty',
+        to: 'head',
+      });
+      expect(mixA1.isError).toBe(true);
+      expect(mixA1.structuredContent?.code).toBe('shadow_unavailable');
+      expect(mixedLimiterA.keyCount).toBe(1);
+      const mixA2 = await fMixA.callTool(tokMixA.token, 'verify_migration', {
+        project: fMixA.p1Id,
+        from: 'empty',
+        to: 'head',
+      });
+      expect(mixA2.isError).toBe(true);
+      expect(mixA2.structuredContent?.code).toBe('rate_limited');
+
+      // 2b. 混合失败（一组 preConnect 跳过，另一组已建连但在 verifyScripts 中失败）：同样不退回限速额度
+      const mixedLimiterB = new KeyedLimiter({ limit: 1, windowMs: 60_000 });
+      const fMixB = await setupEnv({ connectionLimiter: mixedLimiterB });
+      fMixB.restoreShadowStub();
+      const tokMixB = await fMixB.issueToken(fMixB.admin.id, ['read', 'verify'], null, 'tok-mix-b');
+      await addTable(fMixB.created.rooms, fMixB.db, fMixB.p1Id, 'mix_b_tbl');
+      fMixB.created.shadows.forProjectEngineVersions = async () => ({
+        entries: [
+          {
+            engineVersion: '17.2',
+            envId: 'e2',
+            label: 'dev-shadow',
+            shadow: {
+              importSql: async () => {
+                throw new Error('not used');
+              },
+              verify: async () => {
+                throw new Error('not used');
+              },
+              verifyScripts: async () => {
+                throw new ShadowUnavailableError('连接断开');
+              },
+              canonicalize: async () => [],
+              close: async () => {},
+            },
+          },
+        ],
+        skipped: [{ engineVersion: '16.4', reason: '生产环境不允许使用同实例影子库', preConnect: true }],
+        environments: [
+          { id: 'e1', name: 'prod', engineVersion: '16.4' },
+          { id: 'e2', name: 'dev', engineVersion: '17.2' },
+        ],
+        identical: false,
+      });
+      const mixB1 = await fMixB.callTool(tokMixB.token, 'verify_migration', {
+        project: fMixB.p1Id,
+        from: 'empty',
+        to: 'head',
+      });
+      expect(mixB1.isError).toBe(true);
+      expect(mixB1.structuredContent?.code).toBe('shadow_unavailable');
+      expect(mixedLimiterB.keyCount).toBe(1);
+      const mixB2 = await fMixB.callTool(tokMixB.token, 'verify_migration', {
+        project: fMixB.p1Id,
+        from: 'empty',
+        to: 'head',
+      });
+      expect(mixB2.isError).toBe(true);
+      expect(mixB2.structuredContent?.code).toBe('rate_limited');
+
+      // 3. SQLite 项目指定不存在或属于其他项目的 env → environment_not_found（不静默返回 ok）
+      const foreignEnvId = newId();
+      await fMixA.db.query(
+        `insert into environments (id, project_id, name, url_enc, production, allow_same_instance)
+         values ($1, $2, 'pg-env', $3, false, false)`,
+        [foreignEnvId, fMixA.p1Id, encrypt('postgres://u:p@127.0.0.1:5432/app')],
+      );
+      await editModel(fMixA.created.rooms, fMixA.db, fMixA.p2Id, (m) => {
+        const sid = all(m, 'schema')[0]?.id ?? createSchema(m, 'main');
+        const tid = createTable(m, sid, 'env_check_tbl');
+        addColumn(m, tid, { name: 'id', type: 'INTEGER', notNull: true });
+      });
+      const sqliteMissingEnv = await fMixA.callTool(tokMixA.token, 'verify_migration', {
+        project: fMixA.p2Id,
+        from: 'empty',
+        to: 'head',
+        env: 'nonexistent-env',
+      });
+      expect(sqliteMissingEnv.isError).toBe(true);
+      expect(sqliteMissingEnv.structuredContent?.code).toBe('environment_not_found');
+
+      const sqliteForeignEnv = await fMixA.callTool(tokMixA.token, 'verify_migration', {
+        project: fMixA.p2Id,
+        from: 'empty',
+        to: 'head',
+        env: foreignEnvId,
+      });
+      expect(sqliteForeignEnv.isError).toBe(true);
+      expect(sqliteForeignEnv.structuredContent?.code).toBe('environment_not_found');
     },
   );
 
