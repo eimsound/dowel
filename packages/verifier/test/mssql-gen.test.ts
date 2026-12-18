@@ -1,6 +1,6 @@
 // mssql-gen 序列选项生成与变异的快速纯单测（不依赖 Docker / Testcontainers）。
 import * as E from '@dowel/core';
-import { emptyBase, plan, validate } from '@dowel/core';
+import { emptyBase, PlanError, plan, validate } from '@dowel/core';
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 
@@ -33,7 +33,8 @@ describe('mssql-gen sequence option mutation invariants', () => {
 
       for (const toSeq of E.all(to, 'sequence')) {
         const fromObj = from.objects[toSeq.id];
-        if (fromObj?.kind === 'sequence' && fromObj.options.type === toSeq.options.type) {
+        if (fromObj?.kind === 'sequence') {
+          expect(fromObj.options.type).toBe(toSeq.options.type);
           expect(isSafeMssqlSeqTransition(fromObj.options, toSeq.options)).toBe(true);
         }
       }
@@ -197,5 +198,37 @@ describe('mssql-gen sequence option mutation invariants', () => {
     expect(sawNoMaxVal).toBe(true);
     expect(sawRedundantZeroSteps).toBe(true);
     expect(sawRedundantWithAlter).toBe(true);
+  });
+
+  it('treats MSSQL sequence type changes as unsafe and verifies planner rejects them with PlanError in both directions', () => {
+    const types: E.SequenceOptions['type'][] = ['smallint', 'integer', 'bigint'];
+    const makeSeqModel = (opts: E.SequenceOptions): E.Model => {
+      const m = E.emptyModel('mssql');
+      const dbo = E.createSchema(m, 'dbo', 's-dbo');
+      E.createSequence(m, dbo, 'typed_seq', opts, 'q-typed');
+      return m;
+    };
+
+    for (const fromType of types) {
+      for (const toType of types) {
+        if (fromType === toType) continue;
+        const fromOpts: E.SequenceOptions = {
+          type: fromType,
+          increment: '1',
+          min: null,
+          max: null,
+          start: '1',
+          cache: '1',
+          cycle: false,
+        };
+        const toOpts: E.SequenceOptions = { ...fromOpts, type: toType };
+        expect(isSafeMssqlSeqTransition(fromOpts, toOpts)).toBe(false);
+
+        const from = makeSeqModel(fromOpts);
+        const to = makeSeqModel(toOpts);
+        expect(() => plan(from, to)).toThrow(PlanError);
+        expect(() => plan(to, from)).toThrow(PlanError);
+      }
+    }
   });
 });

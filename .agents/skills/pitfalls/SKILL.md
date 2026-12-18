@@ -50,7 +50,7 @@ description: >-
 - **同实例影子库禁 `WITH (FORCE)`**：创建/认领/清理走维护库 advisory lock 串行化，建库捕获 `42P04` 回退复用，删库前先关自身连接、验 `SHADOW_MARK` 与验证锁，遇 `55006` 安静跳过（`#11`）。
 - **跨副本环境状态写入必锁内验鲜度**：漂移检查（含 `recordError`）与预演不能只查进程内 `locks.busy()`，写 `setDrift` 前锁内核验 `url_enc` 与 `current_version_id`/`last_drift_check`（`#24`）；`pull` 调 `ctx.replace` 必传 `workingSeq` 并捕 `WorkingChangedError` 返 `409`（`#42`）。
 - **恢复版本与接手边界**：恢复版本不将 `v.number` 写 `versions.seq`，`versionsInRange` 滤 `restored_at is null`（`#13`）；接手事务捕获 `isUniqueViolation` 转结构化错误且防信息泄露（`#14`）；`attach`/`claim` 复用连接并按实计连库限速（`#15`）。
-- **PG / SQL Server 序列禁静默 `RESTART` 与漂移 `unresolvable` 守门（ADR 08 第 3 节）**：同类型 `ALTER SEQUENCE`（含 PG 归属序列与 `IDENTITY`）严禁静默发射 `RESTART` / `RESTART WITH`；PG 跨原有效起点收紧范围、SQL Server 有效起点变化或越界收紧一律在规划期抛 `PlanError`（放宽范围触发回滚反向收紧时引导显式保留原 `start`），漂移路径 `diffAgainst` / `planDiff` 必须保留为 `unresolvable`（`total: 1`）拦截自动修复与 `mark`，绝不隐藏或回退静默删建（`#173` `#217`）。
+- **PG / SQL Server 序列禁静默 `RESTART` / 删建与漂移 `unresolvable` 守门（ADR 08 第 3 节）**：修改既有序列（含 PG 归属序列与 `IDENTITY`）严禁静默发射 `RESTART` / `RESTART WITH` 或 `DROP SEQUENCE + CREATE SEQUENCE`；PG 跨原有效起点收紧范围、SQL Server 数据类型变化、有效起点变化或越界收紧一律在规划期抛 `PlanError`（放宽范围触发回滚反向收紧时引导显式保留原 `start`），漂移路径 `diffAgainst` / `planDiff` 必须保留为 `unresolvable`（`total: 1`）拦截自动修复与 `mark`，绝不隐藏或回退静默删建（`#173` `#217` `#224`）。
 
 ### 5. 鉴权、限流与 CI 安全
 - **共享出口防误杀 + 精确退回**：CI 缺头/格式非法直接内存 401 不扣桶，IP 触限时凭 `ActiveTokenCache` 放行活跃合法令牌强校验（`#8`）；`KeyedLimiter` 禁止 `arr.pop()`，用自增 ID 返回精确幂等 `refund()` 闭包（`#9`）。
