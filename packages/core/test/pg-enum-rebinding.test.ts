@@ -1501,4 +1501,196 @@ describe('Issue #191：函数 / 存储过程参数名变更（含不同 ID 与�
       'CREATE OR REPLACE FUNCTION public.f(a integer) RETURNS integer LANGUAGE sql AS $$select a + 1$$',
     ]);
   });
+
+  test('renameEnum / renameSchema 不破坏同名列引用与同名函数定义/DROP', () => {
+    const m = emptyModel();
+    const pub = createSchema(m, 'public', 'pub');
+    const orders = createSchema(m, 'orders', 'sch_orders');
+    createEnum(m, orders, 'status', ['a', 'b'], 'e_status');
+    createEnum(m, pub, 'mood', ['ok', 'sad'], 'e_mood');
+    const tOrders = createTable(m, orders, 'orders', 't_orders');
+    addColumn(m, tOrders, { name: 'id', type: 'integer', id: 'c_id' });
+    addColumn(m, tOrders, { name: 'status', type: '', typeRef: 'e_status', id: 'c_status' });
+    m.objects.v = {
+      id: 'v',
+      kind: 'opaque',
+      objType: 'view',
+      parent: 'pub',
+      name: 'v',
+      ddl: ["CREATE VIEW public.v AS SELECT orders.status, 'a'::orders.status AS s FROM orders.orders"],
+      drop: 'DROP VIEW public.v',
+      deps: ['t_orders', 'c_status', 'e_status'],
+      order: 1,
+      comment: null,
+    };
+    m.objects.fn_same = {
+      id: 'fn_same',
+      kind: 'opaque',
+      objType: 'function',
+      parent: 'pub',
+      name: 'mood(integer)',
+      ddl: ["CREATE OR REPLACE FUNCTION public.mood(x integer) RETURNS integer LANGUAGE sql AS 'select x'"],
+      drop: 'DROP FUNCTION public.mood(x integer)',
+      deps: [],
+      order: 2,
+      comment: null,
+    };
+    m.objects.fn_enum = {
+      id: 'fn_enum',
+      kind: 'opaque',
+      objType: 'function',
+      parent: 'pub',
+      name: 'mood(public.mood)',
+      ddl: [
+        "CREATE OR REPLACE FUNCTION public.mood(x public.mood) RETURNS public.mood LANGUAGE sql AS 'select x'",
+      ],
+      drop: 'DROP FUNCTION public.mood(x public.mood)',
+      deps: ['e_mood'],
+      order: 3,
+      comment: null,
+    };
+
+    const renamed = structuredClone(m);
+    renameEnum(renamed, 'e_status', 'order_status');
+    renameEnum(renamed, 'e_mood', 'feeling');
+    expect((renamed.objects.v as Opaque).ddl).toEqual([
+      "CREATE VIEW public.v AS SELECT orders.status, 'a'::orders.order_status AS s FROM orders.orders",
+    ]);
+    expect(renamed.objects.fn_same).toEqual(m.objects.fn_same);
+    expect((renamed.objects.fn_enum as Opaque).name).toBe('mood(public.feeling)');
+    expect((renamed.objects.fn_enum as Opaque).drop).toBe('DROP FUNCTION public.mood(x public.feeling)');
+    expect((renamed.objects.fn_enum as Opaque).ddl).toEqual([
+      "CREATE OR REPLACE FUNCTION public.mood(x public.feeling) RETURNS public.feeling LANGUAGE sql AS 'select x'",
+    ]);
+    expect(sqls(m, renamed).every((s) => s.startsWith('ALTER TYPE'))).toBe(true);
+    expect(sqls(renamed, m).every((s) => s.startsWith('ALTER TYPE'))).toBe(true);
+
+    // renameSchema(orders -> sales) 同样绝不把表别名列引用 orders.status 改坏成 sales.status
+    const schemaRenamed = structuredClone(m);
+    renameSchema(schemaRenamed, 'sch_orders', 'sales');
+    expect((schemaRenamed.objects.v as Opaque).ddl).toEqual([
+      "CREATE VIEW public.v AS SELECT orders.status, 'a'::sales.status AS s FROM orders.orders",
+    ]);
+  });
+
+  test('同 ID 例程在早期 ↔ 晚期之间切换（含改参数名与 #185 守门）双向规划正确', () => {
+    const makeBase = () => {
+      const m = emptyModel();
+      const pub = createSchema(m, 'public', 'pub');
+      const t = createTable(m, pub, 't', 't');
+      addColumn(m, t, { name: 'id', type: 'integer', id: 'c_id' });
+      return m;
+    };
+    const mEarly = makeBase();
+    mEarly.objects.fn = {
+      id: 'fn',
+      kind: 'opaque',
+      objType: 'function',
+      parent: 'pub',
+      name: 'f(integer)',
+      ddl: ["CREATE OR REPLACE FUNCTION public.f(a integer) RETURNS integer LANGUAGE sql AS 'select 1'"],
+      drop: 'DROP FUNCTION public.f(a integer)',
+      deps: [],
+      order: 1,
+      comment: null,
+    };
+    const mLate = makeBase();
+    mLate.objects.fn = {
+      id: 'fn',
+      kind: 'opaque',
+      objType: 'function',
+      parent: 'pub',
+      name: 'f(integer)',
+      ddl: [
+        "CREATE OR REPLACE FUNCTION public.f(b integer) RETURNS public.t LANGUAGE sql AS 'select row(1)::public.t'",
+      ],
+      drop: 'DROP FUNCTION public.f(b integer)',
+      deps: ['t'],
+      order: 1,
+      comment: null,
+    };
+
+    // Early -> Late：P14 删旧早期函数，P16b 建新晚期函数
+    const up = sqls(mEarly, mLate);
+    expect(up).toEqual([
+      'DROP FUNCTION public.f(a integer)',
+      "CREATE OR REPLACE FUNCTION public.f(b integer) RETURNS public.t LANGUAGE sql AS 'select row(1)::public.t'",
+    ]);
+
+    // Late -> Early：P0 删旧晚期函数，P8b 仅重建（绝不重复 DROP）
+    const down = sqls(mLate, mEarly);
+    expect(down).toEqual([
+      'DROP FUNCTION public.f(b integer)',
+      "CREATE OR REPLACE FUNCTION public.f(a integer) RETURNS integer LANGUAGE sql AS 'select 1'",
+    ]);
+
+    // Early -> Late 时若有未改动的早期函数依赖 fn，#185 必须拦截并抛 PlanError
+    const mEarlyWithCaller = structuredClone(mEarly);
+    mEarlyWithCaller.objects.caller = {
+      id: 'caller',
+      kind: 'opaque',
+      objType: 'function',
+      parent: 'pub',
+      name: 'caller()',
+      ddl: [
+        'CREATE OR REPLACE FUNCTION public.caller() RETURNS integer LANGUAGE sql BEGIN ATOMIC SELECT public.f(1); END',
+      ],
+      drop: 'DROP FUNCTION public.caller()',
+      deps: ['fn'],
+      order: 2,
+      comment: null,
+    };
+    const mLateWithCaller = structuredClone(mLate);
+    mLateWithCaller.objects.caller = structuredClone(mEarlyWithCaller.objects.caller);
+    expect(() => plan(mEarlyWithCaller, mLateWithCaller)).toThrow(PlanError);
+
+    // 传递性 Late -> Early：fn 从依赖表 t 变为不依赖表，caller 未改动但由晚转早，P0 逆拓扑删、P8b 正拓扑建
+    const mTransLate = makeBase();
+    mTransLate.objects.fn = {
+      id: 'fn',
+      kind: 'opaque',
+      objType: 'function',
+      parent: 'pub',
+      name: 'f()',
+      ddl: [
+        'CREATE OR REPLACE FUNCTION public.f() RETURNS integer LANGUAGE sql BEGIN ATOMIC SELECT count(*)::integer FROM public.t; END',
+      ],
+      drop: 'DROP FUNCTION public.f()',
+      deps: ['t'],
+      order: 1,
+      comment: null,
+    };
+    mTransLate.objects.caller = {
+      id: 'caller',
+      kind: 'opaque',
+      objType: 'function',
+      parent: 'pub',
+      name: 'caller()',
+      ddl: [
+        'CREATE OR REPLACE FUNCTION public.caller() RETURNS integer LANGUAGE sql BEGIN ATOMIC SELECT public.f(); END',
+      ],
+      drop: 'DROP FUNCTION public.caller()',
+      deps: ['fn'],
+      order: 2,
+      comment: null,
+    };
+    const mTransEarly = structuredClone(mTransLate);
+    mTransEarly.objects.fn = {
+      ...(mTransEarly.objects.fn as Opaque),
+      ddl: ["CREATE OR REPLACE FUNCTION public.f() RETURNS integer LANGUAGE sql AS 'select 1'"],
+      deps: [],
+    };
+    const transDown = sqls(mTransLate, mTransEarly);
+    expect(at(transDown, 'DROP FUNCTION public.caller()')).toBeLessThan(
+      at(transDown, 'DROP FUNCTION public.f()'),
+    );
+    expect(
+      at(transDown, "CREATE OR REPLACE FUNCTION public.f() RETURNS integer LANGUAGE sql AS 'select 1'"),
+    ).toBeLessThan(
+      at(
+        transDown,
+        'CREATE OR REPLACE FUNCTION public.caller() RETURNS integer LANGUAGE sql BEGIN ATOMIC SELECT public.f(); END',
+      ),
+    );
+  });
 });

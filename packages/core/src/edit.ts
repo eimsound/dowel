@@ -48,9 +48,10 @@ import { effectiveNotNull, setMssqlInferredNotNull, stripMssqlInferredNotNull } 
 import { MYSQL_SAFE_IDENT_RE } from './mysql/naming.ts';
 import {
   exprReferences,
+  type QualifiedTypeRemap,
+  remapOpaqueObjectEnumRefs,
   renameInExpr,
   renameQualifiedInExpr,
-  splitRoutineName,
   type Token,
   tokenize,
 } from './pg/expr.ts';
@@ -117,14 +118,15 @@ export const rewriteExprs = (m: Model, f: (expr: string) => string) => {
   }
 };
 
-/** 仅同步改写不透明对象里的限定枚举类型引用（供 renameEnum / renameSchema 跟随 OID 语义，不误改表别名等其他限定名） */
-const rewriteOpaqueEnumRefs = (m: Model, f: (sql: string) => string) => {
+/** 仅同步改写不透明对象中处于类型位置的限定枚举引用（供 renameEnum / renameSchema 跟随 OID 语义，不误改列引用、表别名或同名函数名） */
+const rewriteOpaqueEnumRefs = (m: Model, types: QualifiedTypeRemap) => {
+  if (types.size === 0) return;
   for (const o of all(m, 'opaque')) {
-    o.ddl = o.ddl.map(f);
-    o.drop = f(o.drop);
-    if (o.objType === 'function' || o.objType === 'procedure' || o.objType === 'aggregate') {
-      const split = splitRoutineName(o.name);
-      if (split) o.name = split[0] + f(split[1]);
+    const moved = remapOpaqueObjectEnumRefs(o, types);
+    if (moved !== o) {
+      o.ddl = moved.ddl;
+      o.drop = moved.drop;
+      o.name = moved.name;
     }
   }
 };
@@ -203,13 +205,10 @@ export const renameSchema = (m: Model, id: string, name: string) => {
   if (old !== name && d.capabilities.enums) {
     const enums = childrenOf(m, id, 'enum');
     if (enums.length > 0) {
-      rewriteOpaqueEnumRefs(m, (sql) => {
-        let out = sql;
-        for (const e of enums) {
-          out = d.renameQualifiedInExpr(out, old, e.name, { schema: name, name: e.name });
-        }
-        return out;
-      });
+      rewriteOpaqueEnumRefs(
+        m,
+        new Map([[old, new Map(enums.map((e) => [e.name, { schema: name, name: e.name }]))]]),
+      );
     }
   }
 };
@@ -252,9 +251,10 @@ export const renameEnum = (m: Model, id: string, name: string) => {
   const old = e.name;
   e.name = name;
   const d = getDialect(m.dialect);
-  const rewrite = (x: string) => d.renameQualifiedInExpr(x, schema, old, { schema, name });
-  rewriteExprs(m, rewrite);
-  if (old !== name) rewriteOpaqueEnumRefs(m, rewrite);
+  rewriteExprs(m, (x) => d.renameQualifiedInExpr(x, schema, old, { schema, name }));
+  if (old !== name) {
+    rewriteOpaqueEnumRefs(m, new Map([[schema, new Map([[old, { schema, name }]])]]));
+  }
 };
 
 /** 在第 index 个位置插入新值（PG 只支持新增，不支持删除或重排） */

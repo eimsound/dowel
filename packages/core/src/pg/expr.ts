@@ -267,11 +267,29 @@ export const qualifiedRefs = (expr: string): { schema: Token; name: Token }[] =>
     .filter((ref): ref is IdentQualifiedRef => ref.kind === 'ident')
     .map(({ schema, name }) => ({ schema, name }));
 
+/** 类型改名映射：(schema 旧名, 类型旧名) → 新的限定名 */
+export type QualifiedTypeRemap = ReadonlyMap<string, ReadonlyMap<string, { schema: string; name: string }>>;
+
 /** 同时改名用的映射：schema 旧名 → 新名；(schema 旧名, 类型旧名) → 新的限定名 */
 export interface QualifiedRemap {
   schemas: ReadonlyMap<string, string>;
-  types: ReadonlyMap<string, ReadonlyMap<string, { schema: string; name: string }>>;
+  types: QualifiedTypeRemap;
 }
+
+const exprMentionsAnyKey = (expr: string, keys: Iterable<string>): boolean => {
+  const lower = expr.toLowerCase();
+  for (const k of keys) {
+    const l = k.toLowerCase();
+    if (lower.includes(l)) return true;
+    const dq = l.replaceAll('"', '""');
+    if (dq !== l && lower.includes(dq)) return true;
+    const sq = l.replaceAll("'", "''");
+    if (sq !== l && lower.includes(sq)) return true;
+    const both = dq.replaceAll("'", "''");
+    if (both !== dq && both !== sq && lower.includes(both)) return true;
+  }
+  return false;
+};
 
 /**
  * 按映射**一趟**改写表达式里的限定名：每处引用只按旧名查一次表、直接换成新名，
@@ -281,20 +299,8 @@ export interface QualifiedRemap {
  */
 export const remapQualifiedInExpr = (expr: string, remap: QualifiedRemap): string => {
   if (remap.schemas.size === 0 && remap.types.size === 0) return expr;
-  const lower = expr.toLowerCase();
   // 快速路径：表达式里根本没出现任何旧 schema 名时不必分词
-  const keys = [...remap.schemas.keys(), ...remap.types.keys()];
-  const mentions = (k: string) => {
-    const l = k.toLowerCase();
-    if (lower.includes(l)) return true;
-    const dq = l.replaceAll('"', '""');
-    if (dq !== l && lower.includes(dq)) return true;
-    const sq = l.replaceAll("'", "''");
-    if (sq !== l && lower.includes(sq)) return true;
-    const both = dq.replaceAll("'", "''");
-    return both !== dq && both !== sq && lower.includes(both);
-  };
-  if (!keys.some(mentions)) return expr;
+  if (!exprMentionsAnyKey(expr, [...remap.schemas.keys(), ...remap.types.keys()])) return expr;
 
   let out = '';
   let last = 0;
@@ -462,7 +468,8 @@ const normalizeRoutineArgType = (rawTokens: readonly Token[]): string => {
   const formatted = formatPgTypeTokens(ts) + arraySuffix;
   let norm = normalizeType(formatted);
   // PG pg_proc.proargtypes 不保留纯数字类型修饰符（如 varchar(20) / numeric(10,2) / character(1) / bit(1) / timestamp(6)）
-  norm = norm.replace(/\(\d+(?:,\d+)*\)/g, '');
+  // 跳过双引号标识符，避免误删如 "t(1)" / "s(1)"."t(2)" 中的括号数字
+  norm = norm.replace(/"(?:""|[^"])*"|\(\d+(?:,\d+)*\)/g, (m) => (m.startsWith('"') ? m : ''));
   // PG 数组类型 OID 不区分维度（integer[][] 与 integer[] 为同一 OID）
   norm = norm.replace(/(?:\[\]){2,}$/, '[]');
   if (norm === 'bpchar' || norm === 'bpchar[]') norm = norm.replace('bpchar', 'character');
@@ -575,4 +582,329 @@ export const canonicalPgRoutineName = (name: string): string => {
   }
 
   return `${prefix}(${argTypes.join(', ')})`;
+};
+
+const isKw = (t: Token | undefined, kw: string): boolean => t?.kind === 'ident' && t.text === kw;
+
+/** 匹配处于类型位置的限定枚举类型名 `schema.type`（不前接 `.`，不后接 `.` 或 `(`） */
+const matchQualifiedTypeAt = (sig: readonly Token[], i: number): { schema: Token; name: Token } | null => {
+  const schema = sig[i];
+  const dot = sig[i + 1];
+  const name = sig[i + 2];
+  if (!isIdent(schema) || !isPunct(dot, '.') || !isIdent(name)) return null;
+  if (isPunct(sig[i - 1], '.') || isPunct(sig[i + 3], '.') || isPunct(sig[i + 3], '(')) return null;
+  return { schema, name };
+};
+
+const findMatchingParen = (sig: readonly Token[], openIdx: number): number => {
+  if (!isPunct(sig[openIdx], '(')) return -1;
+  let depth = 0;
+  for (let i = openIdx; i < sig.length; i++) {
+    if (isPunct(sig[i], '(')) depth++;
+    else if (isPunct(sig[i], ')')) {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+};
+
+const splitTopLevelComma = (sig: readonly Token[], start: number, end: number): Token[][] => {
+  const items: Token[][] = [];
+  let cur: Token[] = [];
+  let paren = 0;
+  let bracket = 0;
+  for (let i = start; i < end; i++) {
+    const t = sig[i]!;
+    if (isPunct(t, '(')) paren++;
+    else if (isPunct(t, ')')) paren = Math.max(0, paren - 1);
+    else if (isPunct(t, '[')) bracket++;
+    else if (isPunct(t, ']')) bracket = Math.max(0, bracket - 1);
+    else if (isPunct(t, ',') && paren === 0 && bracket === 0) {
+      if (cur.length > 0) items.push(cur);
+      cur = [];
+      continue;
+    }
+    cur.push(t);
+  }
+  if (cur.length > 0) items.push(cur);
+  return items;
+};
+
+/** 跳过对象自身名 `name` 或 `schema.name`，返回其后的 token 索引；不是标识符则返回 -1 */
+const skipObjectName = (sig: readonly Token[], i: number): number => {
+  if (!isIdent(sig[i])) return -1;
+  if (isPunct(sig[i + 1], '.') && isIdent(sig[i + 2])) return i + 3;
+  return i + 1;
+};
+
+const collectRoutineParamTypeRefs = (
+  sig: readonly Token[],
+  openIdx: number,
+  closeIdx: number,
+  add: (ref: { schema: Token; name: Token }) => void,
+) => {
+  // 聚合函数支持 `agg(direct_args ORDER BY agg_args)`：先按顶层逗号拆分，再按顶层 `ORDER BY` 拆分
+  const segments: Token[][] = [];
+  for (const rawItem of splitTopLevelComma(sig, openIdx + 1, closeIdx)) {
+    let segStart = 0;
+    let paren = 0;
+    let bracket = 0;
+    for (let i = 0; i < rawItem.length; i++) {
+      const t = rawItem[i]!;
+      if (isPunct(t, '(')) paren++;
+      else if (isPunct(t, ')')) paren = Math.max(0, paren - 1);
+      else if (isPunct(t, '[')) bracket++;
+      else if (isPunct(t, ']')) bracket = Math.max(0, bracket - 1);
+      else if (paren === 0 && bracket === 0 && isKw(t, 'order') && isKw(rawItem[i + 1], 'by')) {
+        if (i > segStart) segments.push(rawItem.slice(segStart, i));
+        segStart = i + 2;
+        i++;
+      }
+    }
+    if (segStart < rawItem.length) segments.push(rawItem.slice(segStart));
+  }
+
+  for (const rawParam of segments) {
+    // 截断 DEFAULT / = 默认值子句（默认值内部的 `::` / `CAST` 由通用表达式扫描处理）
+    let end = rawParam.length;
+    let p = 0;
+    let b = 0;
+    for (let i = 0; i < rawParam.length; i++) {
+      const t = rawParam[i]!;
+      if (isPunct(t, '(')) p++;
+      else if (isPunct(t, ')')) p = Math.max(0, p - 1);
+      else if (isPunct(t, '[')) b++;
+      else if (isPunct(t, ']')) b = Math.max(0, b - 1);
+      else if (p === 0 && b === 0 && (isKw(t, 'default') || isPunct(t, '='))) {
+        end = i;
+        break;
+      }
+    }
+    let ts = rawParam.slice(0, end);
+    if (ts.length === 0) continue;
+
+    let strippedName = false;
+    if (ts[0]!.kind === 'ident' && ROUTINE_ARG_MODES.has(ts[0]!.text)) {
+      ts = ts[0]!.text === 'in' && isKw(ts[1], 'out') ? ts.slice(2) : ts.slice(1);
+    } else if (
+      ts.length >= 3 &&
+      isIdent(ts[0]) &&
+      ts[1]!.kind === 'ident' &&
+      ROUTINE_ARG_MODES.has(ts[1]!.text)
+    ) {
+      ts = ts[1]!.text === 'in' && isKw(ts[2], 'out') ? ts.slice(3) : ts.slice(2);
+      strippedName = true;
+    }
+
+    if (ts.length === 0) continue;
+    if (!strippedName && ts.length >= 2 && isIdent(ts[0])) {
+      const next = ts[1]!;
+      const isTypeContinuation =
+        (next.kind === 'other' && (next.text === '.' || next.text === '(' || next.text === '[')) ||
+        isKw(next, 'array') ||
+        startsMultiWordPgType(ts);
+      if (!isTypeContinuation) ts = ts.slice(1);
+    }
+    if (isKw(ts[0], 'setof')) ts = ts.slice(1);
+    const ref = matchQualifiedTypeAt(ts, 0);
+    if (ref) add(ref);
+  }
+};
+
+/** 收集 `CREATE TYPE ... AS (col type, ...)` 或 `RETURNS TABLE (col type, ...)` 字段列表中的限定类型引用 */
+const collectTypedFieldListRefs = (
+  sig: readonly Token[],
+  openIdx: number,
+  closeIdx: number,
+  add: (ref: { schema: Token; name: Token }) => void,
+) => {
+  for (const field of splitTopLevelComma(sig, openIdx + 1, closeIdx)) {
+    if (!isIdent(field[0])) continue;
+    const ref = matchQualifiedTypeAt(field, 1);
+    if (ref) add(ref);
+  }
+};
+
+/**
+ * 仅在真正的 PostgreSQL **类型位置**一趟改写不透明对象 SQL 中的限定枚举类型引用：
+ * - 表达式级类型位置：`::schema.type` 与 `CAST(... AS schema.type)`（含数组后缀 `[]`）；
+ * - 例程（`FUNCTION` / `PROCEDURE` / `AGGREGATE`）参数类型列表、`RETURNS [SETOF]`、`RETURNS TABLE(...)`、
+ *   聚合 `STYPE`/`MSTYPE`/`BASETYPE`，以及 `DROP` / `COMMENT ON` 例程签名参数列表（绝不改写例程自身名与函数调用）；
+ * - `CREATE DOMAIN <self> [AS] <base_type>` 的基类型（绝不改写域自身名）；
+ * - `CREATE TYPE <self> AS (col <field_type>, ...)` 复合类型字段类型（与 `AS RANGE (SUBTYPE = ...)`；绝不改写类型自身名）。
+ * 绝不改写列引用（如 `SELECT orders.status`）、表引用（`FROM orders.orders`）、函数调用（`public.mood(1)`）或对象自身名。
+ */
+export const remapOpaqueEnumTypeRefs = (
+  sql: string,
+  types: QualifiedTypeRemap,
+  opts?: { routineArgsOnly?: boolean },
+): string => {
+  if (types.size === 0 || !exprMentionsAnyKey(sql, types.keys())) return sql;
+
+  const sig = tokenize(sql).filter((t) => !isTrivia(t));
+  if (sig.length === 0) return sql;
+
+  const byStart = new Map<number, { schema: Token; name: Token }>();
+  const add = (ref: { schema: Token; name: Token }) => {
+    if (!byStart.has(ref.schema.start)) byStart.set(ref.schema.start, ref);
+  };
+
+  if (opts?.routineArgsOnly) {
+    if (isPunct(sig[0], '(')) {
+      const closeIdx = findMatchingParen(sig, 0);
+      if (closeIdx > 0) collectRoutineParamTypeRefs(sig, 0, closeIdx, add);
+    }
+  } else if (isKw(sig[0], 'create')) {
+    let j = 1;
+    if (isKw(sig[j], 'or') && isKw(sig[j + 1], 'replace')) j += 2;
+    if (isKw(sig[j], 'domain')) {
+      const afterName = skipObjectName(sig, j + 1);
+      if (afterName > 0) {
+        const typeIdx = isKw(sig[afterName], 'as') ? afterName + 1 : afterName;
+        const ref = matchQualifiedTypeAt(sig, typeIdx);
+        if (ref) add(ref);
+      }
+    } else if (isKw(sig[j], 'type')) {
+      const afterName = skipObjectName(sig, j + 1);
+      if (afterName > 0 && isKw(sig[afterName], 'as')) {
+        if (isPunct(sig[afterName + 1], '(')) {
+          const closeIdx = findMatchingParen(sig, afterName + 1);
+          if (closeIdx > 0) collectTypedFieldListRefs(sig, afterName + 1, closeIdx, add);
+        } else if (isKw(sig[afterName + 1], 'range') && isPunct(sig[afterName + 2], '(')) {
+          const closeIdx = findMatchingParen(sig, afterName + 2);
+          if (closeIdx > 0) {
+            for (const item of splitTopLevelComma(sig, afterName + 3, closeIdx)) {
+              if (isKw(item[0], 'subtype') && isPunct(item[1], '=')) {
+                const ref = matchQualifiedTypeAt(item, 2);
+                if (ref) add(ref);
+              }
+            }
+          }
+        }
+      }
+    } else if (isKw(sig[j], 'function') || isKw(sig[j], 'procedure') || isKw(sig[j], 'aggregate')) {
+      const kind = sig[j]!.text;
+      const afterName = skipObjectName(sig, j + 1);
+      if (afterName > 0 && isPunct(sig[afterName], '(')) {
+        const closeIdx = findMatchingParen(sig, afterName);
+        if (closeIdx > 0) {
+          collectRoutineParamTypeRefs(sig, afterName, closeIdx, add);
+          let k = closeIdx + 1;
+          if (kind === 'function' && isKw(sig[k], 'returns')) {
+            k++;
+            if (isKw(sig[k], 'table') && isPunct(sig[k + 1], '(')) {
+              const tblClose = findMatchingParen(sig, k + 1);
+              if (tblClose > 0) collectTypedFieldListRefs(sig, k + 1, tblClose, add);
+            } else {
+              if (isKw(sig[k], 'setof')) k++;
+              const ref = matchQualifiedTypeAt(sig, k);
+              if (ref) add(ref);
+            }
+          } else if (kind === 'aggregate' && isPunct(sig[k], '(')) {
+            const optClose = findMatchingParen(sig, k);
+            if (optClose > 0) {
+              for (const item of splitTopLevelComma(sig, k + 1, optClose)) {
+                if (
+                  (isKw(item[0], 'stype') || isKw(item[0], 'mstype') || isKw(item[0], 'basetype')) &&
+                  isPunct(item[1], '=')
+                ) {
+                  const ref = matchQualifiedTypeAt(item, 2);
+                  if (ref) add(ref);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  } else if (isKw(sig[0], 'drop')) {
+    let j = 1;
+    if (isKw(sig[j], 'function') || isKw(sig[j], 'procedure') || isKw(sig[j], 'aggregate')) {
+      j++;
+      if (isKw(sig[j], 'if') && isKw(sig[j + 1], 'exists')) j += 2;
+      const afterName = skipObjectName(sig, j);
+      if (afterName > 0 && isPunct(sig[afterName], '(')) {
+        const closeIdx = findMatchingParen(sig, afterName);
+        if (closeIdx > 0) collectRoutineParamTypeRefs(sig, afterName, closeIdx, add);
+      }
+    }
+  } else if (isKw(sig[0], 'comment') && isKw(sig[1], 'on')) {
+    const j = 2;
+    if (isKw(sig[j], 'function') || isKw(sig[j], 'procedure') || isKw(sig[j], 'aggregate')) {
+      const afterName = skipObjectName(sig, j + 1);
+      if (afterName > 0 && isPunct(sig[afterName], '(')) {
+        const closeIdx = findMatchingParen(sig, afterName);
+        if (closeIdx > 0) collectRoutineParamTypeRefs(sig, afterName, closeIdx, add);
+      }
+    }
+  }
+
+  // 通用表达式级类型位置：`::schema.type` 与 `CAST(... AS schema.type)`
+  for (let i = 0; i < sig.length; i++) {
+    if (isPunct(sig[i], ':') && isPunct(sig[i + 1], ':') && sig[i]!.end === sig[i + 1]!.start) {
+      const ref = matchQualifiedTypeAt(sig, i + 2);
+      if (ref) add(ref);
+      i++;
+      continue;
+    }
+    if (isKw(sig[i], 'cast') && !isPunct(sig[i - 1], '.') && isPunct(sig[i + 1], '(')) {
+      let depth = 1;
+      for (let m = i + 2; m < sig.length && depth > 0; m++) {
+        if (isPunct(sig[m], '(')) depth++;
+        else if (isPunct(sig[m], ')')) depth--;
+        else if (depth === 1 && isKw(sig[m], 'as')) {
+          const ref = matchQualifiedTypeAt(sig, m + 1);
+          if (ref) add(ref);
+          break;
+        }
+      }
+    }
+  }
+
+  if (byStart.size === 0) return sql;
+  const refs = [...byStart.values()].sort((a, b) => a.schema.start - b.schema.start);
+
+  let out = '';
+  let last = 0;
+  let changed = false;
+  for (const ref of refs) {
+    const ty = types.get(ref.schema.text)?.get(ref.name.text);
+    if (!ty) continue;
+    changed = true;
+    out +=
+      sql.slice(last, ref.schema.start) +
+      ident(ty.schema) +
+      sql.slice(ref.schema.end, ref.name.start) +
+      ident(ty.name);
+    last = ref.name.end;
+  }
+  return changed ? out + sql.slice(last) : sql;
+};
+
+/** 同步改写不透明对象（ddl / drop / 例程签名参数列表）里处于类型位置的限定枚举引用（edit.ts 与 pg/plan.ts 共用） */
+export const remapOpaqueObjectEnumRefs = <
+  T extends { objType: string; name: string; ddl: string[]; drop: string },
+>(
+  o: T,
+  types: QualifiedTypeRemap,
+): T => {
+  if (types.size === 0) return o;
+  let ddlChanged = false;
+  const ddl = o.ddl.map((s) => {
+    const next = remapOpaqueEnumTypeRefs(s, types);
+    if (next !== s) ddlChanged = true;
+    return next;
+  });
+  const drop = remapOpaqueEnumTypeRefs(o.drop, types);
+  let name = o.name;
+  if (o.objType === 'function' || o.objType === 'procedure' || o.objType === 'aggregate') {
+    const split = splitRoutineName(o.name);
+    if (split) {
+      const nextArgs = remapOpaqueEnumTypeRefs(split[1], types, { routineArgsOnly: true });
+      if (nextArgs !== split[1]) name = split[0] + nextArgs;
+    }
+  }
+  if (!ddlChanged && drop === o.drop && name === o.name) return o;
+  return { ...o, name, ddl, drop };
 };

@@ -52,12 +52,21 @@ export const readOpaques = async (
   const out: Record<string, OpaqueSnap> = {};
   // (catalog, oid) → 不透明对象的键，用于把依赖换算成名字
   const byCatalog = new Map<string, string>();
-  const pending: { o: OpaqueSnap; catalog: string; oids: number[] }[] = [];
-  const add = (o: OpaqueSnap, catalog: string, oid: number, depOids: number[] = [oid]) => {
+  interface DepSource {
+    catalog: string;
+    oids: number[];
+  }
+  const pending: { o: OpaqueSnap; sources: DepSource[] }[] = [];
+  const add = (
+    o: OpaqueSnap,
+    catalog: string,
+    oid: number,
+    sources: DepSource[] = [{ catalog, oids: [oid] }],
+  ) => {
     const k = opaqueKey(o);
     out[k] = o;
     byCatalog.set(`${catalog}:${oid}`, k);
-    pending.push({ o, catalog, oids: depOids });
+    pending.push({ o, sources });
   };
   const comment = (what: string, c: string | null) => (c === null ? [] : [`COMMENT ON ${what} IS ${lit(c)}`]);
   const tableKey = (oid: number) => {
@@ -77,7 +86,7 @@ export const readOpaques = async (
     collation: string | null;
     def: string | null;
     notnull: boolean;
-    cons: { name: string; type: string; def: string }[];
+    cons: { oid: number; name: string; type: string; def: string }[];
     comment: string | null;
   }>(
     `select t.oid::int as oid, n.nspname as schema, t.typname as name, format_type(t.typbasetype, t.typtypmod) as base,
@@ -85,10 +94,10 @@ export const readOpaques = async (
                  then (select quote_ident(cn.nspname) || '.' || quote_ident(co.collname)
                          from pg_collation co join pg_namespace cn on cn.oid = co.collnamespace where co.oid = t.typcollation)
             end as collation,
-            t.typdefault as def,
+            coalesce(pg_get_expr(t.typdefaultbin, 0), t.typdefault) as def,
             t.typnotnull as notnull,
             coalesce(
-              (select json_agg(json_build_object('name', k.conname, 'type', k.contype::text, 'def', pg_get_constraintdef(k.oid))
+              (select json_agg(json_build_object('oid', k.oid::int, 'name', k.conname, 'type', k.contype::text, 'def', pg_get_constraintdef(k.oid))
                                order by k.conname)
                  from pg_constraint k where k.contypid = t.oid),
               '[]'::json
@@ -113,6 +122,8 @@ export const readOpaques = async (
     }
     if (r.notnull && !hasExplicitNotNull) ddl += ' NOT NULL';
     for (const c of keptCons) ddl += ` ${c}`;
+    const conOids = r.cons.map((c) => c.oid);
+    // 域的 CHECK 约束依赖记在 pg_constraint 上（k.contypid = t.oid），需一并采集
     add(
       {
         objType: 'domain',
@@ -126,7 +137,13 @@ export const readOpaques = async (
       },
       'pg_type',
       r.oid,
+      [
+        { catalog: 'pg_type', oids: [r.oid] },
+        ...(conOids.length ? [{ catalog: 'pg_constraint', oids: conOids }] : []),
+      ],
     );
+    const domainKey = opaqueKey(out[`domain:${r.schema}.${r.name}`]!);
+    for (const conOid of conOids) byCatalog.set(`pg_constraint:${conOid}`, domainKey);
   }
 
   // 复合类型（CREATE TYPE ... AS (...)）
@@ -147,6 +164,7 @@ export const readOpaques = async (
       where t.typtype = 'c' and c.relkind = 'c' and ${ns} and ${NOT_EXT('pg_type', 't.oid')}`,
   )) {
     const q = `${qi(r.schema)}.${qi(r.name)}`;
+    // 复合类型字段对域/枚举/其他类型/表行类型的依赖记在 pg_class(t.typrelid) 上，需一并采集
     add(
       {
         objType: 'type',
@@ -160,6 +178,10 @@ export const readOpaques = async (
       },
       'pg_type',
       r.oid,
+      [
+        { catalog: 'pg_type', oids: [r.oid] },
+        { catalog: 'pg_class', oids: [r.rel] },
+      ],
     );
     byCatalog.set(`pg_class:${r.rel}`, opaqueKey(out[`type:${r.schema}.${r.name}`]!));
   }
@@ -262,10 +284,9 @@ export const readOpaques = async (
       },
       'pg_class',
       r.oid,
+      // 依赖在 pg_rewrite 上
+      [{ catalog: 'pg_rewrite', oids: r.rules }],
     );
-    // 依赖在 pg_rewrite 上
-    pending.at(-1)!.catalog = 'pg_rewrite';
-    pending.at(-1)!.oids = r.rules;
   }
 
   // 触发器
@@ -444,19 +465,22 @@ export const readOpaques = async (
     }
     return null;
   };
-  for (const { o, catalog, oids } of pending) {
-    if (!oids.length) continue;
-    const rows = await db.query<{ cls: string; ref: number; sub: number }>(
-      `select d.refclassid::regclass::text as cls, d.refobjid::int as ref, d.refobjsubid::int as sub
-         from pg_depend d
-        where d.classid = '${catalog}'::regclass and d.objid = any($1::oid[]) and d.deptype in ('n', 'a')`,
-      [oids],
-    );
+  for (const { o, sources } of pending) {
+    if (!sources.length) continue;
     const self = `opaque:${opaqueKey(o)}`;
     const deps = new Set<string>();
-    for (const r of rows) {
-      const ref = refOf(r.cls, r.ref, r.sub);
-      if (ref && ref !== self) deps.add(ref);
+    for (const { catalog, oids } of sources) {
+      if (!oids.length) continue;
+      const rows = await db.query<{ cls: string; ref: number; sub: number }>(
+        `select d.refclassid::regclass::text as cls, d.refobjid::int as ref, d.refobjsubid::int as sub
+           from pg_depend d
+          where d.classid = '${catalog}'::regclass and d.objid = any($1::oid[]) and d.deptype in ('n', 'a')`,
+        [oids],
+      );
+      for (const r of rows) {
+        const ref = refOf(r.cls, r.ref, r.sub);
+        if (ref && ref !== self) deps.add(ref);
+      }
     }
     if (o.table) deps.add(`table:${o.table}`);
     o.deps = [...deps].sort();

@@ -46,8 +46,8 @@ import {
   isTrivia,
   type QualifiedRemap,
   qualifiedRefs,
+  remapOpaqueObjectEnumRefs,
   remapQualifiedInExpr,
-  splitRoutineName,
   type Token,
   tokenize,
 } from './expr.ts';
@@ -640,23 +640,9 @@ const planWithIndexes = (
     m.set(e.name, target);
   }
   const exprRemap: QualifiedRemap = { schemas: exprSchemaMap, types: exprTypeMap };
-  /** 仅映射枚举类型名（不按 schema 盲改表别名等其他限定名）：供不透明对象检测换绑定与同步 P6 改名后状态 */
-  const opaqueEnumRemap: QualifiedRemap = { schemas: new Map(), types: exprTypeMap };
-  const curOpaqueEnumRemap: QualifiedRemap = { schemas: new Map(), types: curEnumRenameTypeMap };
-  const remapOpaque = (o: Opaque, remap: QualifiedRemap): Opaque => {
-    if (remap.types.size === 0) return o;
-    const ddl = o.ddl.map((s) => remapQualifiedInExpr(s, remap));
-    const drop = remapQualifiedInExpr(o.drop, remap);
-    let name = o.name;
-    if (isRoutineOpaque(o)) {
-      const split = splitRoutineName(o.name);
-      if (split) name = split[0] + remapQualifiedInExpr(split[1], remap);
-    }
-    if (name === o.name && drop === o.drop && sameStrArr(ddl, o.ddl)) return o;
-    return { ...o, name, ddl, drop };
-  };
-  const migratedOpaque = (w: Opaque): Opaque => remapOpaque(w, opaqueEnumRemap);
-  const postP6Opaque = (w: Opaque): Opaque => remapOpaque(w, curOpaqueEnumRemap);
+  /** 仅映射处于类型位置的枚举类型名（与 edit.ts 共用，不误改列引用、表别名或同名函数名）：供不透明对象检测换绑定与同步 P6 改名后状态 */
+  const migratedOpaque = (w: Opaque): Opaque => remapOpaqueObjectEnumRefs(w, exprTypeMap);
+  const postP6Opaque = (w: Opaque): Opaque => remapOpaqueObjectEnumRefs(w, curEnumRenameTypeMap);
   /** 旧模型里的表达式引用了哪些在本次迁移中改名、被删除或重建的枚举（旧的显示名，用于报错） */
   const remappedEnumsIn = (expr: string | null | undefined): string[] => {
     if (!expr || exprTypeMap.size === 0) return [];
@@ -1212,6 +1198,17 @@ const planWithIndexes = (
       unstable.add(o.id);
     }
   }
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const o of all(from, 'opaque')) {
+      if (!isLate(o) || !inTo(o.id) || lateRebuild.has(o.id)) continue;
+      if (o.deps.some((d) => unstable.has(d))) {
+        lateRebuild.add(o.id);
+        unstable.add(o.id);
+        changed = true;
+      }
+    }
+  }
   // 早期不透明对象（域、复合类型、函数、存储过程、聚合函数）依赖被删除或重建的枚举：
   // - 枚举要重建（enumRebuild）：P8 在 P8b / P14 之前就删旧类型，无论该对象是否改动或删除都无法直接通过，明确报错；
   // - 枚举被删除（isRemoved）：若同一版本把该对象一并删除或重定义为不再依赖该枚举（及其同名重建枚举），
@@ -1254,9 +1251,17 @@ const planWithIndexes = (
       );
     }
   }
-  // ───── 早期不透明对象 P8b / P14 规划预分析（含 #191 例程签名对齐与 #185 依赖守门） ─────
+  // ───── 早期不透明对象 P8b / P14 规划预分析（含 #191 例程签名对齐、早↔晚切换与 #185 依赖守门） ─────
+  // 同 ID 早期 → 晚期：旧早期定义在 P14 删除（先让 P12 解除列默认值等引用，并纳入 #185 依赖守门），再由 P16b 按新晚期定义重建
+  const earlyToLateIds = new Set<string>();
+  for (const o of toIdx.allRef('opaque')) {
+    if (inFrom(o.id) && isLate(o) && !isLate(was(o)) && opaqueChanged.has(o.id)) {
+      earlyToLateIds.add(o.id);
+    }
+  }
+  // 同 ID 晚期 → 早期：P0 已按 lateRebuild 删掉旧晚期定义，这里纳入 earlyCreates 在 P8b 重建并跳过 P8b 重复 DROP
   const earlyCreates = all(to, 'opaque').filter(
-    (o) => !isLate(o) && (!inFrom(o.id) || opaqueChanged.has(o.id)),
+    (o) => !isLate(o) && (!inFrom(o.id) || opaqueChanged.has(o.id) || lateRebuild.has(o.id)),
   );
   const removedEarlyRoutinesBySig = new Map<string, Opaque>();
   for (const w of fromIdx.allRef('opaque')) {
@@ -1276,7 +1281,7 @@ const planWithIndexes = (
   for (const o of earlyCreates) {
     if (inFrom(o.id)) {
       const w = was(o);
-      if (earlyNeedsDropBeforeCreate(postP6Opaque(w), o)) addEarlyRedefDrop(w);
+      if (!isLate(w) && earlyNeedsDropBeforeCreate(postP6Opaque(w), o)) addEarlyRedefDrop(w);
       continue;
     }
     if (!isRoutineOpaque(o)) continue;
@@ -1292,7 +1297,7 @@ const planWithIndexes = (
       earlyReplacedInPlace.add(matched.id);
     }
   }
-  const p14EarlyDropIds = new Set<string>();
+  const p14EarlyDropIds = new Set<string>(earlyToLateIds);
   for (const w of fromIdx.allRef('opaque')) {
     if (!isLate(w) && isRemoved(w.id) && !earlyRedefDropIds.has(w.id) && !earlyReplacedInPlace.has(w.id)) {
       p14EarlyDropIds.add(w.id);
@@ -1332,17 +1337,6 @@ const planWithIndexes = (
           `${kindLabel} ${w.name} 依赖的${depLabels}在本次迁移中需要删除或重建，暂不支持自动级联重建依赖它的${kindLabel}；` +
             '请分两步迁移：先在一个版本里删除或修改该依赖对象，再在后续版本里变更被依赖对象并按需重建',
         );
-      }
-    }
-  }
-  for (let changed = true; changed;) {
-    changed = false;
-    for (const o of all(from, 'opaque')) {
-      if (!isLate(o) || !inTo(o.id) || lateRebuild.has(o.id)) continue;
-      if (o.deps.some((d) => unstable.has(d))) {
-        lateRebuild.add(o.id);
-        unstable.add(o.id);
-        changed = true;
       }
     }
   }
@@ -2379,7 +2373,7 @@ const planWithIndexes = (
       }
     }
   }
-  if (curOpaqueEnumRemap.types.size > 0) {
+  if (curEnumRenameTypeMap.size > 0) {
     for (const id in cur.objects) {
       const c = cur.objects[id]!;
       if (c.kind !== 'opaque') continue;
@@ -3248,7 +3242,7 @@ const planWithIndexes = (
   }
   // ───── P14 删早期不透明对象、序列、枚举、扩展、schema ─────
   const earlyDrops = all(from, 'opaque').filter(
-    (o) => !isLate(o) && isRemoved(o.id) && Object.hasOwn(cur.objects, o.id),
+    (o) => !isLate(o) && (isRemoved(o.id) || earlyToLateIds.has(o.id)) && Object.hasOwn(cur.objects, o.id),
   );
   for (const o of topo(earlyDrops).reverse()) dropOpaque(get(cur, o.id, 'opaque'));
   for (const o of removed) {
