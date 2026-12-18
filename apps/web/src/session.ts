@@ -5,6 +5,7 @@ import { useNavigate } from '@tanstack/react-router';
 import { useCallback } from 'react';
 
 import { ApiError, api } from './api.ts';
+import { clearRecentProjects } from './recent-projects.ts';
 
 export const queryClient = new QueryClient({
   defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } },
@@ -36,7 +37,9 @@ export const useSignOut = () => {
   const qc = useQueryClient();
   const nav = useNavigate();
   return useCallback(async () => {
+    const currentUserId = qc.getQueryData<Me | null>(meQuery.queryKey)?.id;
     await api('POST', '/api/auth/logout').catch(() => {});
+    clearRecentProjects(currentUserId);
     qc.clear();
     await nav({ to: '/login' });
   }, [qc, nav]);

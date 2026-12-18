@@ -6,7 +6,14 @@ const zh = {
   app: { name: 'Dowel', tagline: '多人实时协作的数据库 schema 建模' },
   nav: {
     rail: '实例与项目',
+    sidebar: '全局导航',
+    work: '我的工作',
     myProjects: '我的项目',
+    myGroups: '我的组',
+    noGroups: '还没有加入任何组。',
+    manage: '管理',
+    createNew: '新建',
+    searchOrGoTo: '搜索或跳转…',
     groupHome: '组首页',
     overview: '概览',
     model: '模型',
@@ -20,6 +27,20 @@ const zh = {
     expandPanel: '展开侧面板 [',
     openDrawer: '打开侧面板',
     closeDrawer: '关闭侧面板',
+    collapseSidebar: '收起导航栏 Ctrl+\\',
+    expandSidebar: '展开导航栏 Ctrl+\\',
+    openSidebar: '打开导航栏',
+    closeSidebar: '关闭导航栏',
+    switchContext: '切换上下文',
+    recentProjects: '最近访问',
+    browseAll: '浏览所有项目与组',
+    backToWork: '我的项目',
+    shortcuts: '键盘快捷键',
+    shortcutPalette: '命令面板',
+    shortcutSidebar: '切换导航栏',
+    shortcutPanel: '切换对象面板',
+    shortcutGo: '项目内跳转（按 G 后按字母）',
+    newProjectInGroup: '在此组中新建项目',
     inbox: '收件箱',
     inboxUnread: '{{count}} 条未读',
     tempGroup: '临时显示（你不在这个组里）',
@@ -466,7 +487,7 @@ const zh = {
       '给出项目所在的数据库（可以在“关联数据库”里添加多个环境，例如 dev 和 prod）。Dowel 读取库里 dowel_* 历史表登记过的项目，选一个，从中恢复完整的版本链和环境。',
     shadowTitle: '影子库验证配置',
     shadowHint:
-      '接手会在写入平台前用本实例影子库逐版本闭环验证整条历史链。生产环境默认不在同实例建影子库，请为至少一个环境填写独立影子库连接串，或勾选允许同实例影子库。',
+      '接手会在写入平台前用本实例影子库逐版本闭环验证整条历史链。默认优先使用同实例影子库；如需隔离生产实例资源，可取消勾选「允许在同一实例上建影子库」并填写独立影子库连接串（至少保留一个可用影子库）。',
     shadowMissingWarn:
       '当前所有环境均为生产环境且未配置可用影子库：请先为至少一个环境填写独立影子库连接串，或勾选允许在同一实例上建影子库，否则接手会被拒绝。',
     sumVerify: '写入平台前将在影子库按版本顺序逐个验证整条历史链；验证不通过会直接拒绝接手。',
@@ -894,12 +915,9 @@ const zh = {
     newPassword: '新密码',
     changePasswordTitle: '修改密码',
     changePasswordBanner: '当前使用的是初始或重置后的临时密码，请先设置新密码再继续使用。',
-    oldPassword: '当前密码（或临时密码）',
     confirmPassword: '确认新密码',
     changePasswordSubmit: '保存新密码并继续',
-    oldPasswordRequired: '请输入当前密码',
     passwordTooShort: '密码至少需要 8 个字符',
-    passwordSameAsOld: '新密码不能与当前密码相同',
     passwordMismatch: '两次输入的新密码不一致',
     goLogin: '去登录',
     passwordLoginOff: '密码登录已关闭，请联系实例管理员。',
@@ -1276,7 +1294,7 @@ const zh = {
     roleOf: '{{name}} 的项目角色',
     removeGrant: '移除 {{name}} 的授权',
     projectDefault: '项目默认权限',
-    inheritDefault: '沿用组（{{role}}）',
+    inheritDefault: '{{role}}（继承自组）',
     defaultHint: '默认权限是组成员自动拥有的项目角色；项目没有另设时用组的。',
     transferTitle: '转组',
     transferHint: '转组需要同时是源组和目标组的组管理员。旧地址会自动跳转到新地址。',
@@ -1323,8 +1341,8 @@ const zh = {
     dialectHint: '创建后不可更改。',
     dialectComingSoon: '开发中',
     dialectDesc: {
-      pg: '支持多 Schema、枚举、序列与声明式分区',
-      sqlite: '内置 :memory: 影子库，零环境即可导入 SQL 与验证',
+      pg: '支持 PostgreSQL 15–19：多 Schema、枚举、序列与声明式分区',
+      sqlite: '支持 SQLite 3：内置 :memory: 影子库，零环境即可导入 SQL 与验证',
       mysql: '支持 MySQL 8.4 / 9.7：引擎、字符集、内联 enum/set 与非事务 DDL 检查点',
       mssql: '支持 SQL Server 2019 / 2022 / 2025：多 Schema、序列、聚集索引与 GO 批处理',
     },
@@ -1348,7 +1366,7 @@ const zh = {
     envAllowSame: '允许在同一实例上建影子库',
     envShadowUrl: '单独的影子库连接串（可选，必须是空库）',
     envShadowHint:
-      '留空时，会在目标实例自动创建 {原库名}_dowel 影子库（生产环境需勾选「允许在同一实例上建影子库」）；也可填写独立空库连接串。',
+      '留空时，默认优先在目标实例自动创建 {原库名}_dowel 影子库；如需隔离生产实例资源，可取消勾选「允许在同一实例上建影子库」或填写独立空库连接串。',
     mssqlTlsHint:
       'SQL Server 默认启用 TLS 加密。开发/测试环境使用自签名证书时，可在连接串追加 ?encrypt=true&trustServerCertificate=true；生产环境建议配置受信任的 CA 证书，不要关闭证书校验。',
     addEnvRun: '添加',
@@ -1430,9 +1448,22 @@ const zh = {
     failed: '创建失败',
     retry: '重试',
   },
+  conn: {
+    title: '连接',
+    test: '测试',
+    testing: '测试中…',
+    host: '主机',
+    port: '端口',
+    database: '数据库',
+    user: '用户名',
+    password: '密码',
+    params: '连接参数',
+    filePath: '文件路径',
+    showPassword: '显示密码',
+    hidePassword: '隐藏密码',
+  },
   acc: {
     title: '个人设置',
-    panel: '个人设置导航',
     profile: '资料',
     password: '密码',
     identities: '登录方式',
@@ -1497,7 +1528,6 @@ const zh = {
     admin: '管理后台',
   },
   adm: {
-    panel: '管理后台导航',
     navUsers: '用户',
     navInvites: '邀请',
     navSignIn: '登录方式',
@@ -2460,7 +2490,14 @@ const zh = {
 const en: typeof zh = {
   nav: {
     rail: 'Instance and projects',
+    sidebar: 'Navigation sidebar',
+    work: 'Your work',
     myProjects: 'My projects',
+    myGroups: 'Your groups',
+    noGroups: 'You are not a member of any group yet.',
+    manage: 'Manage',
+    createNew: 'Create new',
+    searchOrGoTo: 'Search or go to…',
     groupHome: 'Group home',
     overview: 'Overview',
     model: 'Model',
@@ -2474,6 +2511,20 @@ const en: typeof zh = {
     expandPanel: 'Expand side panel [',
     openDrawer: 'Open side panel',
     closeDrawer: 'Close side panel',
+    collapseSidebar: 'Collapse navigation sidebar Ctrl+\\',
+    expandSidebar: 'Expand navigation sidebar Ctrl+\\',
+    openSidebar: 'Open navigation sidebar',
+    closeSidebar: 'Close navigation sidebar',
+    switchContext: 'Switch context',
+    recentProjects: 'Recent projects',
+    browseAll: 'View all projects and groups',
+    backToWork: 'My projects',
+    shortcuts: 'Keyboard shortcuts',
+    shortcutPalette: 'Command palette',
+    shortcutSidebar: 'Toggle navigation sidebar',
+    shortcutPanel: 'Toggle object panel',
+    shortcutGo: 'Go to project page (press G then key)',
+    newProjectInGroup: 'New project in this group',
     inbox: 'Inbox',
     inboxUnread: '{{count}} unread',
     tempGroup: 'Temporary (you are not in this group)',
@@ -2952,7 +3003,7 @@ const en: typeof zh = {
       'Give the database(s) the project lives in (add several environments in "Databases", e.g. dev and prod). Dowel reads the projects registered in their dowel_* history tables; pick one to restore its full version chain and environments.',
     shadowTitle: 'Shadow database verification',
     shadowHint:
-      'Takeover verifies every version in the chain in a shadow database before writing to the platform. Production environments do not use a same-instance shadow by default: provide a separate shadow connection string or allow a same-instance shadow for at least one environment.',
+      'Takeover verifies every version in the chain in a shadow database before writing to the platform. Same-instance shadow databases are enabled by default; for production resource isolation, you can uncheck same-instance shadow and provide a separate shadow connection string (at least one environment must have a usable shadow database).',
     shadowMissingWarn:
       'All environments are production without an available shadow database: provide a separate shadow connection string or allow a same-instance shadow for at least one environment, otherwise takeover will be rejected.',
     sumVerify:
@@ -3395,12 +3446,9 @@ const en: typeof zh = {
     changePasswordTitle: 'Change password',
     changePasswordBanner:
       'You are signed in with a temporary password. Set a new password before continuing.',
-    oldPassword: 'Current or temporary password',
     confirmPassword: 'Confirm new password',
     changePasswordSubmit: 'Save new password and continue',
-    oldPasswordRequired: 'Enter your current password',
     passwordTooShort: 'Password must be at least 8 characters',
-    passwordSameAsOld: 'New password cannot be the same as the current password',
     passwordMismatch: 'Passwords do not match',
     goLogin: 'Go to login',
     passwordLoginOff: 'Password login is turned off. Ask your instance admin.',
@@ -3804,7 +3852,7 @@ const en: typeof zh = {
     roleOf: 'Project role of {{name}}',
     removeGrant: 'Remove the grant of {{name}}',
     projectDefault: 'Project default permission',
-    inheritDefault: 'Follow the group ({{role}})',
+    inheritDefault: '{{role}} (inherited from group)',
     defaultHint:
       'The default permission is the project role group members get automatically; a project uses the group’s unless it sets its own.',
     transferTitle: 'Move to another group',
@@ -3854,8 +3902,8 @@ const en: typeof zh = {
     dialectHint: 'Cannot be changed after creation.',
     dialectComingSoon: 'Coming soon',
     dialectDesc: {
-      pg: 'Multi-schema, enums, sequences, and declarative partitioning',
-      sqlite: 'Built-in :memory: shadow database for zero-environment SQL import & verification',
+      pg: 'PostgreSQL 15–19: multi-schema, enums, sequences & declarative partitioning',
+      sqlite: 'SQLite 3: built-in :memory: shadow database for zero-environment SQL import & verification',
       mysql: 'MySQL 8.4 / 9.7: engine, charset, inline enum/set & auto-commit DDL checkpoints',
       mssql: 'SQL Server 2019 / 2022 / 2025: multi-schema, sequences, clustered keys & GO batches',
     },
@@ -3880,7 +3928,7 @@ const en: typeof zh = {
     envAllowSame: 'Allow a shadow database on the same instance',
     envShadowUrl: 'Separate shadow database connection string (optional, must be empty)',
     envShadowHint:
-      'Leave blank to auto-create {database}_dowel on the target instance (production requires allowing a same-instance shadow DB), or enter a separate empty database URL.',
+      'Leave blank to prefer auto-creating {database}_dowel on the target instance; for production resource isolation, uncheck "Allow a shadow database on the same instance" or enter a separate empty database URL.',
     mssqlTlsHint:
       'SQL Server uses TLS encryption by default. For dev/test with self-signed certificates, append ?encrypt=true&trustServerCertificate=true; in production, configure a trusted CA certificate rather than disabling verification.',
     addEnvRun: 'Add',
@@ -3966,9 +4014,22 @@ const en: typeof zh = {
     failed: 'Creation failed',
     retry: 'Retry',
   },
+  conn: {
+    title: 'Connection',
+    test: 'Test',
+    testing: 'Testing…',
+    host: 'Host',
+    port: 'Port',
+    database: 'Database',
+    user: 'Username',
+    password: 'Password',
+    params: 'Parameters',
+    filePath: 'File path',
+    showPassword: 'Show password',
+    hidePassword: 'Hide password',
+  },
   acc: {
     title: 'Personal settings',
-    panel: 'Personal settings navigation',
     profile: 'Profile',
     password: 'Password',
     identities: 'Sign-in methods',
@@ -4036,7 +4097,6 @@ const en: typeof zh = {
     admin: 'Admin',
   },
   adm: {
-    panel: 'Admin navigation',
     navUsers: 'Users',
     navInvites: 'Invites',
     navSignIn: 'Sign-in methods',
@@ -5038,22 +5098,55 @@ const en: typeof zh = {
   },
 };
 
-const saved =
-  typeof localStorage !== 'undefined' && typeof localStorage.getItem === 'function'
-    ? localStorage.getItem('dowel.lang')
-    : null;
-const browserLang = typeof navigator !== 'undefined' ? navigator.language : '';
+const resolveInitialLang = (): 'zh' | 'en' => {
+  let saved: string | null = null;
+  try {
+    saved =
+      typeof localStorage !== 'undefined' && typeof localStorage.getItem === 'function'
+        ? localStorage.getItem('dowel.lang')
+        : null;
+  } catch {
+    saved = null;
+  }
+  if (saved === 'zh' || saved === 'en') return saved;
+  const browserLang = typeof navigator !== 'undefined' ? navigator.language : '';
+  return browserLang.startsWith('zh') ? 'zh' : 'en';
+};
+
+const initialLang = resolveInitialLang();
+if (typeof document !== 'undefined') {
+  document.documentElement.lang = initialLang === 'zh' ? 'zh-CN' : 'en';
+}
 void i18n.use(initReactI18next).init({
   resources: { zh: { translation: zh }, en: { translation: en } },
-  lng: saved ?? (browserLang.startsWith('zh') ? 'zh' : 'en'),
+  lng: initialLang,
   fallbackLng: 'zh',
   interpolation: { escapeValue: false },
 });
 
 export const setLang = (lng: 'zh' | 'en') => {
-  localStorage.setItem('dowel.lang', lng);
-  document.documentElement.lang = lng === 'zh' ? 'zh-CN' : 'en';
+  try {
+    if (typeof localStorage !== 'undefined' && typeof localStorage.setItem === 'function') {
+      localStorage.setItem('dowel.lang', lng);
+    }
+  } catch {
+    // 存储受限或被禁用时仍即时切换当前页面语言
+  }
+  if (typeof document !== 'undefined') {
+    document.documentElement.lang = lng === 'zh' ? 'zh-CN' : 'en';
+  }
   void i18n.changeLanguage(lng);
 };
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (e) => {
+    if (e.key !== 'dowel.lang' && e.key !== null) return;
+    const nextLang = resolveInitialLang();
+    if (typeof document !== 'undefined') {
+      document.documentElement.lang = nextLang === 'zh' ? 'zh-CN' : 'en';
+    }
+    void i18n.changeLanguage(nextLang);
+  });
+}
 
 export default i18n;

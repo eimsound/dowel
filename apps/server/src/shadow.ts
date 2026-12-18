@@ -424,7 +424,7 @@ const risksOf = async (
  * 通过则返回品牌类型 ImportableSql，shadowOps.importSql 只接受它。要在准备影子库**之前**调用
  * （命中就不建 {库名}_dowel、不拿影子库的检查锁、不执行任何东西），向导里还要在连接限速**之后**。
  * 这只是防误操作，不是安全边界（挡不住 DO 块里 EXECUTE 的动态 SQL）；
- * 真正的边界是影子库的账号权限和“生产环境默认不在同一实例上建影子库”。
+ * 真正的边界是影子库的最小权限账号（如不带 SUPERUSER / CREATEROLE）与独立/隔离的影子库实例。
  */
 export const assertImportable = (sql: string, dialect: Dialect = 'pg'): ImportableSql => {
   const checked = dialect === 'mssql' ? getEngine('mssql').stripImportNoise(sql) : sql;

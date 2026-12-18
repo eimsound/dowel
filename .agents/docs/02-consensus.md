@@ -134,15 +134,15 @@ IR(v1), IR(v2)
 
 配套保护措施：
 
-| 风险             | 措施                                                                                                                                                                               |
-| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 检查拖累生产实例 | `production` 环境默认禁用同实例影子库，需明确同意或改配其他实例；同一影子库串行互斥                                                                                                |
-| 锁表空间耗尽     | 限制等待与语句超时（PG `lock_timeout` / `statement_timeout`、MySQL `lock_wait_timeout` / `max_execution_time`、MSSQL `SET LOCK_TIMEOUT` / 请求取消、SQLite `PRAGMA busy_timeout`） |
-| 误清空业务库     | 专用标记核对后才清空：PG 用库级 `COMMENT`、MySQL 用 `__dowel_shadow_mark` 哨兵表、MSSQL 用 `dowel_shadow` 数据库扩展属性（并拒绝 `master`/`tempdb`/`model`/`msdb`）                |
-| 权限与残留       | 专用账号拥有 `_dowel` 库；对目标库只读系统目录；无建库权限时提示手动建库语句；每次检查前清空影子库（PG 用 `DROP SCHEMA CASCADE`、MySQL / MSSQL 按依赖拓扑清理对象并保留标记）      |
-| 并发生命周期竞争 | PG 使用维护库 advisory lock、MySQL 使用 `GET_LOCK`、MSSQL 使用 `sys.sp_getapplock`，遇并发建库错误码自动回退复用                                                                   |
+| 风险             | 措施                                                                                                                                                                                                |
+| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 检查拖累生产实例 | 影子库默认优先使用同实例（界面表单预勾选「允许在同一实例上建影子库」），生产环境可取消勾选或改配独立影子库实例以隔离资源；服务端继续按环境上的 `allowSameInstance` 开关强制把关；同一影子库串行互斥 |
+| 锁表空间耗尽     | 限制等待与语句超时（PG `lock_timeout` / `statement_timeout`、MySQL `lock_wait_timeout` / `max_execution_time`、MSSQL `SET LOCK_TIMEOUT` / 请求取消、SQLite `PRAGMA busy_timeout`）                  |
+| 误清空业务库     | 专用标记核对后才清空：PG 用库级 `COMMENT`、MySQL 用 `__dowel_shadow_mark` 哨兵表、MSSQL 用 `dowel_shadow` 数据库扩展属性（并拒绝 `master`/`tempdb`/`model`/`msdb`）                                 |
+| 权限与残留       | 专用账号拥有 `_dowel` 库；对目标库只读系统目录；无建库权限时提示手动建库语句；每次检查前清空影子库（PG 用 `DROP SCHEMA CASCADE`、MySQL / MSSQL 按依赖拓扑清理对象并保留标记）                       |
+| 并发生命周期竞争 | PG 使用维护库 advisory lock、MySQL 使用 `GET_LOCK`、MSSQL 使用 `sys.sp_getapplock`，遇并发建库错误码自动回退复用                                                                                    |
 
-**托管库适配边界（2026-11-23 已完成 Tier 1 收口并关闭 Q7）**：不做云厂商专有适配（如 Supabase 系统 schema 白名单、Neon branch API 等）与云账号实测矩阵（跨公网 10–50 倍 RTT 对串行影子库往返体验极差、放宽清空策略会破坏非空库保护安全边界，且生产已禁用同实例影子库）；已完成 Tier 1 收口：补充托管库影子库与最小权限 SQL 配置指南、友好识别 PG Transaction Pooler（`-pooler.` / `6543` 等）与缺 `CREATEDB`/非 owner `42501`（含 `resetShadow` 清空阶段）并给出精确可执行 SQL 与友好诊断提示，同时补齐本地 Docker 非超管/无 `CREATEDB`/非 owner/预打标未移交所有权受限权限自动化测试。
+**托管库适配边界（2026-11-23 已完成 Tier 1 收口并关闭 Q7）**：不做云厂商专有适配（如 Supabase 系统 schema 白名单、Neon branch API 等）与云账号实测矩阵（跨公网 10–50 倍 RTT 对串行影子库往返体验极差、放宽清空策略会破坏非空库保护安全边界，托管库与生产资源隔离场景推荐改配近端独立验证实例）；已完成 Tier 1 收口：补充托管库影子库与最小权限 SQL 配置指南、友好识别 PG Transaction Pooler（`-pooler.` / `6543` 等）与缺 `CREATEDB`/非 owner `42501`（含 `resetShadow` 清空阶段）并给出精确可执行 SQL 与友好诊断提示，同时补齐本地 Docker 非超管/无 `CREATEDB`/非 owner/预打标未移交所有权受限权限自动化测试。
 
 ### 4.5 验证执行器
 

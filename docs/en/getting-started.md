@@ -35,7 +35,7 @@ On the My projects page, click New project, or press `⌘K` to open the command 
    - SQL Server 2019, 2022, and 2025.
 2. **Databases.** Add one or more environments such as `dev`, `staging`, or `prod`. Click Check connection to inspect the database version, account privileges, and existing table count.
    - For SQLite projects, you can skip this step. SQL import and migration verification use the built-in `:memory:` shadow database.
-   - For PostgreSQL, MySQL, and SQL Server projects, importing SQL and verifying migrations require at least one reachable real shadow database. Dowel creates `{database}_dowel` on the target instance by default, or you can enter a separate shadow database URL in environment settings. Production environments disallow same-instance shadow databases by default.
+   - For PostgreSQL, MySQL, and SQL Server projects, importing SQL and verifying migrations require at least one reachable real shadow database. Forms prefer a same-instance shadow database (`{database}_dowel`) by default; for production resource isolation, you can uncheck **Allow a shadow database on the same instance** or enter a separate shadow database URL in environment settings.
 3. **Initial content.** Choose one of four starting points:
    - Empty. Start with the dialect default schema, such as `public`, `main`, `default`, or `dbo`.
    - Import from a database. Read the existing structure from an attached environment. This operation is read-only and never writes to the target database.

@@ -118,8 +118,8 @@
 
 ✅ **已确定并收口（2026-11-23）**：
 
-- **已落地基础能力（2026-11-18）**：有 `CREATEDB` 权限时自动建 `{原库名}_dowel`，否则提示用户手动建；影子库长期保留、每次检查前清空；同一影子库用锁串行排队（PG advisory lock / MySQL `GET_LOCK` / MSSQL `sp_getapplock`）；“生产环境”由用户手动标记，新环境默认标为生产且默认禁用同实例影子库。
-- **明确不做**：不做云厂商专有适配（如 Supabase 系统 schema 白名单、Neon branch API 等）与云账号实测矩阵。原因：公网直连托管库存在 10–50 倍 RTT，对串行多往返的影子库验证体验极差；为云厂商特例放宽清空策略会破坏“非空库保护”安全边界；且生产环境已禁用同实例影子库，本身就推荐指向自托管或近端验证实例。
+- **已落地基础能力（2026-11-18，2026-12-19 修订默认表单策略）**：有 `CREATEDB` 权限时自动建 `{原库名}_dowel`，否则提示用户手动建；影子库长期保留、每次检查前清空；同一影子库用锁串行排队（PG advisory lock / MySQL `GET_LOCK` / MSSQL `sp_getapplock`）；“生产环境”由用户手动标记，新环境默认标为生产；界面表单默认优先使用同实例影子库（预勾选 `allowSameInstance`），生产环境如需资源隔离可取消勾选或改配独立 `shadowUrl`，服务端仍按 `allowSameInstance` 开关把关。
+- **明确不做**：不做云厂商专有适配（如 Supabase 系统 schema 白名单、Neon branch API 等）与云账号实测矩阵。原因：公网直连托管库存在 10–50 倍 RTT，对串行多往返的影子库验证体验极差；为云厂商特例放宽清空策略会破坏“非空库保护”安全边界；且托管库与需要资源隔离的生产环境本就推荐指向自托管或近端独立验证实例。
 - **Tier 1 收口已落地（2026-11-23）**：
   1. 在 `docs/modeling.md`、`docs/deployment.md` 与 `docs/dialects.md` 补充托管数据库影子库拓扑、禁用 PG Transaction Pooler 说明与四方言/三外部方言最小权限 SQL 配置指南；
   2. 在 `apps/server/src/targets/pg.ts`、`apps/server/src/targets.ts` 与 `apps/server/src/shadow.ts` 增加 PG Transaction Pooler URL/错误识别诊断、缺 `CREATEDB` / 非 owner `42501` 精确可执行 SQL 提示，以及 `resetShadow` `42501` 权限归类保护（严禁 `WITH (FORCE)` 且全路径凭据脱敏）；
