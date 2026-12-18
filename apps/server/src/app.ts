@@ -11,7 +11,7 @@ import { HTTPException } from 'hono/http-exception';
 import { assertUrlAllowed } from './allowlist.ts';
 import { EventBus, type EventBusOptions } from './bus.ts';
 import type { PlatformDb } from './db.ts';
-import { BranchForgottenError, DeriveBusyError, OpaqueRefresher } from './derive.ts';
+import { BranchForgottenError, DeriveBusyError, OpaqueRefresher, RefresherStoppedError } from './derive.ts';
 import { DriftScheduler } from './drift-scheduler.ts';
 import { defaultMailer, type Mailer } from './email.ts';
 import { EnvLocks, type ExecContext } from './executions.ts';
@@ -43,7 +43,12 @@ import {
 } from './security.ts';
 import { passwordLoginForced, readSettings } from './settings.ts';
 import { DEFAULT_ADMIN_USERNAME } from './setup.ts';
-import { ShadowConfigChangedError, ShadowError } from './shadow.ts';
+import {
+  SHADOW_SHUTTING_DOWN,
+  ShadowConfigChangedError,
+  ShadowError,
+  ShadowShuttingDownError,
+} from './shadow.ts';
 import { ProjectGoneError, Shadows } from './shadows.ts';
 import type { ConnectionGuard } from './targets.ts';
 import { ActiveTokenCache } from './tokens.ts';
@@ -244,6 +249,10 @@ export const createApp = (db: PlatformDb, options: AppOptions = {}) => {
     if (err instanceof DeriveBusyError) return fail(err.message, 503, 'normalize_busy');
     // 影子库句柄因环境配置变更被关闭（Issue #154）：可重试的 503，不是“影子库不可用”的 422
     if (err instanceof ShadowConfigChangedError) return fail(err.message, 503, err.code);
+    // 服务正在停机（Issue #181）：可重试的 503 shutting_down，不是“影子库不可用”的 422
+    if (err instanceof ShadowShuttingDownError || err instanceof RefresherStoppedError) {
+      return fail(err.message, 503, SHADOW_SHUTTING_DOWN);
+    }
     // 规范化 / flush 期间分支已删（未读到房间状态或显式规范化）：与 accessIn 一致返回 404
     if (err instanceof BranchForgottenError) return fail('项目不存在', 404);
     if (err instanceof HTTPException) return fail(err.message, err.status);

@@ -6,6 +6,7 @@
 // - Shadows.forProject 每次 await 之后都重新检查 closed 与失效代际，不把旧配置句柄或关闭之后建出的句柄放进缓存。
 import { emptyModel } from '@dowel/core';
 import type { Db } from '@dowel/engines';
+import { HTTPException } from 'hono/http-exception';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import type { ClusterEvent, ClusterEventHandler, EventBus, ReconnectHandler } from '../src/bus.ts';
@@ -16,6 +17,7 @@ import {
   type Shadow,
   ShadowConfigChangedError,
   ShadowError,
+  ShadowShuttingDownError,
   ShadowUnavailableError,
 } from '../src/shadow.ts';
 import { ProjectGoneError, Shadows } from '../src/shadows.ts';
@@ -578,7 +580,9 @@ describe('Shadows.forProject：每次 await 之后都重新检查 closed 与失�
     await closing;
 
     const e = await pA;
-    expect(e).toBeInstanceOf(ShadowUnavailableError);
+    expect(e).toBeInstanceOf(ShadowShuttingDownError);
+    expect(e).not.toBeInstanceOf(ShadowError);
+    expect((e as ShadowShuttingDownError).code).toBe('shutting_down');
     expect((e as Error).message).toContain('服务正在关闭');
     expect(sA.close).toHaveBeenCalledTimes(1);
     expect(ctx.shadows.size).toBe(0);
@@ -598,7 +602,8 @@ describe('Shadows.forProject：每次 await 之后都重新检查 closed 与失�
       held.release();
 
       const e = await pA;
-      expect(e).toBeInstanceOf(ShadowUnavailableError);
+      expect(e).toBeInstanceOf(ShadowShuttingDownError);
+      expect(e).not.toBeInstanceOf(ShadowError);
       expect(built[0]!.close).toHaveBeenCalledTimes(1);
       expect(ctx.shadows.size).toBe(0);
     } finally {
@@ -606,9 +611,15 @@ describe('Shadows.forProject：每次 await 之后都重新检查 closed 与失�
     }
   });
 
-  test('Shadows.close() 之后再取影子库：直接拒绝，不建任何影子库', async () => {
+  test('Shadows.close() 之后再取影子库：直接以 ShadowShuttingDownError 拒绝，不建任何影子库', async () => {
     await ctx.shadows.close();
-    expect(await settle(ctx.shadows.forProject(PID, EID))).toBeInstanceOf(ShadowUnavailableError);
+    const err = await settle(ctx.shadows.forProject(PID, EID));
+    expect(err).toBeInstanceOf(ShadowShuttingDownError);
+    expect(err).not.toBeInstanceOf(ShadowError);
+    expect((err as ShadowShuttingDownError).code).toBe('shutting_down');
+    expect(await settle(ctx.shadows.forProject(PID))).toBeInstanceOf(ShadowShuttingDownError);
+    expect(await settle(ctx.shadows.forProjectTarget(PID))).toBeInstanceOf(ShadowShuttingDownError);
+    expect(await settle(ctx.shadows.forProjectEngineVersions(PID))).toBeInstanceOf(ShadowShuttingDownError);
     expect(built).toHaveLength(0);
     expect(ctx.shadows.size).toBe(0);
   });
@@ -701,12 +712,84 @@ describe('Shadows.forProject：每次 await 之后都重新检查 closed 与失�
         make: () => new ShadowConfigChangedError(),
         type: ShadowConfigChangedError,
       },
+      {
+        name: 'ShadowShuttingDownError',
+        make: () => new ShadowShuttingDownError(),
+        type: ShadowShuttingDownError,
+      },
       { name: 'ProjectGoneError', make: () => new ProjectGoneError(), type: ProjectGoneError },
     ])('最低版本组报 $name：直接抛出，不回退到后面的版本组', async ({ make, type }) => {
       failing.set(URL_2, make);
       expect(await settle(ctx.shadows.forProjectTarget(PID))).toBeInstanceOf(type);
       expect(built).toHaveLength(0);
       expect(ctx.shadows.size).toBe(0);
+    });
+
+    test('Issue #208：全部候选都在连库前失败（preConnect: true）时保留 preConnect: true 与首个原因', async () => {
+      failing.set(
+        URL_2,
+        () =>
+          new ShadowError('pg15 生产禁同实例：postgres://u:secret@db-2.invalid:5432/app', {
+            preConnect: true,
+          }),
+      );
+      failing.set(URL_3, () => new ShadowError('pg16 生产禁同实例', { preConnect: true }));
+      failing.set(URL_1, () => new ShadowError('未知版本生产禁同实例', { preConnect: true }));
+      const e = await settle(ctx.shadows.forProjectTarget(PID));
+      expect(e).toBeInstanceOf(ShadowError);
+      expect((e as ShadowError).preConnect).toBe(true);
+      expect((e as Error).message).toMatch(/^pg15 生产禁同实例/);
+      expect((e as Error).message).not.toContain('secret');
+      expect(built).toHaveLength(0);
+    });
+
+    test('Issue #208：真实 PG 生产环境（allowSameInstance: false）全部候选 preConnect 拒绝时保留 preConnect: true', async () => {
+      await ctx.db.query(
+        'update environments set production = true, allow_same_instance = false where project_id = $1',
+        [PID],
+      );
+      prepareImpl = (env, schemas) => pgTargetDriver.prepareShadow(env, schemas);
+      const e = await settle(ctx.shadows.forProjectTarget(PID));
+      expect(e).toBeInstanceOf(ShadowError);
+      expect((e as ShadowError).preConnect).toBe(true);
+      expect((e as Error).message).toContain('生产环境');
+    });
+
+    test('Issue #208：混合失败（先 preConnect 后建连失败）时 preConnect 必须为 false', async () => {
+      failing.set(URL_2, () => new ShadowError('pg15 生产禁同实例', { preConnect: true }));
+      failing.set(URL_3, () => new ShadowUnavailableError('pg16 连接被拒绝'));
+      failing.set(URL_1, () => new ShadowError('未知版本生产禁同实例', { preConnect: true }));
+      const e = await settle(ctx.shadows.forProjectTarget(PID));
+      expect(e).toBeInstanceOf(ShadowError);
+      expect((e as ShadowError).preConnect).toBe(false);
+      expect((e as Error).message).toBe('pg15 生产禁同实例');
+    });
+
+    test('Issue #208：混合失败（先建连失败后 preConnect）时 preConnect 必须为 false', async () => {
+      failing.set(URL_2, () => new ShadowUnavailableError('pg15 连接被拒绝'));
+      failing.set(URL_3, () => new ShadowError('pg16 生产禁同实例', { preConnect: true }));
+      failing.set(URL_1, () => new ShadowError('未知版本生产禁同实例', { preConnect: true }));
+      const e = await settle(ctx.shadows.forProjectTarget(PID));
+      expect(e).toBeInstanceOf(ShadowError);
+      expect((e as ShadowError).preConnect).toBe(false);
+      expect((e as Error).message).toContain('pg15 连接被拒绝');
+    });
+
+    test('Issue #208：同版本组内混合失败（非生产建连失败 + 生产 preConnect 失败）时 preConnect 必须为 false', async () => {
+      const E15_PROD = 'e-target-15-prod';
+      const URL_4 = 'postgres://u:p@db-4.invalid:5432/app';
+      await ctx.db.query(
+        `insert into environments (id, project_id, name, url_enc, production, allow_same_instance, shadow_url_enc, engine_version_num)
+         values ($1, $2, 'pg15-prod', $3, true, false, null, 150007)`,
+        [E15_PROD, PID, encrypt(URL_4)],
+      );
+      failing.set(URL_2, () => new ShadowUnavailableError('pg15 非生产连接失败'));
+      failing.set(URL_4, () => new ShadowError('pg15 生产禁同实例', { preConnect: true }));
+      failing.set(URL_3, () => new ShadowError('pg16 生产禁同实例', { preConnect: true }));
+      failing.set(URL_1, () => new ShadowError('未知版本生产禁同实例', { preConnect: true }));
+      const e = await settle(ctx.shadows.forProjectTarget(PID));
+      expect(e).toBeInstanceOf(ShadowError);
+      expect((e as ShadowError).preConnect).toBe(false);
     });
   });
 
@@ -915,7 +998,8 @@ describe('Shadows.forProject：每次 await 之后都重新检查 closed 与失�
     await closingShadows;
 
     const e = await pB;
-    expect(e).toBeInstanceOf(ShadowUnavailableError);
+    expect(e).toBeInstanceOf(ShadowShuttingDownError);
+    expect(e).not.toBeInstanceOf(ShadowError);
     expect((e as Error).message).toContain('服务正在关闭');
     expect(built).toHaveLength(1);
     expect(ctx.shadows.size).toBe(0);
@@ -1240,5 +1324,87 @@ describe('Shadows.forProject：每次 await 之后都重新检查 closed 与失�
       gate.resolve();
       spy.mockRestore();
     }
+  });
+
+  test('Issue #181：SQLite 项目在 Shadows.close() 之后调用 forProject / forProjectTarget / forProjectEngineVersions 也报 ShadowShuttingDownError', async () => {
+    const pidSqlite = 'p-closed-sqlite';
+    await ctx.db.query(
+      "insert into projects (id, name, dialect, group_id, slug) values ($1, 'sqlite项目', 'sqlite', 'g-closed', 'p-closed-sqlite')",
+      [pidSqlite],
+    );
+    await ctx.shadows.close();
+    expect(await settle(ctx.shadows.forProject(pidSqlite))).toBeInstanceOf(ShadowShuttingDownError);
+    expect(await settle(ctx.shadows.forProjectTarget(pidSqlite))).toBeInstanceOf(ShadowShuttingDownError);
+    expect(await settle(ctx.shadows.forProjectEngineVersions(pidSqlite))).toBeInstanceOf(
+      ShadowShuttingDownError,
+    );
+  });
+
+  test('Issue #181：forProjectEngineVersions 多版本组中途遇到 Shadows.close() 直接抛出 ShadowShuttingDownError，不记入 skipped', async () => {
+    const E2 = 'e-closed-v2';
+    await ctx.db.query(
+      `insert into environments (id, project_id, name, url_enc, production, allow_same_instance, shadow_url_enc, engine_version, engine_version_num)
+       values ($1, $2, 'pg17', $3, false, false, null, '17.4', 170004)`,
+      [E2, PID, encrypt(URL_2)],
+    );
+    hooks[0] = async () => {
+      await ctx.shadows.close();
+    };
+    const err = await settle(ctx.shadows.forProjectEngineVersions(PID));
+    expect(err).toBeInstanceOf(ShadowShuttingDownError);
+    expect(err).not.toBeInstanceOf(ShadowError);
+    expect(ctx.shadows.size).toBe(0);
+  });
+
+  test('Issue #190：跨项目传入其他项目的 env ID 报 404，绝不驱逐或关闭归属项目的缓存句柄，也不干扰其在途建连', async () => {
+    const pidOther = 'p-other';
+    await ctx.db.query(
+      "insert into projects (id, name, group_id, slug) values ($1, '其他项目', 'g-closed', 'p-other')",
+      [pidOther],
+    );
+
+    // 1. 已缓存条目：跨项目传入 EID 返回 404，不驱逐缓存也不关闭句柄
+    const owned = (await ctx.shadows.forProject(PID, EID)).shadow as FakeShadow;
+    expect(ctx.shadows.has(EID)).toBe(true);
+
+    const err = await settle(ctx.shadows.forProject(pidOther, EID));
+    expect(err).toBeInstanceOf(HTTPException);
+    expect((err as HTTPException).status).toBe(404);
+    expect((err as HTTPException).message).toBe('环境不存在');
+    expect(owned.close).not.toHaveBeenCalled();
+    expect(ctx.shadows.has(EID)).toBe(true);
+    expect((await ctx.shadows.forProject(PID, EID)).shadow).toBe(owned);
+
+    // 2. 在途建连期间：跨项目传入另一个已归属 PID 的 env ID 报 404，不推进 invalidationGen、不导致在途建连额外复核或重试
+    const E2 = 'e-owned-inflight';
+    await ctx.db.query(
+      `insert into environments (id, project_id, name, url_enc, production, allow_same_instance, shadow_url_enc)
+       values ($1, $2, 'staging', $3, false, false, null)`,
+      [E2, PID, encrypt(URL_2)],
+    );
+    const held = holdPrepare(1);
+    const inFlight = ctx.shadows.forProject(PID, E2);
+    await held.entered;
+    const crossErr = await settle(ctx.shadows.forProject(pidOther, E2));
+    expect(crossErr).toBeInstanceOf(HTTPException);
+    expect((crossErr as HTTPException).status).toBe(404);
+    held.release();
+    const settledOwned = await inFlight;
+    expect(ctx.shadows.has(E2)).toBe(true);
+    expect((settledOwned.shadow as FakeShadow).close).not.toHaveBeenCalled();
+  });
+
+  test('Issue #190：同项目删除环境返回 404 时，仍然正常驱逐并关闭本地缓存句柄', async () => {
+    const owned = (await ctx.shadows.forProject(PID, EID)).shadow as FakeShadow;
+    expect(ctx.shadows.has(EID)).toBe(true);
+
+    await ctx.db.query('delete from environments where id = $1', [EID]);
+    const err = await settle(ctx.shadows.forProject(PID, EID));
+    expect(err).toBeInstanceOf(HTTPException);
+    expect((err as HTTPException).status).toBe(404);
+    expect((err as HTTPException).message).toBe('环境不存在');
+    expect(owned.close).toHaveBeenCalledTimes(1);
+    expect(ctx.shadows.has(EID)).toBe(false);
+    expect(ctx.shadows.size).toBe(0);
   });
 });

@@ -58,7 +58,7 @@ import {
 } from '../requests.ts';
 import { WorkingChangedError } from '../rooms.ts';
 import { scrubSecrets } from '../secrets.ts';
-import { ShadowConfigChangedError, ShadowError } from '../shadow.ts';
+import { ShadowConfigChangedError, ShadowError, ShadowShuttingDownError } from '../shadow.ts';
 import {
   activeHead,
   activeHeadWithModel,
@@ -225,13 +225,17 @@ export const registerVersions = (app: Hono<Env>, ctx: AppContext) => {
           : '没有变更：工作副本还是空的，没有需要执行的 SQL',
       });
 
-    // 规范化被跳过、仍有待规范化对象：在验证之前就拒绝（模型校验、规划这些静态错误先报，用户可以先改）
+    // 规范化被跳过、仍有待规范化对象：在验证之前就拒绝（模型校验、规划这些静态错误先报，用户可以先改）；
+    // 停机中（refresher 已停或 Shadows 已关闭，Issue #181）统一报 503 shutting_down，不误报 422
     if (flushed.kind === 'skipped') {
       const pending = await refresher.pendingIn(a.branch, model);
-      // 跳过的原因是没有 / 连不上影子库：本来也验证不了，按 shadow_unavailable 指路（配置影子库或稍后重试）
-      const noShadow =
-        flushed.skippedReason === 'no_shadow' || flushed.skippedReason === 'shadow_unavailable';
-      if (pending.pendingCount > 0)
+      if (pending.pendingCount > 0) {
+        if (flushed.skippedReason === 'stopped' || shadows.isClosed) {
+          throw new ShadowShuttingDownError();
+        }
+        // 跳过的原因是没有 / 连不上影子库：本来也验证不了，按 shadow_unavailable 指路（配置影子库或稍后重试）
+        const noShadow =
+          flushed.skippedReason === 'no_shadow' || flushed.skippedReason === 'shadow_unavailable';
         return c.json<PublishRejected>(
           {
             error: noShadow
@@ -243,10 +247,12 @@ export const registerVersions = (app: Hono<Env>, ctx: AppContext) => {
           },
           422,
         );
+      }
     }
 
     // 只把预期的“没有影子库 / 影子库不可用”（ShadowError：没有环境、生产环境不让用同实例、连不上、被占用）变成 shadow_unavailable；
-    // 影子库配置在验证途中变了（ShadowConfigChangedError）是可重试的暂时状态：原样抛出交给 onError 返回 503；
+    // 影子库配置在验证途中变了（ShadowConfigChangedError）与服务正在停机（ShadowShuttingDownError，不是 ShadowError）
+    // 都是可重试的暂时状态：原样抛出交给 onError 返回 503，绝不当成无影子库或写入未验证版本；
     // 密钥解密失败（SecretError）、白名单拒绝（HTTPException）、平台库错误都继续抛出
     let outcome: Awaited<ReturnType<typeof verifyOnShadows>>;
     try {

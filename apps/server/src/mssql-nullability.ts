@@ -10,7 +10,7 @@ import { applyMssqlNullabilitySplit, mssqlColumnPath, mssqlNullabilitySplitPlan 
 import { HTTPException } from 'hono/http-exception';
 
 import { SecretError, scrubSecrets } from './secrets.ts';
-import { type Shadow, ShadowConfigChangedError } from './shadow.ts';
+import { type Shadow, ShadowConfigChangedError, ShadowShuttingDownError } from './shadow.ts';
 
 export interface MssqlNullabilitySplit {
   model: Model;
@@ -40,7 +40,12 @@ export const splitImportedMssqlNullability = async (
       const shadow = await shadowOf();
       inferred = shadow.probeMssqlNotNull ? await shadow.probeMssqlNotNull(base, plan.probe) : null;
     } catch (e) {
-      if (e instanceof HTTPException || e instanceof SecretError || e instanceof ShadowConfigChangedError)
+      if (
+        e instanceof HTTPException ||
+        e instanceof SecretError ||
+        e instanceof ShadowConfigChangedError ||
+        e instanceof ShadowShuttingDownError
+      )
         throw e;
       console.warn(
         'SQL Server 持久化计算列可空性探测没有完成，按显式非空记录',

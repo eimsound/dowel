@@ -120,6 +120,9 @@ export class ShadowUnavailableError extends ShadowError {
 /** ShadowConfigChangedError 的错误码（HTTP 响应 / MCP 工具错误共用） */
 export const SHADOW_CONFIG_CHANGED = 'shadow_config_changed';
 
+/** ShadowShuttingDownError 的错误码（HTTP 响应 / MCP 工具错误共用） */
+export const SHADOW_SHUTTING_DOWN = 'shutting_down';
+
 /**
  * 影子库句柄已被关闭（Issue #154）：环境配置变了（连接串、独立影子库、生产标记、允许同实例、schema 范围……）、
  * 环境 / 项目被删，缓存淘汰了旧句柄；拿着旧句柄的调用方不能再用它，也不会重新连回旧影子库。
@@ -130,6 +133,18 @@ export class ShadowConfigChangedError extends ShadowError {
   readonly code = SHADOW_CONFIG_CHANGED;
   constructor() {
     super('影子库配置已变更，请重试');
+  }
+}
+
+/**
+ * 服务正在停机（Issue #181）：Shadows 已关闭，拒绝新的或尚未入缓存的选影请求。
+ * 不是 ShadowError（避免被“无可用影子库 / 422 shadow_unavailable”分支吞掉，或把版本组当成不可用跳过）；
+ * 这是可重试的暂时状态：HTTP 映射为 503 + `shutting_down`，MCP 工具错误码 `shutting_down`。
+ */
+export class ShadowShuttingDownError extends Error {
+  readonly code = SHADOW_SHUTTING_DOWN;
+  constructor() {
+    super('服务正在关闭，请稍后重试');
   }
 }
 
