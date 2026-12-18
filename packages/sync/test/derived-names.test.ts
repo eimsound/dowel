@@ -1446,3 +1446,138 @@ describe('indexedBatchStepper 共享预算与 batchReadsOf 超限保守回退', 
     expect(reads).not.toContain('c2_x');
   });
 });
+
+describe('Issue #198：单次 batch 内表改名后叠加层跟踪器保持有效，不退回 plainRefresh 全模型扫描', () => {
+  for (const dialect of DIALECTS) {
+    test(`${dialect}: 单次 batch 混合 renameTable / renameColumn / addCheck / addIndex / addForeignKey / dropTable 全程走增量跟踪且与普通模型等价`, () => {
+      const seeded = runStepwise(
+        baseModel(dialect),
+        [
+          { name: 'addPrimaryKey', args: { id: 'seed_pk', table: 't0', columns: ['t0_a'] } },
+          { name: 'addUnique', args: { id: 'seed_uq', table: 't0', columns: ['t0_b'] } },
+          { name: 'addCheck', args: { id: 'seed_ck', table: 't0', expr: 'a > 0' } },
+          { name: 'addIndex', args: { id: 'seed_ix', table: 't0', elements: [{ column: 't0_b' }] } },
+          ...(dialect === 'mssql'
+            ? [{ name: 'setDefault', args: { id: 't0_b', default: { expr: '((0))' } } }]
+            : []),
+        ],
+        true,
+      ).model;
+
+      const ops: Op[] = [
+        { name: 'renameTable', args: { id: 't0', name: 'orders_renamed' } },
+        { name: 'renameColumn', args: { id: 't0_a', name: 'alpha' } },
+        { name: 'addCheck', args: { id: 'b_ck1', table: 't0', expr: 'alpha > 1' } },
+        { name: 'addIndex', args: { id: 'b_ix1', table: 't0', elements: [{ column: 't0_b' }] } },
+        {
+          name: 'addForeignKey',
+          args: { id: 'b_fk1', table: 't1', columns: ['t1_a'], refTable: 't0', refColumns: ['t0_a'] },
+        },
+        { name: 'addCheck', args: { id: 'b_ck2', table: 't1', expr: 'b > 0' } },
+        { name: 'renameTable', args: { id: 't0', name: 'orders_final' } },
+        { name: 'addUnique', args: { id: 'b_uq1', table: 't0', columns: ['t0_a_b'] } },
+        { name: 'dropKey', args: { id: 'seed_ck' } },
+        { name: 'addCheck', args: { id: 'b_ck3', table: 't0', expr: 'alpha > 2' } },
+        { name: 'dropTable', args: { id: 't1' } },
+        { name: 'addCheck', args: { id: 'b_ck4', table: 't0', expr: 'b < 10' } },
+      ];
+
+      const idx = new MutableModelIndex(seeded);
+      idx.namingState();
+      resetDerivedNameStats();
+      const res = execute(seeded, 'batch', { ops }, idx);
+      expect(derivedNameStats.plainPasses).toBe(0);
+      expect(derivedNameStats.passes).toBeGreaterThan(0);
+
+      // 与普通模型、无索引 execute 与逐步 execute 逐字节一致
+      const plain = runAllPaths(seeded, ops);
+      expect(stableJson(res.next)).toBe(stableJson(plain));
+    });
+  }
+
+  test('mssql: 单次 batch 先 renameTable（触发 nsDependsOnTable）再在大表上操作，全程 plainPasses = 0 且工作量与大表 CHECK 数无关', () => {
+    const run = (n: number) => {
+      let { m, idx } = bigModel('mssql', n);
+      const s0 = schemaOf(m);
+      for (const op of [
+        { name: 'createTable', args: { id: 'sm', schema: s0, name: 'small' } },
+        {
+          name: 'addColumn',
+          args: {
+            table: 'sm',
+            column: { id: 'sm_a', name: 'a', type: 'int', notNull: true, default: { expr: '((0))' } },
+          },
+        },
+        { name: 'addColumn', args: { table: 'sm', column: { id: 'sm_b', name: 'b', type: 'int' } } },
+        { name: 'addPrimaryKey', args: { id: 'sm_pk', table: 'sm', columns: ['sm_a'] } },
+        { name: 'addCheck', args: { id: 'sm_ck', table: 'sm', expr: 'b > 0' } },
+        { name: 'addIndex', args: { id: 'sm_ix', table: 'sm', elements: [{ column: 'sm_b' }] } },
+      ] satisfies Op[]) {
+        m = commitTo(idx, m, execute(m, op.name, op.args, idx));
+      }
+
+      const ops: Op[] = [
+        // 触发 MSSQL nsDependsOnTable：旧实现会调用 goBroken() 导致后续 20 步全部退回 plainRefresh
+        { name: 'renameTable', args: { id: 'sm', name: 'small_renamed' } },
+        ...Array.from({ length: 20 }, (_, i) => ({
+          name: 'addCheck',
+          args: { id: `after_${i}`, table: 'big', expr: `d > ${i}` },
+        })),
+        { name: 'addCheck', args: { id: 'sm_ck2', table: 'sm', expr: 'b < 100' } },
+      ];
+
+      resetDerivedNameStats();
+      const res = execute(m, 'batch', { ops }, idx);
+      const s = stats();
+      expect(s.plainPasses).toBe(0);
+      expect(s.passes).toBeGreaterThanOrEqual(22);
+      expect(nameOf(res.next, 'sm_ck')).toBe('CK_small_renamed_b');
+      expect(nameOf(res.next, 'sm_ck2')).toBe('CK_small_renamed_b_1');
+      return { res, s, m, ops };
+    };
+
+    const small = run(500);
+    const large = run(2000);
+    expect(work(large.s)).toBe(work(small.s));
+    expect(large.s.validations).toBe(small.s.validations);
+    expect(large.s.probes).toBe(small.s.probes);
+    expect(large.s.marks).toBe(small.s.marks);
+
+    // 校验与无索引路径等价（抽查 small 规模）
+    const unindexed = execute(small.m, 'batch', { ops: small.ops });
+    expect(stableJson(small.res.next)).toBe(stableJson(unindexed.next));
+  });
+
+  test('mssql: 含大量显式 CHECK 的表在单次 batch 内 renameTable 后继续增量编辑，提交后索引与全量重建一致', () => {
+    let m = emptyModel('mssql');
+    createSchema(m, 'dbo', 's0');
+    runMutator(m, 'createTable', { id: 't0', schema: 's0', name: 'orders' });
+    runMutator(m, 'addColumn', {
+      table: 't0',
+      column: { id: 'c_a', name: 'a', type: 'int', default: { expr: '((0))' } },
+    });
+    const idx = new MutableModelIndex(m);
+    const seedOps: Op[] = [];
+    for (let i = 0; i < 100; i++) {
+      seedOps.push({ name: 'addCheck', args: { id: `ck_${i}`, table: 't0', expr: `a > ${i}` } });
+      seedOps.push({ name: 'renameKey', args: { id: `ck_${i}`, name: `EXPLICIT_CK_${i}` } });
+    }
+    m = commitTo(idx, m, execute(m, 'batch', { ops: seedOps }, idx));
+
+    const ops: Op[] = [
+      { name: 'renameTable', args: { id: 't0', name: 'invoices' } },
+      { name: 'addCheck', args: { id: 'ck_new', table: 't0', expr: 'a < 999' } },
+    ];
+    resetDerivedNameStats();
+    const res = execute(m, 'batch', { ops }, idx);
+    expect(derivedNameStats.plainPasses).toBe(0);
+    const next = commitTo(idx, m, res);
+    expect(stableJson(next)).toBe(stableJson(runAllPaths(m, ops)));
+    // 提交后基线命名空间与全新构建一致
+    const fresh = new MutableModelIndex(next);
+    expect(idx.nsTaken('mo\0s0', 'df_orders_a', '')).toBe(false);
+    expect(idx.nsTaken('mo\0s0', 'df_invoices_a', '')).toBe(true);
+    expect(idx.nsTaken('mo\0s0', 'explicit_ck_0', '')).toBe(fresh.nsTaken('mo\0s0', 'explicit_ck_0', ''));
+    expect(idx.nsTaken('mo\0s0', 'ck_invoices_a', '')).toBe(fresh.nsTaken('mo\0s0', 'ck_invoices_a', ''));
+  });
+});

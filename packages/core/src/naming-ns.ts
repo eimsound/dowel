@@ -45,12 +45,54 @@ export const mssqlIdxNs = (table: string) => `mx\0${table}`;
 export const colNs = (table: string) => `cn\0${table}`;
 
 /**
- * 对象依赖父表属性的条目：父表换 schema（PG / MSSQL）或改名（MSSQL 推导 DEFAULT 名）时，
- * 子对象的条目都会变，增量维护需要整体重建。
+ * 表的属性变化是否会影响子对象的命名空间条目：父表换 schema（PG / MSSQL）或改名（MSSQL 隐式推导 DEFAULT 名）时，
+ * 增量维护需要按子对象精准重折叠受影响的条目（见 childNsDependsOnTable）。
  */
-export const nsDependsOnTable = (dialect: Dialect, prev: Table, next: Table): boolean => {
+export const nsDependsOnTable = (
+  dialect: Dialect,
+  prev: Pick<Table, 'name' | 'parent'>,
+  next: Pick<Table, 'name' | 'parent'>,
+): boolean => {
   if (dialect === 'pg') return prev.parent !== next.parent;
   if (dialect === 'mssql') return prev.parent !== next.parent || prev.name !== next.name;
+  return false;
+};
+
+/**
+ * 某个子对象的命名空间条目是否会因父表从 prev 变为 next 而变化：
+ * 与下方 nameEntriesOf 中依赖 tableOf 的分支严格对应（单一事实源），
+ * 避免父表改名 / 换 schema 时把不受影响的子对象（如 PG CHECK、MSSQL 显式/已写名约束）也重新折叠。
+ */
+export const childNsDependsOnTable = (
+  dialect: Dialect,
+  child: Obj,
+  prev: Pick<Table, 'name' | 'parent'>,
+  next: Pick<Table, 'name' | 'parent'>,
+): boolean => {
+  if (dialect === 'pg') {
+    if (prev.parent === next.parent) return false;
+    return (
+      child.kind === 'index' ||
+      child.kind === 'primaryKey' ||
+      child.kind === 'unique' ||
+      (child.kind === 'column' && Boolean(child.identity))
+    );
+  }
+  if (dialect === 'mssql') {
+    if (prev.parent !== next.parent) {
+      return (
+        child.kind === 'primaryKey' ||
+        child.kind === 'unique' ||
+        child.kind === 'foreignKey' ||
+        child.kind === 'check' ||
+        child.kind === 'opaque' ||
+        (child.kind === 'column' && Boolean(child.default))
+      );
+    }
+    if (prev.name !== next.name) {
+      return child.kind === 'column' && Boolean(child.default) && child.ext?.mssql?.defaultName == null;
+    }
+  }
   return false;
 };
 
