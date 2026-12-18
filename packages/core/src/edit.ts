@@ -57,7 +57,13 @@ import {
 import { isPgDescSeq, parsePgSeqBigInt, PG_SEQ_TYPE_LIMITS } from './pg/sequence.ts';
 import { isPgSerialArrayType, parsePgSerialType, PG_SERIAL_BASE, type PgSerialBase } from './pg/serial.ts';
 import { getDialect } from './registry.ts';
-import { SQLITE_STRICT_TYPES, sqliteNormalizeCollation, sqliteNormalizeType } from './sqlite/types.ts';
+import {
+  isSqliteUniqueMergedIntoPk,
+  SQLITE_STRICT_TYPES,
+  sqliteNormalizeCollation,
+  sqliteNormalizeType,
+  validateSqliteColumnType,
+} from './sqlite/types.ts';
 
 export { EditError, exprReferences, renameInExpr, renameQualifiedInExpr, type Token, tokenize };
 
@@ -355,6 +361,18 @@ export const setTableExt = (m: Model, id: string, ext: TableExt | null) => {
         if (c.ext?.sqlite?.autoincrement) {
           throw new EditError(`列 ${c.name} 启用了 AUTOINCREMENT，不能开启 WITHOUT ROWID`);
         }
+      }
+      const pk = pks[0]!;
+      const mergedUq = childrenOf(m, id, 'unique').find((u) =>
+        isSqliteUniqueMergedIntoPk({ ext }, pk.columns, u.columns, (cid) => {
+          const obj = find(m, cid);
+          return obj?.kind === 'column' ? obj : undefined;
+        }),
+      );
+      if (mergedUq) {
+        throw new EditError(
+          `唯一约束 ${mergedUq.name} 与主键列顺序完全相同，开启 WITHOUT ROWID 后会被 SQLite 合并进主键索引，请先删除该唯一约束`,
+        );
       }
     }
     if (ext.sqlite.strict) {
@@ -1189,12 +1207,16 @@ export const addColumn = (m: Model, table: string, spec: ColumnSpec): string => 
     assertMysqlSafeOption(spec.ext?.mysql?.charset, '字符集名');
     assertMysqlSafeOption(spec.collation, '排序规则名');
   }
-  if (m.dialect === 'sqlite' && t.ext?.sqlite?.strict) {
-    if (!type) {
-      throw new EditError('STRICT 表的列必须声明类型（仅允许 INT/INTEGER/REAL/TEXT/BLOB/ANY）');
-    }
-    if (!SQLITE_STRICT_TYPES.has(type)) {
-      throw new EditError(`STRICT 表不支持列类型 ${spec.type}（仅允许 INT/INTEGER/REAL/TEXT/BLOB/ANY）`);
+  if (m.dialect === 'sqlite') {
+    const typeErr = validateSqliteColumnType(type, spec.type);
+    if (typeErr) throw new EditError(typeErr);
+    if (t.ext?.sqlite?.strict) {
+      if (!type) {
+        throw new EditError('STRICT 表的列必须声明类型（仅允许 INT/INTEGER/REAL/TEXT/BLOB/ANY）');
+      }
+      if (!SQLITE_STRICT_TYPES.has(type)) {
+        throw new EditError(`STRICT 表不支持列类型 ${spec.type}（仅允许 INT/INTEGER/REAL/TEXT/BLOB/ANY）`);
+      }
     }
   }
   const serialKind = m.dialect === 'pg' && !spec.typeRef ? parsePgSerialType(spec.type) : null;
@@ -1484,6 +1506,8 @@ export const setColumnType = (m: Model, id: string, rawType: string, typeRef: st
     }
   }
   if (m.dialect === 'sqlite') {
+    const typeErr = validateSqliteColumnType(type, rawType);
+    if (typeErr) throw new EditError(typeErr);
     const t = get(m, c.parent, 'table');
     if (t.ext?.sqlite?.strict) {
       if (!type) {
@@ -1491,6 +1515,21 @@ export const setColumnType = (m: Model, id: string, rawType: string, typeRef: st
       }
       if (!SQLITE_STRICT_TYPES.has(type)) {
         throw new EditError(`STRICT 表不支持列类型 ${rawType}（仅允许 INT/INTEGER/REAL/TEXT/BLOB/ANY）`);
+      }
+    }
+    const pk = childrenOf(m, c.parent, 'primaryKey')[0];
+    if (pk && pk.columns.includes(c.id)) {
+      const mergedUq = childrenOf(m, c.parent, 'unique').find((u) =>
+        isSqliteUniqueMergedIntoPk(t, pk.columns, u.columns, (cid) => {
+          if (cid === c.id) return { type };
+          const obj = find(m, cid);
+          return obj?.kind === 'column' ? obj : undefined;
+        }),
+      );
+      if (mergedUq) {
+        throw new EditError(
+          `列 ${c.name} 是主键列且存在同列唯一约束 ${mergedUq.name}；将类型改为 ${type || '无类型'} 后主键不再是 rowid 别名，SQLite 会合并该唯一约束导致读回丢失，请先删除该唯一约束`,
+        );
       }
     }
     if (c.ext?.sqlite?.autoincrement && type !== 'INTEGER') {
@@ -1618,6 +1657,19 @@ export const addPrimaryKey = (
       throw new EditError(`子分区 ${desc.name} 已有主键，分区父表不能再添加主键`);
     }
   }
+  if (m.dialect === 'sqlite') {
+    const mergedUq = childrenOf(m, table, 'unique').find((u) =>
+      isSqliteUniqueMergedIntoPk(t, columns, u.columns, (cid) => {
+        const obj = find(m, cid);
+        return obj?.kind === 'column' ? obj : undefined;
+      }),
+    );
+    if (mergedUq) {
+      throw new EditError(
+        `表 ${t.name} 已存在与该主键列顺序完全相同的唯一约束 ${mergedUq.name}；SQLite 会将非 rowid 别名主键上的同列 UNIQUE 合并进主键索引，请先删除该唯一约束`,
+      );
+    }
+  }
   for (const c of columns) {
     const col = get(m, c, 'column');
     if (!col.notNull) {
@@ -1676,6 +1728,19 @@ export const setPrimaryKey = (
   checkCols(m, table, columns);
   if (t.partitionBy !== null)
     assertPartitionConstraintCompat(requiredUniquePartitionKeys(m, table), 'primaryKey', columns);
+  if (m.dialect === 'sqlite') {
+    const mergedUq = childrenOf(m, table, 'unique').find((u) =>
+      isSqliteUniqueMergedIntoPk(t, columns, u.columns, (cid) => {
+        const obj = find(m, cid);
+        return obj?.kind === 'column' ? obj : undefined;
+      }),
+    );
+    if (mergedUq) {
+      throw new EditError(
+        `表 ${t.name} 已存在与新主键列顺序完全相同的唯一约束 ${mergedUq.name}；SQLite 会将非 rowid 别名主键上的同列 UNIQUE 合并进主键索引，请先删除该唯一约束`,
+      );
+    }
+  }
   for (const c of columns) {
     const col = get(m, c, 'column');
     if (!col.notNull) {
@@ -1744,6 +1809,20 @@ export const addUnique = (
   checkCols(m, table, columns);
   if (t.partitionBy !== null)
     assertPartitionConstraintCompat(requiredUniquePartitionKeys(m, table), 'unique', columns);
+  if (m.dialect === 'sqlite') {
+    const pk = childrenOf(m, table, 'primaryKey')[0];
+    if (
+      pk &&
+      isSqliteUniqueMergedIntoPk(t, pk.columns, columns, (cid) => {
+        const obj = find(m, cid);
+        return obj?.kind === 'column' ? obj : undefined;
+      })
+    ) {
+      throw new EditError(
+        `表 ${t.name} 不能在与非 rowid 别名主键列顺序完全相同的列上添加 UNIQUE 约束（SQLite 会将其合并进主键索引导致读回丢失）`,
+      );
+    }
+  }
   const cleanedExt = cleanExt(ext);
   const o: Unique = {
     ...keyBase(table, id),

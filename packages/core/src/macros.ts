@@ -38,7 +38,7 @@ import {
   pgSerialOf,
 } from './pg/serial.ts';
 import { getDialect } from './registry.ts';
-import { SQLITE_COLUMN_TYPE_NOTE } from './sqlite/types.ts';
+import { SQLITE_COLUMN_TYPE_NOTE, sqliteNormalizeType, validateSqliteColumnType } from './sqlite/types.ts';
 
 // ───── 公共类型 ─────
 
@@ -608,7 +608,10 @@ const compileDefineTable = (m0: Model, a: DefineTableArgs, scope: RefScope, labe
       if (c.type === undefined) {
         throw new MacroError(`${p}.type`, '缺少列类型（SQLite 非 STRICT 表可显式传 type: "" 声明无类型列）');
       }
-      if (!c.type.trim() && a.ext?.sqlite?.strict) {
+      const normType = sqliteNormalizeType(c.type);
+      const typeErr = validateSqliteColumnType(normType, c.type);
+      if (typeErr) throw new MacroError(`${p}.type`, typeErr);
+      if (!normType && a.ext?.sqlite?.strict) {
         throw new MacroError(
           `${p}.type`,
           'STRICT 表的列必须声明类型（仅允许 INT/INTEGER/REAL/TEXT/BLOB/ANY）',
@@ -951,6 +954,11 @@ const compileAlterColumn = (m0: Model, a: AlterColumnArgs, scope: RefScope, labe
     const clearingEnum = a.typeRef === null && c0.typeRef !== null;
     if (clearingEnum && (t === '' || DIMS_RE.test(t))) {
       throw new MacroError('type', '把枚举列改回普通类型（typeRef: null）时需要给出新的 type');
+    }
+    if (m0.dialect === 'sqlite' && a.typeRef == null) {
+      const normType = sqliteNormalizeType(a.type);
+      const typeErr = validateSqliteColumnType(normType, a.type);
+      if (typeErr) throw new MacroError('type', typeErr);
     }
     if (c0.typeRef === null && t === '') {
       if (m0.dialect === 'sqlite') {
