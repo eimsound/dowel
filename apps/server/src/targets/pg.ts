@@ -1,7 +1,7 @@
 // PostgreSQL 服务端目标库驱动：连接、探测、同实例影子库、拉取结构。
 import { createHash } from 'node:crypto';
 
-import type { SchemaInfo, TargetInfo, VerifyReport } from '@dowel/api';
+import type { SchemaInfo, TargetInfo } from '@dowel/api';
 import { ident, literal, type Model } from '@dowel/core';
 import { type Db, DOWEL_SCHEMA, fromPostgres, importSnapshot, readSnapshot } from '@dowel/engines';
 import { HTTPException } from 'hono/http-exception';
@@ -603,8 +603,8 @@ export const pgShadow = (shadowUrl: string, schemas?: string[] | null, guard?: C
     });
   return {
     importSql: (sql) => run((ops) => ops.importSql(sql)),
-    verify: (from, to, opts): Promise<VerifyReport> => run((ops) => ops.verify(from, to, opts)),
-    verifyScripts: (from, to, up, down, options): Promise<VerifyReport> =>
+    verify: (from, to, opts) => run((ops) => ops.verify(from, to, opts)),
+    verifyScripts: (from, to, up, down, options) =>
       run((ops) => ops.verifyScripts(from, to, up, down, options)),
     canonicalize: (prev, next) => run((ops) => ops.canonicalize(prev, next)),
     close: () => session.close(),

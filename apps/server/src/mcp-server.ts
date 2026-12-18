@@ -1571,7 +1571,7 @@ export const createMcpServer = (
   addTool({
     name: 'verify_migration',
     description:
-      "Verify the migration between `from` and `to` in shadow databases exactly as publishing would: runs the scripts publishing would freeze, with the readback check; without `env` it verifies once per distinct database version of the project environments, with `env` only on that environment's shadow. Without `env`, `ok` is true only when publishing the same migration would pass verification; otherwise `code` is `verify_failed`, `readback_mismatch` or `no_matching_shadow` (same as publish rejections). Also returns `verifiedOn` and `uncovered` environments. Rate-limited per user (one attempt per call), never touches target DBs; requires `verify` scope.",
+      "Verify the migration between `from` and `to` in shadow databases exactly as publishing would: runs the scripts publishing would freeze; without `env` it verifies once per distinct database version of the project environments, with `env` only on that environment's shadow. External shadow dialects pass on closed-loop consistency and report any per-engine readback differences in `engineDiffs`; SQLite enforces zero readback difference (`readback_mismatch`). Without `env`, `ok` is true only when publishing the same migration would pass verification; otherwise `code` is `verify_failed`, `readback_mismatch` or `no_matching_shadow` (same as publish rejections). Also returns `verifiedOn` and `uncovered` environments. Rate-limited per user (one attempt per call), never touches target DBs; requires `verify` scope.",
     schema: z.object({
       project: z.string().min(1),
       from: z.string().min(1).optional(),

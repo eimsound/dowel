@@ -39,7 +39,14 @@ import { slugify } from '../slug.ts';
 import { Modal } from './Modal.tsx';
 import { useToast } from './Toasts.tsx';
 import { Banner, cx, Sql } from './ui.tsx';
-import { EnvVersionList, recordsSummary, RiskNote, useVersionName, VerifyBanner } from './VersionStatus.tsx';
+import {
+  EngineVersionDiffs,
+  EnvVersionList,
+  recordsSummary,
+  RiskNote,
+  useVersionName,
+  VerifyBanner,
+} from './VersionStatus.tsx';
 
 type Base = { pid: string; open: boolean; onClose: () => void };
 
@@ -447,19 +454,23 @@ const MigrationVerifyResult = ({ result, env }: { result: MigrationVerifyRespons
   if (result.code === 'no_matching_shadow') {
     const summary = recordsSummary(result.records, t);
     return (
-      <Banner kind="warn" title={t('dlg.rejectNoMatching')} role="status">
-        {env ? t('dlg.previewNoMatchingSingleEnvBody', { env }) : t('dlg.previewNoMatchingBody')}
-        {result.uncovered.length > 0 && <EnvVersionList envs={result.uncovered} />}
-        <p className="mt-1.5 mb-0 font-mono text-xs text-text-2">
-          {summary && <span className="mr-1.5">{summary}</span>}
-          {t('dlg.usedShadow', { s: result.shadow })}
-        </p>
-      </Banner>
+      <>
+        <Banner kind="warn" title={t('dlg.rejectNoMatching')} role="status">
+          {env ? t('dlg.previewNoMatchingSingleEnvBody', { env }) : t('dlg.previewNoMatchingBody')}
+          {result.uncovered.length > 0 && <EnvVersionList envs={result.uncovered} />}
+          <p className="mt-1.5 mb-0 font-mono text-xs text-text-2">
+            {summary && <span className="mr-1.5">{summary}</span>}
+            {t('dlg.usedShadow', { s: result.shadow })}
+          </p>
+        </Banner>
+        <EngineVersionDiffs diffs={result.engineDiffs} />
+      </>
     );
   }
   return (
     <>
       <VerifyBanner report={result} />
+      <EngineVersionDiffs diffs={result.engineDiffs} />
       {result.code === null &&
         result.uncovered.length > 0 &&
         (env ? (

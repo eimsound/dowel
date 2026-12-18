@@ -827,6 +827,24 @@ export const readbackDiffItemSchema = z.object({
 });
 export type ReadbackDiffItem = z.infer<typeof readbackDiffItemSchema>;
 
+/** 某数据库完整版本上的一条读回差异明细（ADR 07 第 7 节：相对版本基准模型的增量差异） */
+export const engineDiffItemSchema = z.object({
+  object: z.string(),
+  property: z.string(),
+  baseValue: z.string().nullable(),
+  actualValue: z.string().nullable(),
+});
+export type EngineDiffItem = z.infer<typeof engineDiffItemSchema>;
+
+/** 单个数据库完整版本的读回差异摘要（仅在存在非空差异时出现；中性展示，不是错误） */
+export const engineVersionDiffSummarySchema = z.object({
+  engineVersion: z.string(),
+  total: z.number().int().min(0),
+  items: z.array(engineDiffItemSchema),
+  recordedAt: z.string().optional(),
+});
+export type EngineVersionDiffSummary = z.infer<typeof engineVersionDiffSummarySchema>;
+
 export const verifyReportSchema = z.object({
   ok: z.boolean(),
   up: z.array(migrationStepSchema),
@@ -904,6 +922,8 @@ export const migrationVerifyResponseSchema = verifyResponseSchema.extend({
   verifiedOn: z.array(z.string()),
   /** 本次验证没有覆盖到的环境（它的数据库完整版本号没有通过的记录；指定 env 时其余环境都在这里） */
   uncovered: z.array(uncoveredEnvironmentSchema),
+  /** 本次通过验证的各外部数据库完整版本上记录到的版本差异（ADR 07 第 7 节；无差异时不出现或为空） */
+  engineDiffs: z.array(engineVersionDiffSummarySchema).optional(),
 });
 export type MigrationVerifyResponse = z.infer<typeof migrationVerifyResponseSchema>;
 
@@ -984,6 +1004,8 @@ export const versionDetailSchema = versionInfoSchema.extend({
   checksum: z.string(),
   /** 最近一次验证的报告；从没验证过为 null */
   verifyReport: storedVerifyReportSchema.nullable(),
+  /** 各数据库完整版本上记录的读回差异（ADR 07 第 7 节；无差异时为空数组） */
+  engineDiffs: z.array(engineVersionDiffSummarySchema).optional(),
 });
 export type VersionDetail = z.infer<typeof versionDetailSchema>;
 
@@ -1033,6 +1055,8 @@ export const versionVerifyResponseSchema = z.object({
   verifiedOn: z.array(z.string()),
   /** 仍未覆盖到的环境 */
   uncovered: z.array(uncoveredEnvironmentSchema),
+  /** 本版本当前在各数据库完整版本上记录的读回差异（ADR 07 第 7 节） */
+  engineDiffs: z.array(engineVersionDiffSummarySchema).optional(),
 });
 export type VersionVerifyResponse = z.infer<typeof versionVerifyResponseSchema>;
 
@@ -1116,6 +1140,8 @@ export const driftSummarySchema = z.object({
   needsManual: needsManualSchema.optional(),
   /** 库里还没有 Dowel 的历史：比较的是“基线 / 空库” */
   firstRun: z.boolean().optional(),
+  /** 目标库当前完整版本号尚未有该版本的验证/差异记录，比较已回退到基准模型（原地升级后提示重新验证，ADR 07 第 7 节） */
+  unverifiedEngineVersion: z.string().optional(),
 });
 export type DriftSummary = z.infer<typeof driftSummarySchema>;
 
@@ -1379,6 +1405,8 @@ export const execErrorDetailsSchema = z.object({
    */
   engineVersion: z.string().nullable().optional(),
   verifiedOn: z.array(z.string()).optional(),
+  /** 目标库当前完整版本号尚未有该版本的验证/差异记录，漂移或标记核对已回退到基准模型（ADR 07 第 7 节） */
+  unverifiedEngineVersion: z.string().optional(),
   /** foreign_instance：当前认领这个项目的实例 */
   claim: z
     .object({
@@ -1551,6 +1579,8 @@ export const repairScriptSchema = z.object({
     /** 重建（先 drop 再 create 同一个对象）的数量：不算删除 */
     rebuilds: z.number(),
   }),
+  /** 目标库当前完整版本号尚未有该版本的验证/差异记录，修复脚本基于基准模型生成（原地升级后提示先重新验证，ADR 07 第 7 节） */
+  unverifiedEngineVersion: z.string().optional(),
 });
 export type RepairScript = z.infer<typeof repairScriptSchema>;
 

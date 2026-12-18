@@ -1,6 +1,6 @@
 // 执行器的输入输出类型。执行器是纯库：只依赖 core 和 engines，不依赖服务端；
 // 平台库里的东西（版本链、环境缓存）由调用方整理成 ChainVersion 传进来，需要写平台库时用 hooks 回调。
-import type { Dialect, Model } from '@dowel/core';
+import type { Dialect, Model, VersionEngineDiff } from '@dowel/core';
 import type { Db, RunDirection, ScriptStep } from '@dowel/engines';
 
 /** 执行器真正“执行”的方向（不含 mark：标记不执行任何 SQL，见 mark.ts） */
@@ -13,8 +13,13 @@ export interface ChainVersion {
   number: number;
   parentId: string | null;
   name: string;
-  /** 发布时的完整模型：执行后读回的结构必须等于它 */
+  /** 发布时的完整模型（基准模型）：执行与漂移检查叠加当前引擎完整版本的差异（effectiveModel）后与之比对 */
   model: Model;
+  /**
+   * 各数据库完整版本号相对基准模型的增量读回差异（ADR 07 第 7 节，`engineVersion → VersionEngineDiff`）。
+   * 未收录的目标库完整版本号回退直接与基准模型比较。
+   */
+  engineDiffs?: Readonly<Record<string, VersionEngineDiff>>;
   upSteps: ScriptStep[];
   downSteps: ScriptStep[];
   checksum: string;

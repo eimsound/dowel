@@ -5,7 +5,7 @@
 // 禁止（见 ensureHistory 里的 history_guard）。
 import { createHash } from 'node:crypto';
 
-import { type Model, stableJson } from '@dowel/core';
+import { type Model, stableJson, type VersionEngineDiff } from '@dowel/core';
 
 import {
   type ChainProblem,
@@ -243,6 +243,8 @@ export const ensureHistory = async (db: Db): Promise<void> => {
      checksum text not null,
      model jsonb not null,
      fingerprint text not null,
+     engine_version text,
+     version_diff jsonb,
      published_at timestamptz not null default now(),
      published_by text,
      primary key (project_id, version_id),
@@ -332,6 +334,8 @@ const toVersionRow = (j: Record<string, unknown>): HistoryVersionRow => ({
   checksum: j.checksum as string,
   model: j.model as Model,
   fingerprint: j.fingerprint as string,
+  engineVersion: (j.engine_version as string | null) ?? null,
+  versionDiff: (j.version_diff as VersionEngineDiff | null) ?? null,
   publishedAt: isoText(j.published_at),
   publishedBy: (j.published_by as string | null) ?? null,
 });
@@ -403,9 +407,9 @@ export const recordVersion = async (db: Db, row: HistoryVersionRow): Promise<voi
     inserted = await db.query<{ versionId: string }>(
       `insert into ${DOWEL_SCHEMA}.versions
          (project_id, version_id, number, parent_id, name, scope, up_steps, down_steps, checksum, model,
-          fingerprint, published_at, published_by)
+          fingerprint, engine_version, version_diff, published_at, published_by)
        values ($1, $2, $3, $4, $5, $6::text::jsonb, $7::text::jsonb, $8::text::jsonb, $9, $10::text::jsonb,
-               $11, $12, $13)
+               $11, $12, $13::text::jsonb, $14, $15)
        on conflict (project_id, version_id) do nothing
        returning version_id as "versionId"`,
       [
@@ -420,6 +424,8 @@ export const recordVersion = async (db: Db, row: HistoryVersionRow): Promise<voi
         row.checksum,
         JSON.stringify(row.model),
         row.fingerprint,
+        row.engineVersion ?? null,
+        row.versionDiff ? JSON.stringify(row.versionDiff) : null,
         row.publishedAt,
         row.publishedBy,
       ],

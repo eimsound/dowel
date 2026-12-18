@@ -574,6 +574,7 @@ export const registerExecutions = (app: Hono<Env>, ctx: AppContext) => {
       truncated: (sum?.total ?? 0) > items.length,
       // 按规划器 step 的 kind 分类（compare.ts 的 repairRisks），不靠文本里有没有 drop
       risks: repairRisks(steps),
+      ...(sum?.unverifiedEngineVersion ? { unverifiedEngineVersion: sum.unverifiedEngineVersion } : {}),
     });
   });
 };

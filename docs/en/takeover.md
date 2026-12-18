@@ -21,11 +21,11 @@ Open the New project wizard (`/new`), select the project's dialect, and choose T
 
 ## Mandatory shadow database verification before takeover {#forced-shadow-verify}
 
-Before writing any restored records to the platform database, Dowel verifies the entire merged version chain in chronological order from `v0` to `vN` in this instance's shadow database.
+Before writing any restored records to the platform database, Dowel verifies the entire merged version chain in chronological order from `v0` to `vN` in this instance's shadow databases:
 
 - SQLite projects use the built-in `:memory:` shadow database.
-- PostgreSQL, MySQL, and SQL Server projects prefer same-instance shadow databases by default in the wizard (**Allow a shadow database on the same instance** is pre-checked); for production resource isolation, you can uncheck it or enter a dedicated shadow database URL.
-- If no usable shadow database is found or any version fails upgrade or rollback round-trip verification, takeover aborts without touching the platform database or claiming target databases and reports the failing version and reason.
+- PostgreSQL, MySQL, and SQL Server projects group participating environments by **full database version**, pick one usable shadow database per version (in the wizard, **Allow a shadow database on the same instance** is pre-checked; for production isolation, uncheck it or provide a dedicated shadow URL), and merge verification records together with per-version readback differences (combining shadow observations with diffs stored in target history). Any version group without an eligible shadow remains uncovered until re-verified later.
+- If no usable shadow database is found for any group or any version fails upgrade or rollback round-trip verification on any shadow, takeover aborts without touching the platform database or claiming target databases and reports the failing version and reason.
 - Once every version passes, each restored version stores `verified_at` and its verification report tagged as Restored, ready for execution and rollback.
 
 ## When takeover is rejected {#takeover-rejection}

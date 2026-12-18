@@ -66,6 +66,11 @@ export interface ProjectEngineShadows {
   environments: ProjectEnvVersion[];
   /** 影子库与目标库是同一个内置库（SQLite）：版本视为恒等 */
   identical: boolean;
+  /**
+   * 规范化首选影子库所属环境的数据库完整版本号（按 `forProjectTarget` 同口径推导：最低已知版本组内首个可用候选）；
+   * 验证时用于同版本自检警告（ADR 07 第 6 节：发布时新增/修改对象在同版本仍出现非空 diff 记 console.warn，不阻塞发布）。
+   */
+  normalizationEngineVersion?: string | null;
 }
 
 /**
@@ -523,11 +528,32 @@ export class Shadows {
         skipped: [],
         environments,
         identical: false,
+        normalizationEngineVersion: environments[0]?.engineVersion ?? null,
       };
     }
     await this.pruneRemovedForProject(observed, new Set(rows.map((r) => r.id)));
     if (this.closed) throw new ShadowShuttingDownError();
     if (!rows.length) throw await this.noEnvironmentError(pid);
+    // 按 forProjectTarget 同口径推导规范化所用影子库的完整版本号（最低已知版本组内首个非禁同实例候选）
+    const targetGroups = new Map<number | null, typeof rows>();
+    for (const r of rows) {
+      const key = spec.versioning.matrix?.groupKeyOf(r.engine_version_num) ?? null;
+      const list = targetGroups.get(key);
+      if (list) list.push(r);
+      else targetGroups.set(key, [r]);
+    }
+    const targetKnown = [...targetGroups.keys()].filter((k): k is number => k !== null).sort((a, b) => a - b);
+    const targetOrdered: (number | null)[] = targetGroups.has(null) ? [...targetKnown, null] : targetKnown;
+    let normalizationEngineVersion: string | null = null;
+    for (const gk of targetOrdered) {
+      const eligible = [...(targetGroups.get(gk) ?? [])]
+        .filter((r) => candidatePriority(r) < 3)
+        .sort((a, b) => candidatePriority(a) - candidatePriority(b));
+      if (eligible[0]) {
+        normalizationEngineVersion = fullOf(eligible[0]);
+        break;
+      }
+    }
     const groups = new Map<string | null, { num: number | null; rows: typeof rows }>();
     for (const r of rows) {
       const key = fullOf(r);
@@ -561,7 +587,7 @@ export class Shadows {
       }
       if (!picked) skipped.push({ engineVersion, reason: firstReason ?? '没有可用的影子库', preConnect });
     }
-    return { entries, skipped, environments, identical: false };
+    return { entries, skipped, environments, identical: false, normalizationEngineVersion };
   }
 
   /**

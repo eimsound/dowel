@@ -31,6 +31,7 @@ import { inList } from './db.ts';
 import type { EnvAuth } from './policy.ts';
 import type { Role } from './rooms.ts';
 import { decrypt, maskUrl } from './secrets.ts';
+import { loadVersionEngineDiffsMap } from './version-diffs.ts';
 
 /** postgres.js 把 timestamptz 读成 Date，SQLite 是文本：统一成 ISO 字符串 */
 export const iso = (v: unknown): string | null =>
@@ -221,22 +222,32 @@ export const loadChain = async (db: Db, pid: string): Promise<ChainVersion[]> =>
   // SQLite 影子库与目标库是同一个内置库，视为恒等，不给 verifiedOn（只看 verified）
   const [proj] = await db.query<{ dialect: Dialect }>('select dialect from projects where id = $1', [pid]);
   const gated = getDialect(proj?.dialect ?? 'pg').capabilities.requiresExternalShadow;
-  return rows.map((r) => ({
-    id: r.id,
-    number: r.number,
-    parentId: r.parentId,
-    name: r.name,
-    model: r.model,
-    upSteps: r.upSteps,
-    downSteps: r.downSteps,
-    checksum: r.checksum,
-    verified: r.verifiedAt !== null && r.verifiedAt !== undefined,
-    ...(gated ? { verifiedOn: verifiedOnOf(r.verifyReport) } : {}),
-    retired: r.retiredAt !== null && r.retiredAt !== undefined,
-    publishedAt: iso(r.createdAt) ?? new Date(0).toISOString(),
-    publishedBy: r.createdBy,
-    scope: r.scope?.length ? r.scope : null,
-  }));
+  const diffsByVersion = gated
+    ? await loadVersionEngineDiffsMap(
+        db,
+        rows.map((r) => r.id),
+      )
+    : new Map();
+  return rows.map((r) => {
+    const engineDiffs = diffsByVersion.get(r.id);
+    return {
+      id: r.id,
+      number: r.number,
+      parentId: r.parentId,
+      name: r.name,
+      model: r.model,
+      upSteps: r.upSteps,
+      downSteps: r.downSteps,
+      checksum: r.checksum,
+      verified: r.verifiedAt !== null && r.verifiedAt !== undefined,
+      ...(gated ? { verifiedOn: verifiedOnOf(r.verifyReport) } : {}),
+      ...(engineDiffs ? { engineDiffs } : {}),
+      retired: r.retiredAt !== null && r.retiredAt !== undefined,
+      publishedAt: iso(r.createdAt) ?? new Date(0).toISOString(),
+      publishedBy: r.createdBy,
+      scope: r.scope?.length ? r.scope : null,
+    };
+  });
 };
 
 // ───── 执行状态缓存 ─────

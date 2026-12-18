@@ -1,5 +1,20 @@
 // 结构比较：把目标库读出来的快照和版本模型比（全面按 model.dialect 派发到 EngineAdapter）。
-import { deepEqual, type Dialect, type Model, type Obj, type PlanOptions, plan } from '@dowel/core';
+import {
+  clonePlain,
+  columnsOf,
+  computeVersionEngineDiff,
+  deepEqual,
+  type Dialect,
+  effectiveModel,
+  engineFullVersion,
+  getDialect,
+  type Model,
+  type Obj,
+  type PlanOptions,
+  plan,
+  type VersionEngineDiff,
+  verifiedForEngine,
+} from '@dowel/core';
 import {
   getEngine,
   ignoreDefaultPublicCommentSnap,
@@ -84,9 +99,113 @@ const compareLive = (
   }
 };
 
+/** 快照对应的数据库完整版本号（与验证记录、执行把关同一口径） */
+export const snapshotEngineVersion = (snap: TargetSnapshot | Snapshot, dialect: Dialect): string | null => {
+  const wrapped = asTargetSnapshot(snap, dialect);
+  return engineFullVersion(dialect, { version: wrapped.version, versionNum: wrapped.versionNum });
+};
+
+/** 按目标库完整版本号叠加增量差异，得到该版本的有效模型（无差异记录时回退基准模型） */
+export const versionModelForEngine = (
+  v: Pick<ChainVersion, 'model' | 'engineDiffs'>,
+  engineVersion: string | null | undefined,
+): { model: Model; diff: VersionEngineDiff | null } => {
+  const diff =
+    engineVersion && v.engineDiffs && Object.hasOwn(v.engineDiffs, engineVersion)
+      ? (v.engineDiffs[engineVersion] ?? null)
+      : null;
+  return { model: effectiveModel(v.model, diff), diff };
+};
+
+/**
+ * 漂移 / 标记不一致时是否应提示“目标库可能刚升级过版本、请先在版本详情页重新验证”（ADR 07 第 7 节）：
+ * 仅对需要外部影子库的方言、已知目标库完整版本号、该版本号下尚无差异记录且版本尚未在该完整版本号上验证通过时为 true。
+ */
+export const needsReverifyForEngine = (
+  dialect: Dialect,
+  v: Pick<ChainVersion, 'verifiedOn' | 'engineDiffs'>,
+  engineVersion: string | null,
+): engineVersion is string => {
+  if (!getDialect(dialect).capabilities.requiresExternalShadow) return false;
+  if (engineVersion === null) return false;
+  if (v.engineDiffs && Object.hasOwn(v.engineDiffs, engineVersion)) return false;
+  if (v.verifiedOn === undefined) return false;
+  return !verifiedForEngine(dialect, v.verifiedOn, engineVersion);
+};
+
+export const REVERIFY_UPGRADE_HINT =
+  '若目标库刚升级过数据库版本，请先在版本详情页对该版本重新验证以采集新版本的读回真相';
+
 /** 线上结构 → 版本模型的差异；total = 0 表示相等 */
 export const diffAgainst = (snapshot: TargetSnapshot | Snapshot, model: Model): DiffResult =>
   compareLive(snapshot, model).diff;
+
+/**
+ * 对齐仅属于画布/编辑态、不进入数据库结构比对的元数据（列顺序一致时的 `pos`、不透明对象的 `order`、
+ * 推导名锁定标记 `*NameMode`），避免采集跨版本读回差异时混入与数据库无关的噪音字段。
+ */
+const alignLiveMetadata = (base: Model, live: Model): Model => {
+  const out = clonePlain(live);
+  for (const [id, liveObj] of Object.entries(out.objects)) {
+    const baseObj = Object.hasOwn(base.objects, id) ? base.objects[id] : undefined;
+    if (!baseObj || baseObj.kind !== liveObj.kind) continue;
+    if ('nameMode' in baseObj && 'nameMode' in liveObj) {
+      liveObj.nameMode = baseObj.nameMode;
+    }
+    if (baseObj.kind === 'opaque' && liveObj.kind === 'opaque') {
+      liveObj.order = baseObj.order;
+    }
+    if (baseObj.kind === 'column' && liveObj.kind === 'column') {
+      liveObj.notNullNameMode = baseObj.notNullNameMode;
+      if (baseObj.identity && liveObj.identity) {
+        liveObj.identity.sequenceNameMode = baseObj.identity.sequenceNameMode;
+      }
+      if (baseObj.ext?.mssql?.defaultNameMode !== undefined && liveObj.ext?.mssql) {
+        liveObj.ext.mssql.defaultNameMode = baseObj.ext.mssql.defaultNameMode;
+      }
+    }
+  }
+  for (const [id, obj] of Object.entries(out.objects)) {
+    if (obj.kind !== 'table' || !Object.hasOwn(base.objects, id) || base.objects[id]?.kind !== 'table') {
+      continue;
+    }
+    const baseCols = columnsOf(base, id);
+    const liveCols = columnsOf(out, id);
+    if (baseCols.length === liveCols.length && baseCols.every((c, i) => c.id === liveCols[i]!.id)) {
+      for (let i = 0; i < liveCols.length; i++) {
+        liveCols[i]!.pos = baseCols[i]!.pos;
+      }
+    }
+  }
+  return out;
+};
+
+const buildCapturedDiff = (
+  base: Model,
+  live: Model,
+  planOpts: PlanOptions | undefined,
+): VersionEngineDiff | null => {
+  const aligned = alignLiveMetadata(base, live);
+  const diff = computeVersionEngineDiff(base, aligned);
+  if (diff && planDiff(live, effectiveModel(base, diff), planOpts).total === 0) return diff;
+  return computeVersionEngineDiff(base, live);
+};
+
+/**
+ * 采集目标/影子库实测快照相对基准模型 `base` 的增量差异（ADR 07 第 7 节）：
+ * - 若严格规划比对 `planDiff(live, base)` 本身已为 0（零结构差异），直接返回 `null`（零存储膨胀）；
+ * - 否则剥离画布编辑元数据后计算增量差异，并保证 `planDiff(live, effectiveModel(base, diff))` 恒为 0。
+ */
+export const captureVersionEngineDiff = (
+  snapshot: TargetSnapshot | Snapshot,
+  base: Model,
+): VersionEngineDiff | null => {
+  const wrapped = asTargetSnapshot(snapshot, base.dialect);
+  const planOpts = getEngine(base.dialect).planOptionsForVersion?.(wrapped.versionNum);
+  const { diff, live } = compareLive(wrapped, base);
+  if (!diff.total || !live) return null;
+  return buildCapturedDiff(base, live, planOpts);
+};
 
 /** 读回核对里的一处写法差异：哪个对象的哪个属性，模型里存的值与数据库读回的值（非字符串按 JSON 显示；不存在为 null） */
 export interface ReadbackDetail {
@@ -145,27 +264,51 @@ const propertyDiffs = (model: Model, live: Model): ReadbackDetail[] => {
 };
 
 /**
+ * 闭环验证的读回核对与增量差异采集（单趟 compareLive）：
+ * - SQLite 保持严格零差异门禁（`readback.total > 0` 拒绝）；
+ * - 外部影子库方言在闭环通过时将 `versionDiff` 如实记入 `version_engine_diffs`（无差异为 `null`）。
+ */
+export const readbackCheck = (
+  snapshot: TargetSnapshot | Snapshot,
+  model: Model,
+): { readback: ReadbackDiff; versionDiff: VersionEngineDiff | null } => {
+  const wrapped = asTargetSnapshot(snapshot, model.dialect);
+  const planOpts = getEngine(model.dialect).planOptionsForVersion?.(wrapped.versionNum);
+  const { diff, live } = compareLive(wrapped, model);
+  if (!diff.total || !live) return { readback: { ...diff, details: [] }, versionDiff: null };
+  return {
+    readback: { ...diff, details: propertyDiffs(model, live) },
+    versionDiff: buildCapturedDiff(model, live, planOpts),
+  };
+};
+
+/**
  * 闭环验证的读回核对（ADR 0017 决定 2）：用执行读回校验的**同一个比较**（diffAgainst）判断读回的结构是否等于模型，
  * 不一致时附上对象 / 属性级明细（模型里的值 vs 数据库读回的值），便于用户把模型改成数据库的写法。不做任何容忍或自动修复。
  */
-export const readbackDiff = (snapshot: TargetSnapshot | Snapshot, model: Model): ReadbackDiff => {
-  const { diff, live } = compareLive(snapshot, model);
-  if (!diff.total || !live) return { ...diff, details: [] };
-  return { ...diff, details: propertyDiffs(model, live) };
-};
+export const readbackDiff = (snapshot: TargetSnapshot | Snapshot, model: Model): ReadbackDiff =>
+  readbackCheck(snapshot, model).readback;
 
 export type FirstRunKind = 'baseline' | 'empty' | 'drift';
 
-/** 第一次执行到某个库：判断它是基线、空库还是漂移 */
+/** 第一次执行到某个库：判断它是基线、空库还是漂移（比较目标库完整版本的有效模型，ADR 07 第 7 节） */
 export const classifyFirstRun = (
   snapshot: TargetSnapshot | Snapshot,
   first: ChainVersion,
   emptyModel: Model,
-): { kind: FirstRunKind; diff: DiffResult } => {
-  const diff = diffAgainst(snapshot, first.model);
-  if (diff.total === 0) return { kind: 'baseline', diff };
-  if (diffAgainst(snapshot, emptyModel).total === 0) return { kind: 'empty', diff };
-  return { kind: 'drift', diff };
+): {
+  kind: FirstRunKind;
+  diff: DiffResult;
+  engineVersion: string | null;
+  versionDiff: VersionEngineDiff | null;
+} => {
+  const engineVersion = snapshotEngineVersion(snapshot, first.model.dialect);
+  const { model: expected, diff: versionDiff } = versionModelForEngine(first, engineVersion);
+  const diff = diffAgainst(snapshot, expected);
+  if (diff.total === 0) return { kind: 'baseline', diff, engineVersion, versionDiff };
+  if (diffAgainst(snapshot, emptyModel).total === 0)
+    return { kind: 'empty', diff, engineVersion, versionDiff };
+  return { kind: 'drift', diff, engineVersion, versionDiff };
 };
 
 // ───── 修复脚本的风险提示 ─────
