@@ -53,6 +53,28 @@ const sequenceOptionsArg = SequenceOptions.extend({
   start: text.nullable().default(null),
   cache: text.default('1'),
 });
+const sequenceOptionsPatchArg = z
+  .object({
+    type: z.enum(['smallint', 'integer', 'bigint']).optional(),
+    increment: text.optional(),
+    min: text.nullable().optional(),
+    max: text.nullable().optional(),
+    start: text.nullable().optional(),
+    cache: text.optional(),
+    cycle: z.boolean().optional(),
+  })
+  .strict()
+  .refine(
+    (o) =>
+      o.type !== undefined ||
+      o.increment !== undefined ||
+      o.min !== undefined ||
+      o.max !== undefined ||
+      o.start !== undefined ||
+      o.cache !== undefined ||
+      o.cycle !== undefined,
+    { message: '至少需要提供一个要更新的序列选项' },
+  );
 const partitionKeyArg = z
   .object({
     column: id.nullable().default(null),
@@ -117,6 +139,9 @@ export const mutators = {
   createSequence: def(
     z.object({ id, schema: id, name, options: sequenceOptionsArg.partial().optional() }),
     (m, a) => E.createSequence(m, a.schema, a.name, a.options ?? {}, a.id),
+  ),
+  updateSequence: def(z.object({ id, options: sequenceOptionsPatchArg }), (m, a) =>
+    E.updateSequence(m, a.id, a.options),
   ),
   renameSequence: def(z.object({ id, name }), (m, a) => E.renameSequence(m, a.id, a.name)),
   dropSequence: def(z.object({ id }), (m, a) => E.dropSequence(m, a.id)),

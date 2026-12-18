@@ -1137,9 +1137,14 @@ describe('SQL Server ALTER SEQUENCE: 禁止 RESTART WITH 与有效起点/边界�
     return m;
   };
 
-  const patchSeq = (from: Model, patch: Partial<SequenceOptions>): Model => {
+  const patchSeqRaw = (from: Model, patch: Partial<SequenceOptions>): Model => {
     const to = structuredClone(from);
     Object.assign((to.objects['q-order'] as Sequence).options, patch);
+    return to;
+  };
+
+  const patchSeq = (from: Model, patch: Partial<SequenceOptions>): Model => {
+    const to = patchSeqRaw(from, patch);
     expect(validate(to)).toEqual([]);
     return to;
   };
@@ -1349,7 +1354,7 @@ describe('SQL Server ALTER SEQUENCE: 禁止 RESTART WITH 与有效起点/边界�
       {
         name: '升序收紧下界排除显式起点 (start 10, min 1 → 50)',
         from: { type: 'integer', min: '1', start: '10' },
-        to: { min: '50' },
+        to: { min: '50', start: '50' },
         pattern: /收紧到排除原起始值 10.*11703/,
       },
       {
@@ -1361,13 +1366,13 @@ describe('SQL Server ALTER SEQUENCE: 禁止 RESTART WITH 与有效起点/边界�
       {
         name: '降序收紧上界排除显式起点 (start -10, max -5 → -20)',
         from: { type: 'integer', increment: '-1', max: '-5', start: '-10' },
-        to: { max: '-20' },
+        to: { max: '-20', start: '-20' },
         pattern: /收紧到排除原起始值 -10.*11703/,
       },
       {
         name: '升序收紧上界排除显式起点 (start 100, max null → 50)',
         from: { type: 'integer', start: '100' },
-        to: { max: '50' },
+        to: { max: '50', start: '10' },
         pattern: /收紧到排除原起始值 100.*11703/,
       },
       {
@@ -1379,7 +1384,7 @@ describe('SQL Server ALTER SEQUENCE: 禁止 RESTART WITH 与有效起点/边界�
       {
         name: '64 位 bigint 精度边界：下界收紧排除 -9223372036854775807',
         from: { type: 'bigint', min: '-9223372036854775808', start: '-9223372036854775807' },
-        to: { min: '-9223372036854775806' },
+        to: { min: '-9223372036854775806', start: '-9223372036854775806' },
         pattern: /收紧到排除原起始值 -9223372036854775807/,
       },
     ];
@@ -1535,7 +1540,7 @@ describe('SQL Server ALTER SEQUENCE: 禁止 RESTART WITH 与有效起点/边界�
 
     for (const c of alterInvalidCases) {
       const from = makeSeq(c.from);
-      const to = patchSeq(from, c.to);
+      const to = patchSeqRaw(from, c.to);
       expect(() => plan(from, to), c.name).toThrow(PlanError);
       expect(() => plan(from, to), c.name).toThrow(c.pattern);
     }
@@ -1547,13 +1552,17 @@ describe('SQL Server ALTER SEQUENCE: 禁止 RESTART WITH 与有效起点/边界�
       [{ type: 'integer', min: '10', max: '10' }, /MINVALUE（10）不能大于或等于 MAXVALUE（10）/],
       [{ type: 'integer', min: '100', max: '10' }, /MINVALUE（100）不能大于或等于 MAXVALUE（10）/],
     ] satisfies [Partial<SequenceOptions>, RegExp][]) {
-      const target = makeSeq(opts);
+      const target = patchSeqRaw(makeSeq({ type: 'integer' }), opts);
       expect(() => plan(base, target)).toThrow(PlanError);
       expect(() => plan(base, target)).toThrow(pattern);
     }
 
     const invalidTypeChangeFrom = makeSeq({ type: 'integer', start: '10' });
-    const invalidTypeChangeTo = patchSeq(invalidTypeChangeFrom, { type: 'bigint', min: '10', max: '10' });
+    const invalidTypeChangeTo = patchSeqRaw(invalidTypeChangeFrom, {
+      type: 'bigint',
+      min: '10',
+      max: '10',
+    });
     expect(() => plan(invalidTypeChangeFrom, invalidTypeChangeTo)).toThrow(PlanError);
     expect(() => plan(invalidTypeChangeFrom, invalidTypeChangeTo)).toThrow(
       /MINVALUE（10）不能大于或等于 MAXVALUE（10）/,
@@ -1608,6 +1617,7 @@ describe('SQL Server ALTER SEQUENCE: 禁止 RESTART WITH 与有效起点/边界�
       from: Partial<SequenceOptions>;
       to: Partial<SequenceOptions>;
       pattern: RegExp;
+      raw?: boolean;
     }[] = [
       {
         name: 'smallint 升序收紧下界排除默认起点 -32768',
@@ -1638,12 +1648,13 @@ describe('SQL Server ALTER SEQUENCE: 禁止 RESTART WITH 与有效起点/边界�
         from: { type: 'smallint', start: null },
         to: { min: '32767' },
         pattern: /MINVALUE（32767）不能大于或等于 MAXVALUE（32767）/,
+        raw: true,
       },
     ];
 
     for (const c of smallErrCases) {
       const from = makeSeq(c.from);
-      const to = patchSeq(from, c.to);
+      const to = c.raw ? patchSeqRaw(from, c.to) : patchSeq(from, c.to);
       expect(() => plan(from, to), c.name).toThrow(PlanError);
       expect(() => plan(from, to), c.name).toThrow(c.pattern);
     }

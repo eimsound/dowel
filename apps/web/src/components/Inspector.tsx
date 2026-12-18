@@ -1,6 +1,6 @@
 // 属性面板（DESIGN.md：属性面板）：编辑选中的表、枚举、序列；不透明对象只读显示 DDL。
 // 输入框是“草稿”：获得焦点时记下所依据对象的版本，保存时一并提交——期间别人改过这些对象，保存会被拒绝（04-ir-design.md 2.3）。
-import type { CanvasSection, PublishedTables, VersionInfo } from '@dowel/api';
+import type { CanvasSection, PublishedTables, VersionInfo, VersionModel } from '@dowel/api';
 import {
   all,
   buildModelIndex,
@@ -31,6 +31,8 @@ import {
   type PartitionSpec,
   type PartitionStrategy,
   resolvePartitionBy,
+  type Sequence,
+  type SequenceOptions,
   splitMysqlTypeModifiers,
   SQLITE_STRICT_TYPES,
   type Table,
@@ -65,7 +67,7 @@ import {
   Trash2,
   Unlink,
 } from 'lucide-react';
-import { memo, type ReactNode, useId, useMemo, useRef, useState } from 'react';
+import { type HTMLAttributes, memo, type ReactNode, useId, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { api } from '../api.ts';
@@ -79,6 +81,18 @@ import {
 } from '../pg-serial.ts';
 import { useProject } from '../project.tsx';
 import { resolveTopLevelTableId } from '../sections.ts';
+import {
+  activePublishedHeadVersionId,
+  eligibleSequenceOwnerColumns,
+  formatSequenceGuardIssue,
+  formatSequenceOptionError,
+  sequenceMigrationGuardIssues,
+  sequenceOptionPlaceholders,
+  type SequenceTranslator,
+  sequenceTypeLabel,
+  validateSequenceOptionField,
+  validateSequenceTypeChange,
+} from '../sequence-inspector.ts';
 import type { Workspace } from '../workspace.ts';
 import { isUntypedColumn, shortType, typeLabel } from './Canvas.tsx';
 import {
@@ -106,9 +120,11 @@ const Field = ({
   label,
   basisIds,
   ws,
+  name,
   list,
   placeholder,
   mono,
+  inputMode,
   className,
   autoFocus,
   disabled,
@@ -120,9 +136,11 @@ const Field = ({
   label: string;
   basisIds: string[];
   ws: Workspace;
+  name?: string;
   list?: string;
   placeholder?: string;
   mono?: boolean;
+  inputMode?: HTMLAttributes<HTMLInputElement>['inputMode'];
   className?: string;
   autoFocus?: boolean;
   disabled?: boolean;
@@ -139,12 +157,14 @@ const Field = ({
   return (
     <>
       <input
+        name={name}
         aria-label={label}
         aria-invalid={error ? true : undefined}
         aria-describedby={ariaDescribedBy}
         value={draft ?? value}
         list={list}
         placeholder={placeholder}
+        inputMode={inputMode}
         autoFocus={autoFocus}
         disabled={disabled}
         autoCapitalize={mono ? 'none' : undefined}
@@ -2998,6 +3018,319 @@ const MultiSelection = ({
   );
 };
 
+const SEQUENCE_TYPES: readonly SequenceOptions['type'][] = ['smallint', 'integer', 'bigint'];
+
+const SequenceInspector = ({
+  sequence,
+  ws,
+  model,
+  readOnly,
+}: {
+  sequence: Sequence;
+  ws: Workspace;
+  model: Model;
+  readOnly: boolean;
+}) => {
+  const { t } = useTranslation();
+  const tr: SequenceTranslator = (key, params) => (params ? t(key, params) : t(key));
+  const { pid } = useProject();
+  const dialectSpec = getDialect(model.dialect);
+  const supportsOwnership = model.dialect === 'pg';
+  const typeId = useId();
+  const typeErrId = useId();
+  const ownedById = useId();
+  const [rejectedType, setRejectedType] = useState<SequenceOptions['type'] | null>(null);
+
+  const versions = useQuery({
+    queryKey: ['versions', pid],
+    queryFn: () => api<VersionInfo[]>('GET', `/api/projects/${pid}/versions`),
+    refetchOnMount: false,
+  });
+  const activeHeadVersionId = activePublishedHeadVersionId(versions.data);
+  const publishedHead = useQuery({
+    queryKey: ['version-model', pid, activeHeadVersionId],
+    queryFn: () =>
+      api<VersionModel<Model>>('GET', `/api/projects/${pid}/versions/${activeHeadVersionId}/model`),
+    enabled: activeHeadVersionId !== null,
+    staleTime: Number.POSITIVE_INFINITY,
+  });
+  const publishedHeadModel = activeHeadVersionId !== null ? (publishedHead.data?.model ?? null) : null;
+
+  const placeholders = sequenceOptionPlaceholders(model.dialect, sequence.options);
+  const typeErrObj = rejectedType
+    ? validateSequenceTypeChange(model.dialect, sequence.options, rejectedType)
+    : null;
+  const typeError =
+    typeErrObj && rejectedType
+      ? formatSequenceOptionError(typeErrObj, { ...sequence.options, type: rejectedType }, model.dialect, tr)
+      : null;
+
+  const ownerColumns = useMemo(
+    () => (supportsOwnership ? eligibleSequenceOwnerColumns(model, sequence) : []),
+    [model, sequence, supportsOwnership],
+  );
+  const guardIssues = sequenceMigrationGuardIssues(model.dialect, publishedHeadModel, sequence);
+  const currentOwnerMissing =
+    sequence.ownedBy !== null && !ownerColumns.some((c) => c.id === sequence.ownedBy);
+
+  const commitNullableBound = (field: 'min' | 'max' | 'start', raw: string, basis: Versions) => {
+    const nextVal = raw.trim() || null;
+    if (nextVal === sequence.options[field]) return;
+    setRejectedType(null);
+    ws.act('updateSequence', { id: sequence.id, options: { [field]: nextVal } }, basis);
+  };
+
+  return (
+    <fieldset disabled={readOnly} className="min-w-0 space-y-3 border-0 p-0">
+      <Labeled label={t('insp.name')}>
+        <Field
+          ws={ws}
+          name="sequenceName"
+          label={t('insp.name')}
+          value={sequence.name}
+          basisIds={[sequence.id]}
+          mono
+          onCommit={(v, b) => ws.act('renameSequence', { id: sequence.id, name: v.trim() }, b)}
+        />
+      </Labeled>
+      {dialectSpec.capabilities.comments && (
+        <Labeled label={t('insp.comment')}>
+          <Field
+            ws={ws}
+            name="sequenceComment"
+            label={t('insp.comment')}
+            placeholder={t('insp.commentPlaceholder')}
+            value={sequence.comment ?? ''}
+            basisIds={[sequence.id]}
+            onCommit={(v, b) => ws.act('setComment', { id: sequence.id, comment: v.trim() || null }, b)}
+          />
+        </Labeled>
+      )}
+      <Section title={t('insp.sequenceOptions')}>
+        <div className="space-y-2.5">
+          {guardIssues.map((issue) => (
+            <Banner key={issue.code} kind="warn">
+              {formatSequenceGuardIssue(issue, tr)}
+            </Banner>
+          ))}
+          <div className="field">
+            <label htmlFor={typeId} className="label">
+              {t('insp.sequenceType')}
+            </label>
+            <select
+              id={typeId}
+              name="sequenceType"
+              aria-invalid={typeError ? true : undefined}
+              aria-describedby={typeError ? typeErrId : undefined}
+              className="select font-mono"
+              value={sequence.options.type}
+              onChange={(e) => {
+                const nextType = e.target.value as SequenceOptions['type'];
+                if (nextType === sequence.options.type) return;
+                const err = validateSequenceTypeChange(model.dialect, sequence.options, nextType);
+                if (err) {
+                  setRejectedType(nextType);
+                  return;
+                }
+                setRejectedType(null);
+                ws.act(
+                  'updateSequence',
+                  { id: sequence.id, options: { type: nextType } },
+                  ws.client.basisOf([sequence.id]),
+                );
+              }}
+            >
+              {SEQUENCE_TYPES.map((tp) => (
+                <option key={tp} value={tp}>
+                  {sequenceTypeLabel(tp, model.dialect)}
+                </option>
+              ))}
+            </select>
+            {typeError && (
+              <p id={typeErrId} className="hint error">
+                {typeError}
+              </p>
+            )}
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <Labeled label={t('insp.sequenceIncrement')}>
+              <Field
+                ws={ws}
+                name="sequenceIncrement"
+                label={t('insp.sequenceIncrement')}
+                value={sequence.options.increment}
+                basisIds={[sequence.id]}
+                mono
+                validate={(trimmed) => {
+                  const { error, nextOptions } = validateSequenceOptionField(
+                    model.dialect,
+                    sequence.options,
+                    'increment',
+                    trimmed,
+                  );
+                  return error ? formatSequenceOptionError(error, nextOptions, model.dialect, tr) : null;
+                }}
+                onCommit={(v, b) => {
+                  const nextVal = v.trim();
+                  if (nextVal === sequence.options.increment) return;
+                  setRejectedType(null);
+                  ws.act('updateSequence', { id: sequence.id, options: { increment: nextVal } }, b);
+                }}
+              />
+            </Labeled>
+            <Labeled label={t('insp.sequenceCache')}>
+              <Field
+                ws={ws}
+                name="sequenceCache"
+                label={t('insp.sequenceCache')}
+                value={sequence.options.cache}
+                placeholder={model.dialect === 'mssql' ? t('insp.sequenceCachePlaceholderMssql') : '1'}
+                basisIds={[sequence.id]}
+                mono
+                inputMode="numeric"
+                validate={(trimmed) => {
+                  const { error, nextOptions } = validateSequenceOptionField(
+                    model.dialect,
+                    sequence.options,
+                    'cache',
+                    trimmed,
+                  );
+                  return error ? formatSequenceOptionError(error, nextOptions, model.dialect, tr) : null;
+                }}
+                onCommit={(v, b) => {
+                  const nextVal = v.trim();
+                  if (nextVal === sequence.options.cache) return;
+                  setRejectedType(null);
+                  ws.act('updateSequence', { id: sequence.id, options: { cache: nextVal } }, b);
+                }}
+              />
+            </Labeled>
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <Labeled label={t('insp.sequenceMin')}>
+              <Field
+                ws={ws}
+                name="sequenceMin"
+                label={t('insp.sequenceMin')}
+                value={sequence.options.min ?? ''}
+                placeholder={t('insp.sequenceDefaultPlaceholder', { value: placeholders.min })}
+                basisIds={[sequence.id]}
+                mono
+                validate={(trimmed) => {
+                  const { error, nextOptions } = validateSequenceOptionField(
+                    model.dialect,
+                    sequence.options,
+                    'min',
+                    trimmed,
+                  );
+                  return error ? formatSequenceOptionError(error, nextOptions, model.dialect, tr) : null;
+                }}
+                onCommit={(v, b) => commitNullableBound('min', v, b)}
+              />
+            </Labeled>
+            <Labeled label={t('insp.sequenceMax')}>
+              <Field
+                ws={ws}
+                name="sequenceMax"
+                label={t('insp.sequenceMax')}
+                value={sequence.options.max ?? ''}
+                placeholder={t('insp.sequenceDefaultPlaceholder', { value: placeholders.max })}
+                basisIds={[sequence.id]}
+                mono
+                validate={(trimmed) => {
+                  const { error, nextOptions } = validateSequenceOptionField(
+                    model.dialect,
+                    sequence.options,
+                    'max',
+                    trimmed,
+                  );
+                  return error ? formatSequenceOptionError(error, nextOptions, model.dialect, tr) : null;
+                }}
+                onCommit={(v, b) => commitNullableBound('max', v, b)}
+              />
+            </Labeled>
+          </div>
+          <Labeled label={t('insp.sequenceStart')}>
+            <Field
+              ws={ws}
+              name="sequenceStart"
+              label={t('insp.sequenceStart')}
+              value={sequence.options.start ?? ''}
+              placeholder={t('insp.sequenceDefaultPlaceholder', { value: placeholders.start })}
+              basisIds={[sequence.id]}
+              mono
+              validate={(trimmed) => {
+                const { error, nextOptions } = validateSequenceOptionField(
+                  model.dialect,
+                  sequence.options,
+                  'start',
+                  trimmed,
+                );
+                return error ? formatSequenceOptionError(error, nextOptions, model.dialect, tr) : null;
+              }}
+              onCommit={(v, b) => commitNullableBound('start', v, b)}
+            />
+          </Labeled>
+          <div className="checks">
+            <label>
+              <input
+                type="checkbox"
+                name="sequenceCycle"
+                checked={sequence.options.cycle}
+                onChange={(e) => {
+                  setRejectedType(null);
+                  ws.act(
+                    'updateSequence',
+                    { id: sequence.id, options: { cycle: e.target.checked } },
+                    ws.client.basisOf([sequence.id]),
+                  );
+                }}
+              />
+              {t('insp.sequenceCycle')}
+            </label>
+          </div>
+          {supportsOwnership && (
+            <div className="field">
+              <label htmlFor={ownedById} className="label">
+                {t('insp.sequenceOwnedBy')}
+              </label>
+              <select
+                id={ownedById}
+                name="sequenceOwnedBy"
+                className="select font-mono"
+                value={sequence.ownedBy ?? ''}
+                onChange={(e) => {
+                  const nextCol = e.target.value || null;
+                  if (nextCol === sequence.ownedBy) return;
+                  ws.act(
+                    'setSequenceOwnedBy',
+                    { id: sequence.id, column: nextCol },
+                    ws.client.basisOf(
+                      [sequence.id, sequence.ownedBy, nextCol].filter((x): x is string => x !== null),
+                    ),
+                  );
+                }}
+              >
+                <option value="">{t('insp.sequenceOwnedByNone')}</option>
+                {currentOwnerMissing && sequence.ownedBy && (
+                  <option value={sequence.ownedBy}>
+                    {model.objects[sequence.ownedBy]?.name ?? sequence.ownedBy}
+                  </option>
+                )}
+                {ownerColumns.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+        </div>
+      </Section>
+    </fieldset>
+  );
+};
+
 const InspectorContent = ({
   o,
   onSelect,
@@ -3144,42 +3477,7 @@ const InspectorContent = ({
           </fieldset>
         )}
         {o.kind === 'sequence' && (
-          <fieldset disabled={readOnly} className="min-w-0 space-y-3 border-0 p-0">
-            <Labeled label={t('insp.name')}>
-              <Field
-                ws={ws}
-                label={t('insp.name')}
-                value={o.name}
-                basisIds={[o.id]}
-                mono
-                onCommit={(v, b) => ws.act('renameSequence', { id: o.id, name: v.trim() }, b)}
-              />
-            </Labeled>
-            <Section title={t('insp.sequenceOptions')}>
-              <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 rounded-sm border border-border bg-surface px-2.5 py-2 text-xs">
-                <dt className="text-text-2">{t('insp.sequenceType')}</dt>
-                <dd className="m-0 font-mono">{o.options.type}</dd>
-                <dt className="text-text-2">{t('insp.sequenceIncrement')}</dt>
-                <dd className="m-0 font-mono">{o.options.increment}</dd>
-                {o.options.start !== null && (
-                  <>
-                    <dt className="text-text-2">{t('insp.sequenceStart')}</dt>
-                    <dd className="m-0 font-mono">{o.options.start}</dd>
-                  </>
-                )}
-                <dt className="text-text-2">{t('insp.sequenceCache')}</dt>
-                <dd className="m-0 font-mono">{o.options.cache}</dd>
-                <dt className="text-text-2">{t('insp.sequenceCycle')}</dt>
-                <dd className="m-0 font-mono">{String(o.options.cycle)}</dd>
-                {o.ownedBy && model.objects[o.ownedBy] && (
-                  <>
-                    <dt className="text-text-2">{t('insp.sequenceOwnedBy')}</dt>
-                    <dd className="m-0 font-mono">{model.objects[o.ownedBy]!.name}</dd>
-                  </>
-                )}
-              </dl>
-            </Section>
-          </fieldset>
+          <SequenceInspector key={o.id} sequence={o} ws={ws} model={model} readOnly={readOnly} />
         )}
         {o.kind === 'opaque' && (
           <div className="space-y-3">

@@ -211,6 +211,33 @@ describe('mutator 自由文本字段上限', () => {
         cache: atLimit('1'),
       },
     });
+    for (const field of ['increment', 'min', 'max', 'start', 'cache'] as const) {
+      expect(() =>
+        runMutator(m, 'updateSequence', {
+          id: 'seq_ok',
+          options: { [field]: overLimit('2') },
+        }),
+      ).toThrow(tooLongMsg);
+    }
+    runMutator(m, 'updateSequence', {
+      id: 'seq_ok',
+      options: {
+        increment: atLimit('2'),
+        min: atLimit('2'),
+        max: atLimit('888'),
+        start: atLimit('10'),
+        cache: atLimit('4'),
+      },
+    });
+    expect(m.objects.seq_ok).toMatchObject({
+      options: {
+        increment: '2',
+        min: '2',
+        max: '888',
+        start: '10',
+        cache: '4',
+      },
+    });
 
     expect(() =>
       runMutator(m, 'addColumn', {

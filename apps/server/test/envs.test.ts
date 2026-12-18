@@ -140,3 +140,71 @@ test('versionStates：按树结构计算 applied / current / pending / retired�
     executedHere: false,
   });
 });
+
+test('toEnvVersion（Issue #207）：SQLite 的 verifiedHere 与 preflight / ciVerifiedHere 一致，只看 verified（不要求 verifyReport.records 非空）', () => {
+  const verifiedNoReport: VersionMeta = {
+    ...meta('v1', 1, null, false),
+    verifiedAt: '2026-11-28T00:00:00.000Z',
+    verifyReport: null,
+  };
+  const verifiedEmptyRecords: VersionMeta = {
+    ...meta('v2', 2, 'v1', false),
+    verifiedAt: '2026-11-28T00:00:00.000Z',
+    verifyReport: { records: [] },
+  };
+  const unverifiedWithRecords: VersionMeta = {
+    ...meta('v3', 3, 'v2', false),
+    verifiedAt: null,
+    verifyReport: {
+      records: [
+        {
+          engineVersion: '3.46.1',
+          ok: true,
+          shadow: 'SQLite :memory:',
+          at: '2026-11-28T00:00:00.000Z',
+        },
+      ],
+    },
+  };
+
+  // SQLite：verifiedAt 非空且 verify_report 为空或 records 为空，不论 envEngineVersion 是具体版本还是 null，verifiedHere 均为 true
+  expect(toEnvVersion(verifiedNoReport, undefined, new Set(), 'sqlite', undefined, '3.46.1')).toMatchObject({
+    verified: true,
+    verifiedHere: true,
+  });
+  expect(toEnvVersion(verifiedEmptyRecords, undefined, new Set(), 'sqlite', undefined, null)).toMatchObject({
+    verified: true,
+    verifiedHere: true,
+  });
+  expect(
+    toEnvVersion(unverifiedWithRecords, undefined, new Set(), 'sqlite', undefined, '3.46.1'),
+  ).toMatchObject({
+    verified: false,
+    verifiedHere: false,
+  });
+
+  // 外部影子库方言（PG）：仍严格按目标库完整版本号比对 verifiedOn
+  expect(toEnvVersion(verifiedEmptyRecords, undefined, new Set(), 'pg', undefined, '16.4')).toMatchObject({
+    verified: true,
+    verifiedHere: false,
+  });
+  const pgVerified: VersionMeta = {
+    ...verifiedEmptyRecords,
+    verifyReport: {
+      ...verifiedEmptyRecords.verifyReport!,
+      records: [{ engineVersion: '16.4', ok: true, shadow: 'dev', at: '2026-11-28T00:00:00.000Z' }],
+    },
+  };
+  expect(toEnvVersion(pgVerified, undefined, new Set(), 'pg', undefined, '16.4')).toMatchObject({
+    verified: true,
+    verifiedHere: true,
+  });
+  expect(toEnvVersion(pgVerified, undefined, new Set(), 'pg', undefined, '16.5')).toMatchObject({
+    verified: true,
+    verifiedHere: false,
+  });
+  expect(toEnvVersion(pgVerified, undefined, new Set(), 'pg', undefined, null)).toMatchObject({
+    verified: true,
+    verifiedHere: false,
+  });
+});

@@ -34,11 +34,22 @@ import {
 import { HTTPException } from 'hono/http-exception';
 
 import { emptyBase, freezeScripts, versionExecutedAnywhere } from './chain.ts';
-import type { OpaqueRefresher } from './derive.ts';
+import {
+  BranchForgottenError,
+  type DerivedObjectRef,
+  type FlushSkipReason,
+  type OpaqueRefresher,
+} from './derive.ts';
 import { iso, projectPlanOptions, verifiedOnOf } from './envs.ts';
 import { scrubSecrets } from './secrets.ts';
-import { recordOf, ShadowConfigChangedError, ShadowError, storedReport } from './shadow.ts';
-import type { ProjectEngineShadows, Shadows } from './shadows.ts';
+import {
+  recordOf,
+  ShadowConfigChangedError,
+  ShadowError,
+  ShadowShuttingDownError,
+  storedReport,
+} from './shadow.ts';
+import { type ProjectEngineShadows, ProjectGoneError, type Shadows } from './shadows.ts';
 
 /** 概要字段：版本列表用 */
 export interface InfoRow {
@@ -507,10 +518,96 @@ export const verifyOnShadows = async (
   return { kind: 'ok', stored, verifiedOn: cov.verifiedOn, uncovered: cov.uncovered };
 };
 
+/** flush 被跳过的原因 → 给用户看的一句话 */
+export const flushSkipReasonText = (reason: FlushSkipReason | undefined): string => {
+  switch (reason) {
+    case 'no_shadow':
+    case 'shadow_unavailable':
+      return '影子库不可用';
+    case 'canonicalize_failed':
+      return '影子库规范化报错';
+    case 'write_conflict':
+    case 'round_limit':
+      return '期间一直有人在改这些对象';
+    case 'stopped':
+      return '服务正在停机';
+    case 'forgotten':
+      return '项目已被删除';
+    default:
+      return '平台库读写失败';
+  }
+};
+
+export interface PendingNormalizationRejection {
+  code: 'shadow_unavailable' | 'normalize_pending';
+  /** flush 跳过是否属于连库前的配置前置失败（no_shadow）：MCP 据此退回连接限速额度 */
+  preConnect: boolean;
+  error: string;
+  pending: DerivedObjectRef[];
+  pendingCount: number;
+}
+
+/** 验证前的规范化被跳过且仍有待规范化对象（与发布流水线 422 normalize_pending / shadow_unavailable 一致，Issue #210） */
+export class PendingNormalizationError extends Error {
+  readonly code: 'shadow_unavailable' | 'normalize_pending';
+  readonly preConnect: boolean;
+  readonly pending: DerivedObjectRef[];
+  readonly pendingCount: number;
+  constructor(rej: PendingNormalizationRejection) {
+    super(rej.error);
+    this.code = rej.code;
+    this.preConnect = rej.preConnect;
+    this.pending = rej.pending;
+    this.pendingCount = rej.pendingCount;
+  }
+}
+
+/**
+ * 工作副本（head）的 flush 被跳过时，复查待规范化对象（ADR 0017 决定 1，Issue #181 / #210）：
+ * - 仍有待规范化对象且因停机跳过（stopped 或 Shadows 已关闭）→ 抛 ShadowShuttingDownError（503 / MCP shutting_down）；
+ * - 仍有待规范化对象且跳过原因是 no_shadow / shadow_unavailable → 返回 shadow_unavailable（保留 preConnect = skippedReason === 'no_shadow'）；
+ * - 仍有待规范化对象且其他跳过原因（canonicalize_failed / write_conflict / round_limit / store_failed）→ 返回 normalize_pending；
+ * - 没有待规范化对象 → 返回 null，可继续验证 / 发布。
+ */
+export const checkPendingNormalization = async (
+  refresher: OpaqueRefresher,
+  shadows: Shadows,
+  o: {
+    branch: string;
+    model: Model;
+    skippedReason: FlushSkipReason | undefined;
+    action: 'publish' | 'verify';
+  },
+): Promise<PendingNormalizationRejection | null> => {
+  if (!o.skippedReason) return null;
+  const pending = await refresher.pendingIn(o.branch, o.model);
+  if (pending.pendingCount === 0) return null;
+  if (o.skippedReason === 'stopped' || shadows.isClosed) {
+    throw new ShadowShuttingDownError();
+  }
+  const noShadow = o.skippedReason === 'no_shadow' || o.skippedReason === 'shadow_unavailable';
+  const preConnect = o.skippedReason === 'no_shadow';
+  const error =
+    o.action === 'publish'
+      ? noShadow
+        ? `没有可用的影子库，发布前的规范化与闭环验证都做不了（还有 ${pending.pendingCount} 处待规范化），版本没有发布。请为环境配置影子库或允许使用同实例影子库；影子库暂时连不上时请稍后重试`
+        : `发布前的规范化没有完成（${flushSkipReasonText(o.skippedReason)}），还有 ${pending.pendingCount} 处待规范化，版本没有发布。请稍后重试，或先在模型页点“规范化”`
+      : noShadow
+        ? `没有可用的影子库，验证前的规范化与闭环验证都做不了（还有 ${pending.pendingCount} 处待规范化）。请为环境配置影子库或允许使用同实例影子库；影子库暂时连不上时请稍后重试`
+        : `验证前的规范化没有完成（${flushSkipReasonText(o.skippedReason)}），还有 ${pending.pendingCount} 处待规范化。请稍后重试，或先在模型页点“规范化”`;
+  return {
+    code: noShadow ? 'shadow_unavailable' : 'normalize_pending',
+    preConnect,
+    error,
+    pending: pending.objects,
+    pendingCount: pending.pendingCount,
+  };
+};
+
 /**
  * 指定环境的选影结果：只用这个环境的影子库（环境不存在 → 404；项目已删 → ProjectGoneError；
  * 影子库拿不到 → ShadowError，preConnect 原样保留），覆盖情况仍对照项目的全部环境计算。
- * 内置影子库的方言（SQLite）不区分环境，返回 undefined 交给默认选影。
+ * 内置影子库的方言（SQLite）同样校验环境归属，存在时返回 undefined 交给默认内存影子库（Issue #211）。
  */
 const environmentSelection = async (
   db: Db,
@@ -556,8 +653,9 @@ const environmentSelection = async (
 /**
  * 迁移预览验证（POST /api/projects/:pid/verify 与 MCP verify_migration 共用，Issue #199）：与发布同一把尺子——
  * 按项目规划选项冻结出发布时会冻结的同一份 up / down（freezeScripts），交给 verifyOnShadows 闭环验证
- * （按数据库完整版本号选影、读回核对只读项目的 schema 范围）。envId 指定时只在该环境的影子库上验证。
- * 结论用发布被拒绝的同名代码表达（code 为 null 即通过）；不写任何验证记录。
+ * （按数据库完整版本号选影、读回核对只读项目的 schema 范围）。envId 指定时校验归属并只在该环境的影子库上验证。
+ * 若工作副本（head）的 flush 被跳过且仍有待规范化对象，在连接影子库验证之前抛 PendingNormalizationError（或停机时抛 ShadowShuttingDownError），
+ * 与发布流水线一致（Issue #210）。结论用发布被拒绝的同名代码表达（code 为 null 即通过）；不写任何验证记录。
  * 影子库不可用（ShadowError）、配置已变更（ShadowConfigChangedError）、项目已删（ProjectGoneError）原样抛给调用方。
  */
 export const verifyMigration = async (
@@ -570,11 +668,41 @@ export const verifyMigration = async (
     from: Model;
     to: Model;
     envId?: string | undefined;
+    /** 若解析 head 时 flush 被跳过，验证前复查待规范化对象（与发布流水线一致） */
+    skippedHead?: {
+      refresher: OpaqueRefresher;
+      branch: string;
+      model: Model;
+      skippedReason: FlushSkipReason;
+    };
   },
 ): Promise<MigrationVerifyResponse> => {
   const planOpts = await projectPlanOptions(db, o.pid, o.dialect);
   // 规划不出来（PlanError）与发布一样原样抛出（HTTP 422）
   const frozen = freezeScripts(o.from, o.to, planOpts);
+  // 显式指定了 envId 时校验环境存在且属于本项目（覆盖 SQLite 与外部方言，Issue #211；停机中优先报 shutting_down）
+  if (o.envId) {
+    if (shadows.isClosed) throw new ShadowShuttingDownError();
+    const [exists] = await db.query<{ id: string }>(
+      'select id from environments where id = $1 and project_id = $2',
+      [o.envId, o.pid],
+    );
+    if (!exists) {
+      const [proj] = await db.query<{ id: string }>('select id from projects where id = $1', [o.pid]);
+      if (!proj) throw new ProjectGoneError();
+      throw new HTTPException(404, { message: '环境不存在' });
+    }
+  }
+  // 规范化被跳过且仍有待规范化对象：在连接影子库验证之前拒绝，不误报 readback_mismatch（Issue #210）
+  if (o.skippedHead) {
+    const rej = await checkPendingNormalization(o.skippedHead.refresher, shadows, {
+      branch: o.skippedHead.branch,
+      model: o.skippedHead.model,
+      skippedReason: o.skippedHead.skippedReason,
+      action: 'verify',
+    });
+    if (rej) throw new PendingNormalizationError(rej);
+  }
   // env 为空串与省略同义：按完整版本号分组
   const selection = o.envId ? await environmentSelection(db, shadows, o.pid, o.dialect, o.envId) : undefined;
   const outcome = await verifyOnShadows(shadows, o.pid, o.dialect, {
@@ -632,28 +760,55 @@ export interface ResolveModelRefOptions {
 }
 
 export type ResolvedModelRef =
-  | { ok: true; model: Model; label: string; version?: VersionRow; seq?: number }
+  | {
+      ok: true;
+      model: Model;
+      label: string;
+      version?: VersionRow;
+      seq?: number;
+      /** 仅 ref 解析为 head 且本次 flush 被跳过时带出跳过原因（forgotten 已直接抛 BranchForgottenError） */
+      skippedReason?: FlushSkipReason;
+    }
   | { ok: false; code: 'version_not_found'; message: string };
 
-/** 解析模型引用：支持 `'head'`、`'empty'`、`'latest'`、`'vN'` 与版本 ID（含 pitfall #17 预刷新） */
+/**
+ * 解析模型引用：支持 `'head'`、`'empty'`、`'latest'`、`'vN'` 与版本 ID（含 pitfall #17 预刷新）。
+ * flush 返回 `skipped('forgotten')` 时统一抛 BranchForgottenError（所有调用方映射为 404 / project_not_found，Issue #210）；
+ * 解析为 `'head'` 且 flush 被跳过时透出 `skippedReason`，供预览验证在连影前检查待规范化对象。
+ */
 export const resolveModelRef = async (
   db: Db,
   refresher: OpaqueRefresher,
   opts: ResolveModelRefOptions,
 ): Promise<ResolvedModelRef> => {
   const effective = opts.ref ?? opts.defaultRef ?? 'head';
+  const flushBranch = async () => {
+    const flushed = await refresher.flush(opts.branch);
+    if (flushed.kind === 'skipped' && flushed.skippedReason === 'forgotten') {
+      throw new BranchForgottenError(opts.branch);
+    }
+    return flushed;
+  };
   if (effective === 'head') {
-    const { model, seq } = await refresher.flush(opts.branch);
-    return { ok: true, model, label: 'head', seq };
+    const flushed = await flushBranch();
+    return {
+      ok: true,
+      model: flushed.model,
+      label: 'head',
+      seq: flushed.seq,
+      ...(flushed.kind === 'skipped' && flushed.skippedReason
+        ? { skippedReason: flushed.skippedReason }
+        : {}),
+    };
   }
   if (effective === 'empty') {
-    const like = opts.like ?? (await refresher.flush(opts.branch)).model;
+    const like = opts.like ?? (await flushBranch()).model;
     return { ok: true, model: emptyBase(like, opts.schemas), label: 'empty' };
   }
   if (effective === 'latest_or_empty') {
     const headVer = await findVersion(db, opts.pid, 'latest');
     if (headVer) return { ok: true, model: headVer.model, label: `v${headVer.number}`, version: headVer };
-    const like = opts.like ?? (await refresher.flush(opts.branch)).model;
+    const like = opts.like ?? (await flushBranch()).model;
     return { ok: true, model: emptyBase(like, opts.schemas), label: 'empty' };
   }
   const v = await findVersion(db, opts.pid, effective);

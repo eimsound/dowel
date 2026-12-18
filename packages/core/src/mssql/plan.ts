@@ -20,6 +20,7 @@ import { clonePlain, deepEqual } from '../json.ts';
 import { all, childrenOf, columnsOf, find, get, withModelIndex } from '../model.ts';
 import type { PlanOptions } from '../pg/capabilities.ts';
 import { PlanError, type Step } from '../plan-types.ts';
+import { parseSequenceInt, SEQUENCE_TYPE_LIMITS } from '../sequence.ts';
 import { isReservedMssqlSchema, mssqlDerivedNames } from './naming.ts';
 import { mssqlEffectiveNotNull } from './nullability.ts';
 import {
@@ -53,12 +54,6 @@ const SEQ_TYPE_SQL: Record<SequenceOptions['type'], string> = {
   bigint: 'bigint',
 };
 
-const SEQ_DEFAULT_BOUNDS: Record<SequenceOptions['type'], [string, string]> = {
-  smallint: ['-32768', '32767'],
-  integer: ['-2147483648', '2147483647'],
-  bigint: ['-9223372036854775808', '9223372036854775807'],
-};
-
 interface MssqlEffectiveSeqOpts {
   type: SequenceOptions['type'];
   increment: bigint;
@@ -70,22 +65,22 @@ interface MssqlEffectiveSeqOpts {
 }
 
 const parseSeqInt = (raw: string, label: string, seqName: string): bigint => {
-  const t = raw.trim();
-  if (!/^[+-]?\d+$/.test(t)) {
+  const parsed = parseSequenceInt(raw);
+  if (parsed === null) {
     throw new PlanError(`序列 ${seqName} 的 ${label} 必须是合法整数（收到 ${JSON.stringify(raw)}）`);
   }
-  return BigInt(t.startsWith('+') ? t.slice(1) : t);
+  return parsed;
 };
 
 const resolveMssqlSeqOpts = (o: SequenceOptions, seqName: string): MssqlEffectiveSeqOpts => {
-  const [tminRaw, tmaxRaw] = SEQ_DEFAULT_BOUNDS[o.type];
-  const asc = !o.increment.trim().startsWith('-');
+  const [typeMin, typeMax] = SEQUENCE_TYPE_LIMITS[o.type];
   const increment = parseSeqInt(o.increment, 'INCREMENT BY', seqName);
   if (increment === 0n) {
     throw new PlanError(`序列 ${seqName} 的 INCREMENT BY 不能为 0`);
   }
-  const min = o.min === null ? BigInt(tminRaw) : parseSeqInt(o.min, 'MINVALUE', seqName);
-  const max = o.max === null ? BigInt(tmaxRaw) : parseSeqInt(o.max, 'MAXVALUE', seqName);
+  const asc = increment > 0n;
+  const min = o.min === null ? typeMin : parseSeqInt(o.min, 'MINVALUE', seqName);
+  const max = o.max === null ? typeMax : parseSeqInt(o.max, 'MAXVALUE', seqName);
   const defaultStart = asc ? min : max;
   const start = o.start === null ? defaultStart : parseSeqInt(o.start, 'START WITH', seqName);
   const cache = parseSeqInt(o.cache, 'CACHE', seqName);

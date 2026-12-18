@@ -32,8 +32,14 @@ import { insertGrant } from '../grants.ts';
 import { pickProjectSlug } from '../groups.ts';
 import { splitImportedMssqlNullability } from '../mssql-nullability.ts';
 import { encrypt, SecretError, scrubSecrets } from '../secrets.ts';
-import { assertImportable, type Shadow, ShadowError, storedReport } from '../shadow.ts';
-import { prepareShadow } from '../shadows.ts';
+import {
+  assertImportable,
+  ShadowConfigChangedError,
+  ShadowError,
+  ShadowShuttingDownError,
+  storedReport,
+} from '../shadow.ts';
+import { prepareShadow, type TrackedEphemeralShadow } from '../shadows.ts';
 import { sseSender } from '../sse.ts';
 import {
   CHECK_CONNECT_TIMEOUT,
@@ -94,6 +100,8 @@ export const registerWizard = (app: Hono<Env>, ctx: AppContext) => {
         message: '导入结构需要至少一个环境：请先在向导第 2 步添加环境作为影子库',
       });
 
+    if (kind !== 'blank' && ctx.shadows.isClosed) throw new ShadowShuttingDownError();
+
     // 限速（服务端替用户去连地址）：每个环境算一次，外部导入再算一次；超限时还没有开始任何写入
     const needed =
       environments.length + (kind === 'database' || (kind === 'sql' && needsExternalShadow) ? 1 : 0);
@@ -136,6 +144,8 @@ export const registerWizard = (app: Hono<Env>, ctx: AppContext) => {
     };
     const branch = newId();
 
+    if (kind !== 'blank' && ctx.shadows.isClosed) throw new ShadowShuttingDownError();
+
     // 反向代理（nginx）默认会缓冲响应：明确关掉，进度才能一条条到达浏览器
     c.header('X-Accel-Buffering', 'no');
     return streamSSE(c, async (stream) => {
@@ -145,37 +155,50 @@ export const registerWizard = (app: Hono<Env>, ctx: AppContext) => {
       const send = sseSender<WizardEvent>(stream);
       // 本次请求新建的影子库：失败时清理（显式配置的影子库不删，那是用户的库）
       let createdShadow: { targetUrl: string; name: string } | null = null;
-      let shadow: Shadow | null = null;
+      let tracked: TrackedEphemeralShadow | null = null;
       const closeShadow = async () => {
-        const s = shadow;
-        shadow = null;
-        await s?.close();
+        const t = tracked;
+        tracked = null;
+        await t?.close();
       };
-      const cleanupShadow = async () => {
+      const cleanupShadow = async (skipDrop = false) => {
         // 先关闭本请求自己的影子库连接，再尝试删库（不带 WITH (FORCE)，避免被自身连接阻塞）
         await closeShadow();
         if (!committed && createdShadow) {
           const s = createdShadow;
           createdShadow = null;
-          await dropSameInstanceShadow(s.targetUrl, s.name, ctx.guard, b.dialect);
+          if (!skipDrop && !ctx.shadows.isClosed) {
+            await dropSameInstanceShadow(s.targetUrl, s.name, ctx.guard, b.dialect);
+          }
         }
       };
       /** 验证报告里显示的影子库（与环境页的写法一致：环境名：库名 或 SQLite :memory:） */
       let shadowLabel = '';
       /** 准备影子库时已经失败过（配置不允许 / 连不上）：后面的基线验证不再重试，直接按没有影子库处理 */
       let shadowFailure: ShadowError | null = null;
-      /** 影子库句柄：本请求里只准备一次，可空性拆分与基线验证共用 */
-      const ensureShadow = async (): Promise<Shadow> => {
-        if (shadow) return shadow;
+      /** 影子库句柄：本请求里只准备一次，纳入 Shadows 生命周期失效跟踪（不入缓存），可空性拆分 / SQL 导入 / 基线验证共用 */
+      const ensureShadow = async (): Promise<TrackedEphemeralShadow> => {
+        if (tracked) {
+          await tracked.assertValid();
+          return tracked;
+        }
         if (shadowFailure) throw shadowFailure;
+        const token = ctx.shadows.ephemeralToken();
         try {
           const prepared = await prepareShadow(source ?? null, scope, ctx.guard, b.dialect);
-          shadow = prepared.shadow;
+          const urls =
+            needsExternalShadow && source
+              ? source.shadowUrl
+                ? [source.url, source.shadowUrl]
+                : [source.url]
+              : [];
+          const t = await ctx.shadows.trackEphemeral(prepared.shadow, { urls, token });
+          tracked = t;
           shadowLabel = prepared.label;
           createdShadow = prepared.created;
-          return prepared.shadow;
+          return t;
         } catch (e) {
-          if (e instanceof ShadowError) shadowFailure = e;
+          if (e instanceof ShadowError && !(e instanceof ShadowConfigChangedError)) shadowFailure = e;
           throw e;
         }
       };
@@ -207,7 +230,7 @@ export const registerWizard = (app: Hono<Env>, ctx: AppContext) => {
             const split = await splitImportedMssqlNullability(model, async () => {
               stage = 'canonicalize';
               await send({ stage });
-              return ensureShadow();
+              return (await ensureShadow()).shadow;
             });
             model = split.model;
             nullabilityFallback = split.fallback;
@@ -216,13 +239,10 @@ export const registerWizard = (app: Hono<Env>, ctx: AppContext) => {
           stage = 'connect';
           await send({ stage });
           // 影子库：SQLite 用 :memory:；PG 等外部库优先显式 shadowUrl，否则用目标实例上的 {原库名}_dowel
-          const prepared = await prepareShadow(source ?? null, scope, ctx.guard, b.dialect);
-          shadow = prepared.shadow;
-          shadowLabel = prepared.label;
-          createdShadow = prepared.created;
+          const importedShadow = await ensureShadow();
           stage = 'read';
           await send({ stage });
-          model = await shadow.importSql(importable!);
+          model = await importedShadow.shadow.importSql(importable!);
           stage = 'canonicalize';
           await send({ stage });
         }
@@ -241,7 +261,7 @@ export const registerWizard = (app: Hono<Env>, ctx: AppContext) => {
             // 与发布、重新验证同一套闭环验证（含读回核对，ADR 0017 决定 4）；不通过或没有影子库都不阻止建项目，
             // 基线标为未验证——这是唯一“没验证就存在”的版本（模型是从数据库读出来的，不是手写的）
             baselineReport = storedReport(
-              await verifier.verifyScripts(baseline.from, model, baseline.up, [], {
+              await verifier.shadow.verifyScripts(baseline.from, model, baseline.up, [], {
                 checkDown: false,
                 scope,
                 ...(targetMysqlVersionNum !== null ? { mysqlVersionNum: targetMysqlVersionNum } : {}),
@@ -249,9 +269,15 @@ export const registerWizard = (app: Hono<Env>, ctx: AppContext) => {
               shadowLabel,
             );
           } catch (e) {
-            // 白名单拒绝（HTTPException）和密钥解密失败（SecretError）与发布一致：继续抛出，向导以 error 事件结束
-            // （已经新建的影子库走下面原来的 pre-commit 清理）
-            if (e instanceof HTTPException || e instanceof SecretError) throw e;
+            // 白名单拒绝（HTTPException）、密钥解密失败（SecretError）、影子库配置变更与服务停机与发布一致：
+            // 继续抛出，向导以 error 事件结束（绝不吞成未验证基线并继续建项目）
+            if (
+              e instanceof HTTPException ||
+              e instanceof SecretError ||
+              e instanceof ShadowConfigChangedError ||
+              e instanceof ShadowShuttingDownError
+            )
+              throw e;
             if (!(e instanceof ShadowError)) {
               console.error('新建项目向导：基线验证出错（基线标为未验证，项目照常创建）', e);
               baselineReport = {
@@ -268,6 +294,8 @@ export const registerWizard = (app: Hono<Env>, ctx: AppContext) => {
                 at: new Date().toISOString(),
               };
             }
+          } finally {
+            await closeShadow();
           }
         }
         await db.transaction(async (tx) => {
@@ -393,18 +421,22 @@ export const registerWizard = (app: Hono<Env>, ctx: AppContext) => {
           await send(doneEvent());
           return;
         }
-        // 提交之前失败：这次新建的影子库一并清理
-        await cleanupShadow();
-        // 进度事件会发给客户端：预期的错误（校验、影子库、范围、密钥）给原因，先脱敏；
+        // 提交之前失败：这次新建的影子库一并清理（服务停机或白名单/配置已变更时不再回连删库）
+        const skipDrop = e instanceof ShadowShuttingDownError || e instanceof ShadowConfigChangedError;
+        await cleanupShadow(skipDrop);
+        // 进度事件会发给客户端：预期的错误（校验、影子库、范围、密钥、停机）给原因，先脱敏；
         // 意外错误（平台库约束冲突、代码错误）只记日志，和全局 onError 一样只告诉客户端“服务器内部错误”
+        const code =
+          e instanceof ShadowConfigChangedError || e instanceof ShadowShuttingDownError ? e.code : undefined;
         const expected =
           e instanceof HTTPException ||
           e instanceof ShadowError ||
+          e instanceof ShadowShuttingDownError ||
           e instanceof ScopeError ||
           e instanceof SecretError;
         if (!expected) console.error('新建项目向导：提交之前失败', e);
         const message = expected ? e.message : '服务器内部错误';
-        await send({ stage, error: message });
+        await send({ stage, error: message, ...(code ? { code } : {}) });
       } finally {
         await closeShadow();
       }

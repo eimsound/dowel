@@ -460,6 +460,97 @@ describe('Issue #132：已验证版本必须能通过执行器读回校验（SQL
     expect(run).toMatchObject({ done: true, code: null });
   });
 
+  test('Issue #210：POST /verify 在 head flush 被跳过且仍有待规范化对象时返回 422 normalize_pending / shadow_unavailable 或 503 shutting_down（不误报 readback_mismatch），skipped(forgotten) 统一 404', async () => {
+    const { pid, branch } = await blankProject('preview verify flush skipped');
+    await edit(branch, (m) => {
+      const t = createTable(m, schemaOf(m), 'items');
+      addColumn(m, t, { name: 'id', type: 'INTEGER', notNull: true });
+      addColumn(m, t, { name: 'qty', type: 'INTEGER', default: { expr: '(1 + 1)' } });
+      addCheck(m, t, '  qty > 0  ');
+    });
+    const forProjectEngineVersions = vi.spyOn(created.shadows, 'forProjectEngineVersions');
+
+    // 1. canonicalize_failed + 待规范化对象 → 422 normalize_pending（与发布一致），不连影子库验证
+    vi.spyOn(created.refresher, 'flush').mockImplementationOnce(async (b) => {
+      const { model, seq } = await created.rooms.model(b);
+      return { kind: 'skipped', skippedReason: 'canonicalize_failed', seq, model };
+    });
+    const pendingRes = await req('POST', `/api/projects/${pid}/verify`, { from: 'empty', to: 'head' });
+    expect(pendingRes.status).toBe(422);
+    const pendingBody = (await pendingRes.json()) as PublishRejected;
+    expect(pendingBody.code).toBe('normalize_pending');
+    expect(pendingBody.pendingCount).toBe(2);
+    expect(pendingBody.pending?.map((o) => [o.kind, o.name]).sort()).toEqual([
+      ['check', expect.stringContaining('items')],
+      ['column', 'main.items.qty'],
+    ]);
+    expect(forProjectEngineVersions).not.toHaveBeenCalled();
+
+    // 2. from = 'head' 被跳过且有待规范化对象 → 同样拒绝 normalize_pending
+    const flushSpy = vi.spyOn(created.refresher, 'flush').mockImplementation(async (b) => {
+      const { model, seq } = await created.rooms.model(b);
+      return { kind: 'skipped', skippedReason: 'write_conflict', seq, model };
+    });
+    const fromHeadRes = await req('POST', `/api/projects/${pid}/verify`, { from: 'head', to: 'empty' });
+    flushSpy.mockRestore();
+    expect(fromHeadRes.status).toBe(422);
+    expect(((await fromHeadRes.json()) as PublishRejected).code).toBe('normalize_pending');
+    expect(forProjectEngineVersions).not.toHaveBeenCalled();
+
+    // 3. no_shadow + 待规范化对象 → 422 shadow_unavailable
+    vi.spyOn(created.refresher, 'flush').mockImplementationOnce(async (b) => {
+      const { model, seq } = await created.rooms.model(b);
+      return { kind: 'skipped', skippedReason: 'no_shadow', seq, model };
+    });
+    const noShadowRes = await req('POST', `/api/projects/${pid}/verify`, { from: 'empty', to: 'head' });
+    expect(noShadowRes.status).toBe(422);
+    expect(((await noShadowRes.json()) as PublishRejected).code).toBe('shadow_unavailable');
+    expect(forProjectEngineVersions).not.toHaveBeenCalled();
+
+    // 4. stopped + 待规范化对象 → 503 shutting_down
+    vi.spyOn(created.refresher, 'flush').mockImplementationOnce(async (b) => {
+      const { model, seq } = await created.rooms.model(b);
+      return { kind: 'skipped', skippedReason: 'stopped', seq, model };
+    });
+    const stoppedRes = await req('POST', `/api/projects/${pid}/verify`, { from: 'empty', to: 'head' });
+    expect(stoppedRes.status).toBe(503);
+    expect(await stoppedRes.json()).toEqual({ error: '服务正在关闭，请稍后重试', code: 'shutting_down' });
+    expect(forProjectEngineVersions).not.toHaveBeenCalled();
+
+    // 5. flush 返回 skipped('forgotten') → resolveModelRef 抛 BranchForgottenError，/migration /ddl /verify 统一 404
+    const mockForgotten = () =>
+      vi.spyOn(created.refresher, 'flush').mockImplementationOnce(async (b) => {
+        const { model, seq } = await created.rooms.model(b);
+        return { kind: 'skipped', skippedReason: 'forgotten', seq, model };
+      });
+    mockForgotten();
+    const migRes = await req('GET', `/api/projects/${pid}/migration?from=empty&to=head`);
+    expect(migRes.status).toBe(404);
+    expect(await migRes.json()).toEqual({ error: '项目不存在' });
+
+    mockForgotten();
+    const ddlRes = await req('GET', `/api/projects/${pid}/ddl?version=head`);
+    expect(ddlRes.status).toBe(404);
+    expect(await ddlRes.json()).toEqual({ error: '项目不存在' });
+
+    mockForgotten();
+    const verForgottenRes = await req('POST', `/api/projects/${pid}/verify`, { from: 'empty', to: 'head' });
+    expect(verForgottenRes.status).toBe(404);
+    expect(await verForgottenRes.json()).toEqual({ error: '项目不存在' });
+    expect(forProjectEngineVersions).not.toHaveBeenCalled();
+
+    // 6. flush 被跳过但没有待规范化对象 → 照常进入影子库验证并返回 200
+    vi.restoreAllMocks();
+    expect((await created.refresher.flush(branch)).kind).not.toBe('skipped');
+    vi.spyOn(created.refresher, 'flush').mockImplementationOnce(async (b) => {
+      const { model, seq } = await created.rooms.model(b);
+      return { kind: 'skipped', skippedReason: 'write_conflict', seq, model };
+    });
+    const cleanRes = await req('POST', `/api/projects/${pid}/verify`, { from: 'empty', to: 'head' });
+    expect(cleanRes.status).toBe(200);
+    expect(((await cleanRes.json()) as MigrationVerifyResponse).ok).toBe(true);
+  });
+
   test('首个版本不变式：坏的首个版本在发布时就被拒绝（不会出现“已验证却执行不了、又不能作废”的死局），修正后发布并执行', async () => {
     const { pid, branch, envId } = await blankProject('first version');
     await edit(branch, (m) => {

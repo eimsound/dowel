@@ -30,6 +30,7 @@ import {
 } from '../model.ts';
 import { pgAllConNs, pgPropConNs, pgRelNs } from '../naming-ns.ts';
 import { plainRefresh } from '../naming-state.ts';
+import { validateSequenceOptions } from '../sequence.ts';
 import { pgClipboard } from './clipboard.ts';
 import { columnRefs, exprReferences, renameInExpr, renameQualifiedInExpr, tokenize } from './expr.ts';
 import { joinNames, makeObjectName } from './naming.ts';
@@ -318,6 +319,9 @@ const validatePgModel = (m: Model): string[] => {
         break;
       case 'sequence':
         claim(`rel:${o.parent}`, o.name, o);
+        for (const err of validateSequenceOptions('pg', o.options)) {
+          errs.push(`sequence ${o.name}：${err.message}`);
+        }
         break;
       case 'table': {
         if (o.partitionOf) {

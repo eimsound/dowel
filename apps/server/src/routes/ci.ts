@@ -25,7 +25,6 @@ import {
   TOKEN_PATTERN,
   type VerifyRecord,
 } from '@dowel/api';
-import { type Dialect, getDialect, verifiedForEngine } from '@dowel/core';
 import type { Db } from '@dowel/engines';
 import { HistoryError, maxNumberNode, ScopeError } from '@dowel/engines';
 import { ExecutorError, type ExecutorErrorCode } from '@dowel/executor';
@@ -37,7 +36,7 @@ import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { audit } from '../audit.ts';
 import { currentUser, hashToken } from '../auth.ts';
 import { can } from '../authz.ts';
-import { type EnvRow, iso, verifiedOnOf, versionStates } from '../envs.ts';
+import { type EnvRow, iso, isVerifiedHere, verifiedOnOf, versionStates } from '../envs.ts';
 import {
   checkEnvDriftDetailed,
   classifyError,
@@ -283,20 +282,10 @@ const isVerified = (v: Pick<VersionLite, 'verifiedAt'>): boolean =>
   v.verifiedAt !== null && v.verifiedAt !== undefined;
 
 /**
- * 环境状态里的 verifiedHere（#200）：与执行前检查（executor preflight）同一条规则，CI 据此能预知 409 unverified。
- * - 先要 verified（通过过闭环验证、脚本没被人工改过）；
- * - 需要外部影子库的方言（PostgreSQL / MySQL / SQL Server）：目标库完整版本号必须在 verifiedOn 里，读不到（null）一律 false；
- * - SQLite 影子库与目标库是同一个内置库，视为恒等：等于 verified（preflight 不给 SQLite 版本 verifiedOn，不比对）。
+ * 环境状态里的 verifiedHere（#200）：与执行前检查（executor preflight）及 Web 环境状态（envs.ts isVerifiedHere）同一条规则，
+ * CI 据此能预知 409 unverified。
  */
-export const ciVerifiedHere = (
-  dialect: Dialect,
-  verified: boolean,
-  verifiedOn: readonly string[],
-  engineVersion: string | null,
-): boolean =>
-  verified &&
-  (!getDialect(dialect).capabilities.requiresExternalShadow ||
-    verifiedForEngine(dialect, verifiedOn, engineVersion));
+export const ciVerifiedHere = isVerifiedHere;
 
 const isRetired = (v: Pick<VersionLite, 'retiredAt'>): boolean =>
   v.retiredAt !== null && v.retiredAt !== undefined;

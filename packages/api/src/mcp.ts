@@ -203,6 +203,8 @@ export type McpToolErrorCode =
   | 'conflict'
   | 'invalid'
   | 'dependency'
+  /** verify_migration：验证前的规范化被跳过，仍有待规范化的对象（附带 pending / pendingCount，与发布 422 normalize_pending 一致） */
+  | 'normalize_pending'
   | 'shadow_unavailable'
   /** 影子库句柄因环境配置变更被关闭：可重试（与 HTTP 503 shadow_config_changed 一致） */
   | 'shadow_config_changed'

@@ -164,7 +164,16 @@ export const shadowSetupError = (e: unknown, step: ShadowSetupStep, ctx?: Shadow
   );
 };
 
-export const connectPg = (url: string, connectTimeout = 10, guard?: ConnectionGuard): TargetConnection => {
+const PG_CANCEL_CONNECT_TIMEOUT_SEC = 2;
+const PG_CANCEL_TIMEOUT_MS = 3_000;
+const PG_CLOSE_AFTER_CANCEL_SEC = 2;
+
+const openPg = (
+  url: string,
+  connectTimeout = 10,
+  guard?: ConnectionGuard,
+  endTimeoutSec = 5,
+): TargetConnection & { forceClose: () => Promise<void> } => {
   const sql = postgres(url, {
     max: 1,
     onnotice: () => {},
@@ -174,10 +183,13 @@ export const connectPg = (url: string, connectTimeout = 10, guard?: ConnectionGu
   });
   const raw = fromPostgres(sql);
   let checked: Promise<void> | null = null;
-  const ensure = () => {
-    if (!guard) return null;
+  let closed = false;
+  const ensure = async () => {
+    if (closed) throw new ConnectError('PostgreSQL 连接已关闭');
+    if (!guard) return;
     checked ??= guard(url);
-    return checked;
+    await checked;
+    if (closed) throw new ConnectError('PostgreSQL 连接已关闭');
   };
   const db: Db = {
     query: async <T>(q: string, params?: unknown[]) => {
@@ -189,7 +201,54 @@ export const connectPg = (url: string, connectTimeout = 10, guard?: ConnectionGu
       await raw.exec(q);
     },
   };
-  return { db, close: () => sql.end({ timeout: 5 }) };
+  return {
+    db,
+    close: () => {
+      closed = true;
+      return sql.end({ timeout: endTimeoutSec });
+    },
+    forceClose: () => {
+      closed = true;
+      return sql.end({ timeout: 0 });
+    },
+  };
+};
+
+export const connectPg = (url: string, connectTimeout = 10, guard?: ConnectionGuard): TargetConnection => {
+  const conn = openPg(url, connectTimeout, guard, 5);
+  return { db: conn.db, close: () => conn.close() };
+};
+
+/** 经短超时带外连接取消本句柄持有的 PG 后端在途查询（严格遵守 guard、错误隔离、绝不泄漏取消连接） */
+const cancelPgBackend = async (
+  url: string,
+  pid: number,
+  guard?: ConnectionGuard,
+  timeoutMs = PG_CANCEL_TIMEOUT_MS,
+): Promise<boolean> => {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  const cancelConn = openPg(url, PG_CANCEL_CONNECT_TIMEOUT_SEC, guard, 1);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  try {
+    return await Promise.race([
+      cancelConn.db.query<{ ok: boolean }>('select pg_cancel_backend($1) as ok', [pid]).then(
+        (rows) => rows[0]?.ok === true,
+        () => false,
+      ),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          void cancelConn.forceClose().catch(() => {});
+          resolve(false);
+        }, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    await (timedOut ? cancelConn.forceClose() : cancelConn.close()).catch(() => {});
+  }
 };
 
 export const shadowDbName = (db: string): string => {
@@ -427,26 +486,88 @@ export const dropPgSameInstanceShadow = async (targetUrl: string, name: string, 
   }
 };
 
+interface PgShadowConnection extends TargetConnection {
+  isClosed(): boolean;
+  setActivePid(pid: number | null): void;
+  sleep(ms: number): Promise<void>;
+}
+
 export const pgShadow = (shadowUrl: string, schemas?: string[] | null, guard?: ConnectionGuard): Shadow => {
-  // 串行、懒建连、关闭后永不重连（Issue #154，见 serialShadowConnection）
-  const session = serialShadowConnection(() => connectPg(shadowUrl, 10, guard));
+  // 串行、懒建连、关闭后永不重连（Issue #154），关闭时取消服务端在途查询并有界结束（Issue #180）
+  const session = serialShadowConnection<PgShadowConnection>(() => {
+    const inner = openPg(shadowUrl, 10, guard, PG_CLOSE_AFTER_CANCEL_SEC);
+    let connClosed = false;
+    let activePid: number | null = null;
+    const wakeWaiters = new Set<() => void>();
+    const db: Db = {
+      query: async <T>(q: string, params?: unknown[]) => {
+        if (connClosed) throw new ConnectError('PostgreSQL 连接已关闭');
+        return inner.db.query<T>(q, params);
+      },
+      exec: async (q: string) => {
+        if (connClosed) throw new ConnectError('PostgreSQL 连接已关闭');
+        await inner.db.exec(q);
+      },
+    };
+    return {
+      db,
+      isClosed: () => connClosed,
+      setActivePid: (pid) => {
+        activePid = connClosed ? null : pid;
+      },
+      sleep: (ms) =>
+        new Promise<void>((resolve) => {
+          if (connClosed) {
+            resolve();
+            return;
+          }
+          const wake = () => {
+            clearTimeout(timer);
+            wakeWaiters.delete(wake);
+            resolve();
+          };
+          const timer = setTimeout(wake, ms);
+          timer.unref?.();
+          wakeWaiters.add(wake);
+        }),
+      close: async () => {
+        connClosed = true;
+        for (const wake of [...wakeWaiters]) wake();
+        const pid = activePid;
+        activePid = null;
+        if (pid !== null) {
+          const canceled = await cancelPgBackend(shadowUrl, pid, guard);
+          await (canceled ? inner.close() : inner.forceClose()).catch(() => {});
+          return;
+        }
+        await inner.close().catch(() => {});
+      },
+    };
+  });
   const run = <T>(fn: (ops: ReturnType<typeof shadowOps>) => Promise<T>): Promise<T> =>
-    session.run(async ({ db }, discard) => {
+    session.run(async (conn, discard) => {
+      const { db } = conn;
+      let pid: number | null = null;
       try {
         await db.exec(
           `SET lock_timeout = '10s'; SET statement_timeout = '${SHADOW_STATEMENT_TIMEOUT_MS / 1000}s'`,
         );
         const deadline = Date.now() + 60_000;
-        while (
-          !(
-            await db.query<{ ok: boolean }>("select pg_try_advisory_lock(hashtext('dowel_shadow')) as ok")
-          )[0]!.ok
-        ) {
+        for (;;) {
+          if (conn.isClosed()) throw new ConnectError('PostgreSQL 连接已关闭');
+          const [row] = await db.query<{ ok: boolean; pid?: number | string }>(
+            "select pg_try_advisory_lock(hashtext('dowel_shadow')) as ok, pg_backend_pid() as pid",
+          );
+          if (row?.ok) {
+            const parsed = Number(row.pid);
+            pid = Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+            break;
+          }
           if (Date.now() > deadline)
             throw new ShadowUnavailableError(
               appendPgPoolerHint('正被其他检查占用，请稍后再试', { url: shadowUrl }),
             );
-          await new Promise((r) => setTimeout(r, 500));
+          await conn.sleep(500);
         }
       } catch (e) {
         await discard();
@@ -460,6 +581,7 @@ export const pgShadow = (shadowUrl: string, schemas?: string[] | null, guard?: C
             );
       }
       let clean = false;
+      conn.setActivePid(pid);
       try {
         if (
           !(await isMarked(db).catch((e) => Promise.reject(shadowSetupError(e, 'check', { url: shadowUrl }))))
@@ -469,12 +591,13 @@ export const pgShadow = (shadowUrl: string, schemas?: string[] | null, guard?: C
         clean = true;
         return result;
       } finally {
-        const unlocked = await db
-          .query<{ ok: boolean }>("select pg_advisory_unlock(hashtext('dowel_shadow')) as ok")
-          .then(
-            (rows) => rows[0]?.ok === true,
-            () => false,
-          );
+        conn.setActivePid(null);
+        const unlocked = conn.isClosed()
+          ? false
+          : await db.query<{ ok: boolean }>("select pg_advisory_unlock(hashtext('dowel_shadow')) as ok").then(
+              (rows) => rows[0]?.ok === true,
+              () => false,
+            );
         if (!clean || !unlocked) await discard();
       }
     });
