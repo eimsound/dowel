@@ -324,10 +324,6 @@ const validateMssqlModel = (m: Model): string[] => {
           }
           if (!o.notNull) errs.push(`列 ${o.name}：IDENTITY 列必须为 NOT NULL`);
           if (o.default) errs.push(`列 ${o.name}：IDENTITY 列不能同时设置 DEFAULT 约束`);
-          if (o.generated) errs.push(`列 ${o.name}：IDENTITY 列不能同时是计算列`);
-        }
-        if (o.generated && !o.generated.stored && o.notNull) {
-          errs.push(`列 ${o.name}：SQL Server 非 PERSISTED 计算列不能声明 NOT NULL`);
         }
         if (o.default) {
           const parentTbl = m.objects[o.parent];

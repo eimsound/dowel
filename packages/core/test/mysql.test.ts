@@ -46,6 +46,7 @@ import {
   setColumnType,
   setComment,
   setDefault,
+  setGenerated,
   setNotNull,
   setTableExt,
   splitMysqlStatements,
@@ -832,5 +833,125 @@ describe('MySQL 静态兼容性收集与 diagnoseModel', () => {
     expect(d.compatibility.errors.items[0]).toMatchObject({ minVersion: 'MySQL 9.0' });
     expect(diagnoseModel(m, [90700]).compatibility.errors.total).toBe(0);
     expect(diagnoseModel(m, []).target).toBeNull();
+  });
+});
+
+describe('MySQL 普通列 ↔ 生成列互转与单列表零列防护（Finding 1）', () => {
+  it('普通列转 STORED / VIRTUAL 生成列会先 DROP COLUMN 再 ADD COLUMN，并重建依赖约束与索引', () => {
+    const m0 = emptyModel('mysql');
+    const s = createSchema(m0, 'default');
+    const t = createTable(m0, s, 'orders');
+    const id = addColumn(m0, t, { id: 'c_id', name: 'id', type: 'int', notNull: true });
+    addColumn(m0, t, { id: 'c_price', name: 'price', type: 'int', notNull: true });
+    const total = addColumn(m0, t, { id: 'c_total', name: 'total', type: 'int', notNull: true });
+    addPrimaryKey(m0, t, [id, total]);
+    addUnique(m0, t, [total]);
+    addIndex(m0, t, [{ column: total }]);
+    addCheck(m0, t, '`total` >= 0');
+
+    // 普通列 → STORED 生成列
+    const mStored = structuredClone(m0);
+    setGenerated(mStored, total, { expr: '`price` * 2', stored: true });
+    expect(validate(mStored)).toEqual([]);
+
+    const upStored = plan(m0, mStored);
+    const dropIdx = upStored.findIndex((st) => st.sql === 'ALTER TABLE `orders` DROP COLUMN `total`');
+    const addIdx = upStored.findIndex((st) =>
+      st.sql.startsWith(
+        'ALTER TABLE `orders` ADD COLUMN `total` int GENERATED ALWAYS AS (`price` * 2) STORED NOT NULL',
+      ),
+    );
+    const dropPkIdx = upStored.findIndex((st) => st.sql === 'ALTER TABLE `orders` DROP PRIMARY KEY');
+    const addPkIdx = upStored.findIndex(
+      (st) => st.sql === 'ALTER TABLE `orders` ADD PRIMARY KEY (`id`, `total`)',
+    );
+    expect(dropPkIdx).toBeGreaterThanOrEqual(0);
+    expect(dropIdx).toBeGreaterThan(dropPkIdx);
+    expect(addIdx).toBeGreaterThan(dropIdx);
+    expect(addPkIdx).toBeGreaterThan(addIdx);
+
+    // 反向回滚 STORED 生成列 → 普通列同样先 DROP 再 ADD
+    const downStored = plan(mStored, m0);
+    const downDrop = downStored.findIndex((st) => st.sql === 'ALTER TABLE `orders` DROP COLUMN `total`');
+    const downAdd = downStored.findIndex(
+      (st) => st.sql === 'ALTER TABLE `orders` ADD COLUMN `total` int NOT NULL',
+    );
+    expect(downDrop).toBeGreaterThanOrEqual(0);
+    expect(downAdd).toBeGreaterThan(downDrop);
+
+    // 普通列 → VIRTUAL 生成列（无 PK 时）
+    const mBaseVirt = emptyModel('mysql');
+    const sv = createSchema(mBaseVirt, 'default');
+    const tv = createTable(mBaseVirt, sv, 'items');
+    const vid = addColumn(mBaseVirt, tv, { id: 'v_id', name: 'id', type: 'int', notNull: true });
+    const vCol = addColumn(mBaseVirt, tv, { id: 'v_col', name: 'val', type: 'int', notNull: true });
+    addPrimaryKey(mBaseVirt, tv, [vid]);
+    addUnique(mBaseVirt, tv, [vCol]);
+    const mVirt = structuredClone(mBaseVirt);
+    setGenerated(mVirt, vCol, { expr: '`id` + 1', stored: false });
+    const upVirt = plan(mBaseVirt, mVirt);
+    const vd = upVirt.findIndex((st) => st.sql === 'ALTER TABLE `items` DROP COLUMN `val`');
+    const va = upVirt.findIndex((st) =>
+      st.sql.startsWith(
+        'ALTER TABLE `items` ADD COLUMN `val` int GENERATED ALWAYS AS (`id` + 1) VIRTUAL NOT NULL',
+      ),
+    );
+    expect(vd).toBeGreaterThanOrEqual(0);
+    expect(va).toBeGreaterThan(vd);
+  });
+
+  it('单列表普通列 ↔ 生成列互转与链式生成列重建避免 0 列错误且按依赖顺序删建', () => {
+    // 单列表：普通列 ↔ 生成列
+    const m0 = emptyModel('mysql');
+    const s = createSchema(m0, 'default');
+    const t = createTable(m0, s, 'solo');
+    const a = addColumn(m0, t, { id: 'c_a', name: 'a', type: 'int', notNull: true });
+    const m1 = structuredClone(m0);
+    setGenerated(m1, a, { expr: '1 + 1', stored: true });
+
+    const up = plan(m0, m1);
+    const renIdx = up.findIndex((st) => st.sql.startsWith('ALTER TABLE `solo` RENAME COLUMN `a` TO `'));
+    const addIdx = up.findIndex((st) =>
+      st.sql.includes('ADD COLUMN `a` int GENERATED ALWAYS AS (1 + 1) STORED NOT NULL'),
+    );
+    const dropTmpIdx = up.findIndex((st) => st.sql.startsWith('ALTER TABLE `solo` DROP COLUMN `_dowel_tmp_'));
+    expect(renIdx).toBeGreaterThanOrEqual(0);
+    expect(addIdx).toBeGreaterThan(renIdx);
+    expect(dropTmpIdx).toBeGreaterThan(addIdx);
+
+    const down = plan(m1, m0);
+    const dRenIdx = down.findIndex((st) => st.sql.startsWith('ALTER TABLE `solo` RENAME COLUMN `a` TO `'));
+    const dAddIdx = down.findIndex((st) => st.sql === 'ALTER TABLE `solo` ADD COLUMN `a` int NOT NULL');
+    const dDropIdx = down.findIndex((st) => st.sql.startsWith('ALTER TABLE `solo` DROP COLUMN `_dowel_tmp_'));
+    expect(dRenIdx).toBeGreaterThanOrEqual(0);
+    expect(dAddIdx).toBeGreaterThan(dRenIdx);
+    expect(dDropIdx).toBeGreaterThan(dAddIdx);
+
+    // 链式生成列 g1 -> a, g2 -> g1：删时先删 g2 再删 g1，建时先建 g1 再建 g2
+    const mc0 = emptyModel('mysql');
+    const sc = createSchema(mc0, 'default');
+    const tc = createTable(mc0, sc, 'chain');
+    const ca = addColumn(mc0, tc, { id: 'ca', name: 'a', type: 'int', notNull: true });
+    const cg1 = addColumn(mc0, tc, {
+      id: 'cg1',
+      name: 'g1',
+      type: 'int',
+      generated: { expr: '`a` + 1', stored: false },
+    });
+    addColumn(mc0, tc, { id: 'cg2', name: 'g2', type: 'int', generated: { expr: '`g1` * 2', stored: true } });
+    const mc1 = structuredClone(mc0);
+    setGenerated(mc1, cg1, { expr: '`a` + 2', stored: true });
+    expect(validate(mc1)).toEqual([]);
+
+    const chainSteps = plan(mc0, mc1);
+    const dropG2 = chainSteps.findIndex((st) => st.sql === 'ALTER TABLE `chain` DROP COLUMN `g2`');
+    const dropG1 = chainSteps.findIndex((st) => st.sql === 'ALTER TABLE `chain` DROP COLUMN `g1`');
+    const addG1 = chainSteps.findIndex((st) => st.sql.includes('ADD COLUMN `g1`'));
+    const addG2 = chainSteps.findIndex((st) => st.sql.includes('ADD COLUMN `g2`'));
+    expect(dropG2).toBeGreaterThanOrEqual(0);
+    expect(dropG1).toBeGreaterThan(dropG2);
+    expect(addG1).toBeGreaterThan(dropG1);
+    expect(addG2).toBeGreaterThan(addG1);
+    expect(ca).toBe('ca');
   });
 });

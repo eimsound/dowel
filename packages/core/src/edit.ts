@@ -4,6 +4,16 @@ import { generateKeyBetween } from 'fractional-indexing';
 
 import type { IdentKind } from './dialect.ts';
 import { EditError } from './errors.ts';
+import {
+  checkColumnGeneratedTransitionError,
+  checkGeneratedCheckError,
+  checkGeneratedColumnExclusions,
+  checkGeneratedForeignKeyError,
+  checkGeneratedIndexError,
+  checkGeneratedPrimaryKeyError,
+  checkGeneratedUniqueError,
+  findGeneratedRefErrors,
+} from './generated.ts';
 import { isReservedId, newId } from './ids.ts';
 import {
   type Check,
@@ -368,6 +378,7 @@ export const setSequenceOwnedBy = (m: Model, id: string, column: string | null) 
   if (column !== null) {
     if (m.dialect !== 'pg') throw new EditError('当前方言不支持序列归属列（OWNED BY）');
     const c = get(m, column, 'column');
+    if (c.generated !== null) throw new EditError(`序列不能归属于生成列 ${c.name}`);
     const t = get(m, c.parent, 'table');
     if (t.parent !== s.parent) throw new EditError('序列与归属列必须在同一个 schema 中');
   }
@@ -1353,6 +1364,22 @@ export const addColumn = (m: Model, table: string, spec: ColumnSpec): string => 
       }
     }
   }
+  if (c.generated) {
+    const excl = checkGeneratedColumnExclusions(m.dialect, {
+      ...c,
+      default: spec.default ?? null,
+    });
+    if (excl) throw new EditError(excl);
+    const nextCols = [...cols];
+    if (spec.before) {
+      const bi = nextCols.findIndex((x) => x.id === spec.before);
+      nextCols.splice(bi >= 0 ? bi : nextCols.length, 0, c);
+    } else {
+      nextCols.push(c);
+    }
+    const refErrs = findGeneratedRefErrors(m.dialect, nextCols);
+    if (refErrs.length > 0) throw new EditError(refErrs[0]!);
+  }
   m.objects[c.id] = c;
   if (serialSeq) m.objects[serialSeq.id] = serialSeq;
   refreshDerivedNames(m, t.id);
@@ -1385,6 +1412,15 @@ export const setColumnExt = (m: Model, id: string, ext: ColumnExt | null) => {
       if (ext.mysql.autoIncrement) throw new EditError('生成列不能设为 AUTO_INCREMENT');
       if (ext.mysql.onUpdateCurrentTimestamp) {
         throw new EditError('生成列不能启用 ON UPDATE CURRENT_TIMESTAMP');
+      }
+    } else if (ext.mysql.autoIncrement) {
+      const d = getDialect('mysql');
+      const refGen = columnsOf(m, c.parent).find(
+        (other) =>
+          other.id !== c.id && other.generated !== null && d.exprReferences(other.generated.expr, c.name),
+      );
+      if (refGen) {
+        throw new EditError(`生成列 ${refGen.name} 引用了列 ${c.name}，不能设为 AUTO_INCREMENT`);
       }
     }
   }
@@ -1441,33 +1477,11 @@ export const renameColumn = (m: Model, id: string, name: string) => {
   for (const tid of affected) refreshDerivedNames(m, tid);
 };
 
-/** 删列：依赖它的约束、索引、外键、生成列、属于它的序列一并删除 */
-export const dropColumn = (m: Model, id: string) => {
+const dropColumnCascade = (m: Model, id: string, visited: Set<string>) => {
+  if (visited.has(id) || !Object.hasOwn(m.objects, id)) return;
+  visited.add(id);
   const c = get(m, id, 'column');
   const d = getDialect(m.dialect);
-  assertNotPartitionChild(m, c.parent);
-  normalizePartitionFamily(m, c.parent);
-  assertNotPartitionKeyCol(m, id, '删除');
-  if (m.dialect === 'sqlite' || m.dialect === 'mysql') {
-    const tableCols = columnsOf(m, c.parent);
-    const willDrop = new Set<string>([id]);
-    for (let changed = true; changed;) {
-      changed = false;
-      for (const col of tableCols) {
-        if (willDrop.has(col.id) || !col.generated) continue;
-        const droppedNames = [...willDrop].map((cid) => get(m, cid, 'column').name);
-        if (droppedNames.some((n) => d.exprReferences(col.generated!.expr, n))) {
-          willDrop.add(col.id);
-          changed = true;
-        }
-      }
-    }
-    if (tableCols.length - willDrop.size <= 0) {
-      throw new EditError(
-        `${m.dialect === 'mysql' ? 'MySQL' : 'SQLite'} 表至少需要保留一列，无法删除最后一列`,
-      );
-    }
-  }
   const affected = [c.parent, ...partitionDescendants(m, c.parent).map((x) => x.id)];
   for (const o of all(m, 'primaryKey')) {
     if (o.columns.includes(id)) delete m.objects[o.id];
@@ -1495,16 +1509,53 @@ export const dropColumn = (m: Model, id: string) => {
       } else if (
         o.kind === 'column' &&
         o.id !== id &&
+        !visited.has(o.id) &&
         o.parent === c.parent &&
         !!o.generated &&
         d.exprReferences(o.generated.expr, c.name)
       ) {
-        dropColumn(m, o.id);
+        dropColumnCascade(m, o.id, visited);
       }
     }
   }
   dropDependentOpaques(m, new Set([id]));
   delete m.objects[id];
+};
+
+/** 删列：依赖它的约束、索引、外键、生成列、属于它的序列一并删除 */
+export const dropColumn = (m: Model, id: string) => {
+  const c = get(m, id, 'column');
+  const d = getDialect(m.dialect);
+  assertNotPartitionChild(m, c.parent);
+  normalizePartitionFamily(m, c.parent);
+  assertNotPartitionKeyCol(m, id, '删除');
+  if (m.dialect === 'sqlite' || m.dialect === 'mysql') {
+    const tableCols = columnsOf(m, c.parent);
+    const willDrop = new Set<string>([id]);
+    for (let changed = true; changed;) {
+      changed = false;
+      for (const col of tableCols) {
+        if (willDrop.has(col.id) || !col.generated) continue;
+        const droppedNames = [...willDrop].map((cid) => get(m, cid, 'column').name);
+        if (droppedNames.some((n) => d.exprReferences(col.generated!.expr, n))) {
+          willDrop.add(col.id);
+          changed = true;
+        }
+      }
+    }
+    if (tableCols.length - willDrop.size <= 0) {
+      throw new EditError(
+        `${m.dialect === 'mysql' ? 'MySQL' : 'SQLite'} 表至少需要保留一列，无法删除最后一列`,
+      );
+    }
+    if (m.dialect === 'sqlite') {
+      const remaining = tableCols.filter((col) => !willDrop.has(col.id));
+      if (remaining.every((col) => col.generated !== null)) {
+        throw new EditError('SQLite 表至少需要保留一个非生成列，无法删除最后一个普通列');
+      }
+    }
+  }
+  dropColumnCascade(m, id, new Set<string>());
 };
 
 export const setColumnType = (m: Model, id: string, rawType: string, typeRef: string | null = null) => {
@@ -1691,72 +1742,36 @@ export const setIdentity = (m: Model, id: string, identity: { always: boolean } 
 
 export const setGenerated = (m: Model, id: string, generated: { expr: string; stored: boolean } | null) => {
   const c = get(m, id, 'column');
-  const d = getDialect(m.dialect);
   assertNotPartitionChild(m, c.parent);
   normalizePartitionFamily(m, c.parent);
+  const inPk = all(m, 'primaryKey').some((k) => k.columns.includes(id));
   if (generated === null) {
-    if (m.dialect === 'mssql' && !c.notNull && all(m, 'primaryKey').some((k) => k.columns.includes(id))) {
+    if (m.dialect === 'mssql' && !c.notNull && inPk) {
       throw new EditError('主键列必须 NOT NULL，请先显式启用非空约束再取消计算列');
     }
     c.generated = null;
     if (m.dialect === 'mssql') setMssqlInferredNotNull(c, false);
     return;
   }
-  if (!generated.expr.trim()) throw new EditError('生成列表达式不能为空');
-  if (c.default !== null) throw new EditError('生成列不能有默认值，请先清空默认值');
-  if (c.identity !== null) throw new EditError('IDENTITY 列不能设为生成列，请先取消自增（IDENTITY）');
+  const next = { expr: generated.expr, stored: generated.stored };
+  const exclErr = checkGeneratedColumnExclusions(m.dialect, { ...c, generated: next });
+  if (exclErr) throw new EditError(exclErr);
   if (m.dialect === 'pg') {
     assertNotPartitionKeyCol(m, id, '设为生成列');
   }
-  if (m.dialect === 'sqlite' && c.ext?.sqlite?.autoincrement) {
-    throw new EditError('AUTOINCREMENT 列不能设为生成列，请先取消 AUTOINCREMENT');
-  }
-  if (m.dialect === 'mysql') {
-    if (c.ext?.mysql?.autoIncrement) {
-      throw new EditError('AUTO_INCREMENT 列不能设为生成列，请先取消 AUTO_INCREMENT');
-    }
-    if (c.ext?.mysql?.onUpdateCurrentTimestamp) {
-      throw new EditError('生成列不能启用 ON UPDATE CURRENT_TIMESTAMP，请先取消该选项');
-    }
-  }
-  if (m.dialect === 'mssql') {
-    if (c.ext?.mssql?.identity) {
-      throw new EditError('IDENTITY 列不能设为计算列，请先取消 IDENTITY');
-    }
-    if (c.ext?.mssql?.sparse) {
-      throw new EditError('SPARSE 列不能设为计算列，请先取消 SPARSE');
-    }
-    if (c.ext?.mssql?.rowguidcol) {
-      throw new EditError('ROWGUIDCOL 列不能设为计算列，请先取消 ROWGUIDCOL');
-    }
-    if (!generated.stored) {
-      if (c.notNull) {
-        throw new EditError('SQL Server 非 PERSISTED 计算列不能声明 NOT NULL，请先取消非空约束');
-      }
-      if (all(m, 'primaryKey').some((k) => k.columns.includes(id))) {
-        throw new EditError('主键列不能设为非 PERSISTED 计算列');
-      }
-    }
-  }
   checkExprColumns(m, c.parent, generated.expr);
-  if (d.exprReferences(generated.expr, c.name)) {
-    throw new EditError(`生成列 ${c.name} 的表达式不能引用自身`);
-  }
-  if (m.dialect === 'mysql') {
-    for (const other of columnsOf(m, c.parent)) {
-      if (
-        other.id !== id &&
-        other.ext?.mysql?.autoIncrement &&
-        d.exprReferences(generated.expr, other.name)
-      ) {
-        throw new EditError(`生成列 ${c.name} 不能引用 AUTO_INCREMENT 列 ${other.name}`);
-      }
-    }
-  }
-  const next = { expr: generated.expr, stored: generated.stored };
+  const transErr = checkColumnGeneratedTransitionError(m, c, next);
+  if (transErr) throw new EditError(transErr);
+
   const changed = !deepEqual(c.generated, next);
   c.generated = next;
-  if (m.dialect === 'mssql' && (!next.stored || changed)) {
+  // PG：序列不能归属于生成列；转为生成列时自动解绑归属关系（保留序列，绝不静默删序列，遵循 P06）
+  if (m.dialect === 'pg') {
+    for (const s of all(m, 'sequence')) {
+      if (s.ownedBy === id) s.ownedBy = null;
+    }
+  }
+  if (m.dialect === 'mssql' && (!next.stored || (changed && !(inPk && !c.notNull)))) {
     setMssqlInferredNotNull(c, false);
   }
 };
@@ -1769,6 +1784,12 @@ export const moveColumn = (m: Model, id: string, before: string | null) => {
   const cols = columnsOf(m, c.parent).filter((x) => x.id !== id);
   let i = before ? cols.findIndex((x) => x.id === before) : -1;
   if (i < 0) i = cols.length;
+  if (m.dialect === 'mysql') {
+    const nextCols = [...cols];
+    nextCols.splice(i, 0, c);
+    const refErrs = findGeneratedRefErrors('mysql', nextCols);
+    if (refErrs.length > 0) throw new EditError(refErrs[0]!);
+  }
   c.pos = generateKeyBetween(cols[i - 1]?.pos ?? null, cols[i]?.pos ?? null);
 };
 
@@ -1800,6 +1821,8 @@ export const addPrimaryKey = (
   const t = get(m, table, 'table');
   normalizePartitionFamily(m, table);
   checkCols(m, table, columns);
+  const genPkErr = checkGeneratedPrimaryKeyError(m, columns);
+  if (genPkErr) throw new EditError(genPkErr);
   if (t.partitionBy !== null)
     assertPartitionConstraintCompat(requiredUniquePartitionKeys(m, table), 'primaryKey', columns);
   if (childrenOf(m, table, 'primaryKey').length) throw new EditError('表已有主键');
@@ -1882,6 +1905,8 @@ export const setPrimaryKey = (
   const t = get(m, table, 'table');
   normalizePartitionFamily(m, table);
   checkCols(m, table, columns);
+  const genPkErr = checkGeneratedPrimaryKeyError(m, columns);
+  if (genPkErr) throw new EditError(genPkErr);
   if (t.partitionBy !== null)
     assertPartitionConstraintCompat(requiredUniquePartitionKeys(m, table), 'primaryKey', columns);
   if (m.dialect === 'sqlite') {
@@ -1963,6 +1988,8 @@ export const addUnique = (
   const t = get(m, table, 'table');
   normalizePartitionFamily(m, table);
   checkCols(m, table, columns);
+  const genUqErr = checkGeneratedUniqueError(m, columns);
+  if (genUqErr) throw new EditError(genUqErr);
   if (t.partitionBy !== null)
     assertPartitionConstraintCompat(requiredUniquePartitionKeys(m, table), 'unique', columns);
   if (m.dialect === 'sqlite') {
@@ -1997,6 +2024,8 @@ export const addCheck = (m: Model, table: string, expr: string, id = newId(), no
   normalizePartitionFamily(m, table);
   if (noInherit && t.partitionBy !== null) throw new EditError('分区父表的 CHECK 约束不能设为 NO INHERIT');
   checkExprColumns(m, table, expr);
+  const genCkErr = checkGeneratedCheckError(m, table, expr);
+  if (genCkErr) throw new EditError(genCkErr);
   const o: Check = { ...keyBase(table, id), kind: 'check', expr, noInherit };
   m.objects[o.id] = o;
   refreshDerivedNames(m, table);
@@ -2019,6 +2048,15 @@ export const addForeignKey = (
   checkCols(m, table, columns);
   checkCols(m, refTable, refColumns);
   if (columns.length !== refColumns.length) throw new EditError('两边列数必须相同');
+  const genFkErr = checkGeneratedForeignKeyError(
+    m,
+    table,
+    columns,
+    refColumns,
+    opts.onUpdate ?? 'noAction',
+    opts.onDelete ?? 'noAction',
+  );
+  if (genFkErr) throw new EditError(genFkErr);
   const o: ForeignKey = {
     ...keyBase(table, id),
     kind: 'foreignKey',
@@ -2066,6 +2104,8 @@ export const addIndex = (
   if (opts.include?.length) checkCols(m, table, opts.include);
   for (const e of fullElements) if (e.expr) checkExprColumns(m, table, e.expr);
   if (opts.where) checkExprColumns(m, table, opts.where);
+  const genIdxErr = checkGeneratedIndexError(m, table, fullElements, opts.include ?? [], opts.where ?? null);
+  if (genIdxErr) throw new EditError(genIdxErr);
   if (opts.unique && t.partitionBy !== null) {
     assertPartitionConstraintCompat(requiredUniquePartitionKeys(m, table), 'index', [], fullElements);
   }

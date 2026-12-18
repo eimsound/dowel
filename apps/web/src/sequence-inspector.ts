@@ -182,6 +182,7 @@ export const eligibleSequenceOwnerColumns = (
 ): SequenceOwnerOption[] => {
   const out: SequenceOwnerOption[] = [];
   for (const col of all(model, 'column')) {
+    if (col.generated !== null) continue;
     const table = get(model, col.parent, 'table');
     if (table.parent !== sequence.parent) continue;
     out.push({

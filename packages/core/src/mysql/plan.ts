@@ -992,21 +992,8 @@ export const mysqlPlan = (from: Model, to: Model, opts?: MysqlPlanOptions): Step
         }
       }
 
-      // ───── P5: 删除即将重建或移除的生成列（避免挡住列改名/改类型） ─────
-      const droppedGenColIds = new Set<string>();
-      for (const t of commonTables) {
-        const ft = get(from, t.id, 'table');
-        for (const fc of columnsOf(from, t.id)) {
-          if (fc.generated && (!inTo(fc.id) || regenCols.has(fc.id))) {
-            emit(
-              'dropColumn',
-              `${ft.name}.${fc.name}`,
-              `ALTER TABLE ${mysqlIdent(ft.name)} DROP COLUMN ${mysqlIdent(fc.name)}`,
-            );
-            droppedGenColIds.add(fc.id);
-          }
-        }
-      }
+      // ───── P5: 待删/待重建列统一在 P9 按依赖与非零列安全顺序处理 ─────
+      // （生成列逆依赖先删、普通列→生成列互转同步 DROP 后 ADD、全列替换时先加首列防 ER_CANT_REMOVE_ALL_FIELDS）
 
       // ───── P6: 删除已移除的表 ─────
       const dropTableOrder = topoTables(
@@ -1103,52 +1090,40 @@ export const mysqlPlan = (from: Model, to: Model, opts?: MysqlPlanOptions): Step
 
         // 计算当前仍在表上且未删的列
         const curColName = new Map<string, string>();
-        for (const fc of fromCols) {
-          if (!droppedGenColIds.has(fc.id)) curColName.set(fc.id, fc.name);
-        }
+        for (const fc of fromCols) curColName.set(fc.id, fc.name);
         const activeColLower = () => {
           const map = new Map<string, string>();
           for (const [id, name] of curColName) map.set(name.toLowerCase(), id);
           return map;
         };
 
-        const survivingFromIds = new Set(
-          fromCols.filter((fc) => inTo(fc.id) && !droppedGenColIds.has(fc.id)).map((fc) => fc.id),
+        // 需要从物理表删除的旧列：已移除的列 + 所有需重建的列（含生成列变更、生成列↔普通列互转）
+        const toDropIds = new Set(
+          fromCols.filter((fc) => !inTo(fc.id) || regenCols.has(fc.id)).map((fc) => fc.id),
         );
-        const toDropCols = fromCols.filter((fc) => !inTo(fc.id) && !droppedGenColIds.has(fc.id));
+        const survivingFromIds = new Set(fromCols.filter((fc) => !toDropIds.has(fc.id)).map((fc) => fc.id));
+        // 删除顺序：生成列按逆依赖顺序先删（依赖其他生成列的先删），再删普通列
+        const pendingGenDrop = fromCols.filter((fc) => toDropIds.has(fc.id) && fc.generated !== null);
+        const genToDropOrdered: Column[] = [];
+        while (pendingGenDrop.length > 0) {
+          const idx = pendingGenDrop.findIndex((g) =>
+            pendingGenDrop.every(
+              (other) => other.id === g.id || !mysqlExprReferences(other.generated!.expr, g.name),
+            ),
+          );
+          genToDropOrdered.push(pendingGenDrop.splice(Math.max(idx, 0), 1)[0]!);
+        }
+        const regToDrop = fromCols.filter((fc) => toDropIds.has(fc.id) && fc.generated === null);
+        const dropQueue = [...genToDropOrdered, ...regToDrop];
+
         const addedRegularCols = toCols.filter((tc) => !inFrom(tc.id) && !tc.generated);
         const addedOrRegenGenCols = toCols.filter(
           (tc) => tc.generated && (!inFrom(tc.id) || regenCols.has(tc.id)),
         );
 
-        // 若所有旧列都要删除且有新列加入，先加第一列（避免 MySQL 拒绝删光所有列 ER_CANT_REMOVE_ALL_FIELDS）
+        // 9a. 删除已移除/待重建列（若全部旧列都要删除，先保留最后 1 列、抢先加入首个新列后再删，避免 MySQL ER_CANT_REMOVE_ALL_FIELDS）
         const addedEarly = new Set<string>();
-        if (survivingFromIds.size === 0 && toDropCols.length > 0 && addedRegularCols.length > 0) {
-          const firstNew = addedRegularCols[0]!;
-          const occupant = activeColLower().get(firstNew.name.toLowerCase());
-          if (occupant) {
-            const occName = curColName.get(occupant)!;
-            const tmp = allocTmp();
-            emit(
-              'renameColumn',
-              `${t.name}.${occName}`,
-              `ALTER TABLE ${mysqlIdent(t.name)} RENAME COLUMN ${mysqlIdent(occName)} TO ${mysqlIdent(tmp)}`,
-            );
-            curColName.set(occupant, tmp);
-          }
-          const suppressAi = Boolean(firstNew.ext?.mysql?.autoIncrement);
-          emit(
-            'addColumn',
-            `${t.name}.${firstNew.name}`,
-            `ALTER TABLE ${mysqlIdent(t.name)} ADD COLUMN ${renderMysqlColumnDef(firstNew, { suppressAutoIncrement: suppressAi })}`,
-          );
-          if (suppressAi) deferredAutoInc.push({ table: t, col: firstNew });
-          curColName.set(firstNew.id, firstNew.name);
-          addedEarly.add(firstNew.id);
-        }
-
-        // 9a. 删除已移除的普通列
-        for (const dc of toDropCols) {
+        const dropOneCol = (dc: Column) => {
           const curName = curColName.get(dc.id)!;
           emit(
             'dropColumn',
@@ -1156,10 +1131,51 @@ export const mysqlPlan = (from: Model, to: Model, opts?: MysqlPlanOptions): Step
             `ALTER TABLE ${mysqlIdent(t.name)} DROP COLUMN ${mysqlIdent(curName)}`,
           );
           curColName.delete(dc.id);
+        };
+        if (survivingFromIds.size === 0 && dropQueue.length > 0 && toCols.length > 0) {
+          for (const dc of dropQueue.slice(0, -1)) dropOneCol(dc);
+          const lastOld = dropQueue[dropQueue.length - 1]!;
+          let lastOldName = curColName.get(lastOld.id)!;
+          // 优先选首个普通列；若目标表全为生成列，则选拓扑序首列（无其他列依赖）
+          const firstNew =
+            toCols.find((tc) => !tc.generated) ??
+            toCols.find((tc) =>
+              toCols.every(
+                (other) => other.id === tc.id || !mysqlExprReferences(tc.generated!.expr, other.name),
+              ),
+            ) ??
+            toCols[0]!;
+          if (lastOldName.toLowerCase() === firstNew.name.toLowerCase()) {
+            const tmp = allocTmp();
+            emit(
+              'renameColumn',
+              `${t.name}.${lastOldName}`,
+              `ALTER TABLE ${mysqlIdent(t.name)} RENAME COLUMN ${mysqlIdent(lastOldName)} TO ${mysqlIdent(tmp)}`,
+            );
+            lastOldName = tmp;
+            curColName.set(lastOld.id, tmp);
+          }
+          const suppressAi = Boolean(!firstNew.generated && firstNew.ext?.mysql?.autoIncrement);
+          emit(
+            'addColumn',
+            `${t.name}.${firstNew.name}`,
+            `ALTER TABLE ${mysqlIdent(t.name)} ADD COLUMN ${renderMysqlColumnDef(firstNew, { suppressAutoIncrement: suppressAi })}`,
+          );
+          if (suppressAi) deferredAutoInc.push({ table: t, col: firstNew });
+          emit(
+            'dropColumn',
+            `${t.name}.${lastOldName}`,
+            `ALTER TABLE ${mysqlIdent(t.name)} DROP COLUMN ${mysqlIdent(lastOldName)}`,
+          );
+          curColName.delete(lastOld.id);
+          curColName.set(firstNew.id, firstNew.name);
+          addedEarly.add(firstNew.id);
+        } else {
+          for (const dc of dropQueue) dropOneCol(dc);
         }
 
         // 9b. 列改名（两阶段防环、防碰撞）
-        const survivingToCols = toCols.filter((tc) => curColName.has(tc.id) && !addedEarly.has(tc.id));
+        const survivingToCols = toCols.filter((tc) => survivingFromIds.has(tc.id));
         for (const tc of survivingToCols) {
           if (curColName.get(tc.id) === tc.name) continue;
           const occupant = activeColLower().get(tc.name.toLowerCase());
@@ -1209,10 +1225,10 @@ export const mysqlPlan = (from: Model, to: Model, opts?: MysqlPlanOptions): Step
           }
         }
 
-        // 9c. 修改已有普通列（完整 MODIFY COLUMN 定义；若是从生成列转回普通列，此时列已被 P5 删除，改为 ADD COLUMN）
+        // 9c. 修改已有普通列（完整 MODIFY COLUMN 定义；若是从生成列转回普通列，此时列已被 9a 删除，改为 ADD COLUMN）
         for (const tc of toCols) {
-          if (tc.generated || !inFrom(tc.id)) continue;
-          if (droppedGenColIds.has(tc.id)) {
+          if (tc.generated || !inFrom(tc.id) || addedEarly.has(tc.id)) continue;
+          if (toDropIds.has(tc.id)) {
             const suppressAi = Boolean(tc.ext?.mysql?.autoIncrement && !survivingKeyFirstCols.has(tc.id));
             emit(
               'addColumn',
@@ -1268,7 +1284,7 @@ export const mysqlPlan = (from: Model, to: Model, opts?: MysqlPlanOptions): Step
         }
 
         // 9e. 新增或重建生成列（按拓扑序，避免生成列引用另一生成列时顺序错误）
-        const pendingGen = [...addedOrRegenGenCols];
+        const pendingGen = addedOrRegenGenCols.filter((tc) => !addedEarly.has(tc.id));
         const emittedGen = new Set<string>();
         while (pendingGen.length > 0) {
           const idx = pendingGen.findIndex((g) =>

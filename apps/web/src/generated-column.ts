@@ -1,4 +1,4 @@
-import type { Column, Dialect, Model } from '@dowel/core';
+import { all, type Column, columnGeneratedConstraintState, type Dialect, type Model } from '@dowel/core';
 
 export interface GeneratedGuard {
   allowed: boolean;
@@ -14,7 +14,7 @@ export const generatedStoredLabelKey = (
 ): 'insp.generatedPersisted' | 'insp.generatedStored' =>
   dialect === 'mssql' ? 'insp.generatedPersisted' : 'insp.generatedStored';
 
-/** 普通列能否转换为生成/计算列（与 @dowel/core setGenerated 的互斥规则一一对齐） */
+/** 普通列能否转换为生成/计算列（与 @dowel/core setGenerated / generated.ts 规则一一对齐） */
 export const canEnableGeneratedColumn = (
   model: Model,
   column: Column,
@@ -23,8 +23,11 @@ export const canEnableGeneratedColumn = (
   if (column.default !== null) return block('insp.generatedBlockedDefault');
   if (column.identity !== null) return block('insp.generatedBlockedIdentity');
   if (model.dialect === 'pg' && isPartKey) return block('insp.generatedBlockedPartKey');
-  if (model.dialect === 'sqlite' && column.ext?.sqlite?.autoincrement) {
-    return block('insp.generatedBlockedAutoincrement');
+  if (model.dialect === 'sqlite') {
+    if (column.ext?.sqlite?.autoincrement) return block('insp.generatedBlockedAutoincrement');
+    if (all(model, 'primaryKey').some((pk) => pk.columns.includes(column.id))) {
+      return block('insp.generatedBlockedSqlitePk');
+    }
   }
   if (model.dialect === 'mysql') {
     if (column.ext?.mysql?.autoIncrement) return block('insp.generatedBlockedAutoincrement');
@@ -35,6 +38,10 @@ export const canEnableGeneratedColumn = (
     if (column.ext?.mssql?.sparse) return block('insp.generatedBlockedSparse');
     if (column.ext?.mssql?.rowguidcol) return block('insp.generatedBlockedRowguidcol');
   }
+  const state = columnGeneratedConstraintState(model, column);
+  if (state.isSqliteLastNonGenerated) return block('insp.generatedBlockedSqliteOnlyGenerated');
+  if (state.isReferencedByOtherGenerated) return block('insp.generatedBlockedReferencedByGenerated');
+  if (state.hasIncompatibleChildFkAction) return block('insp.generatedBlockedFkAction');
   return OK;
 };
 
@@ -50,6 +57,12 @@ export const canUseVirtualGenerated = (
   }
   if (model.dialect === 'mssql' && (column.notNull || isPk)) {
     return block('insp.generatedMssqlVirtualNotNull');
+  }
+  const state = columnGeneratedConstraintState(model, column);
+  if (isPk || state.blockedForVirtual) {
+    if (model.dialect === 'pg') return block('insp.generatedBlockedPgVirtualConstraint');
+    if (model.dialect === 'mysql') return block('insp.generatedBlockedMysqlVirtualConstraint');
+    if (model.dialect === 'mssql') return block('insp.generatedBlockedMssqlVirtualConstraint');
   }
   return OK;
 };

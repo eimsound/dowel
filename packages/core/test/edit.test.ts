@@ -248,12 +248,262 @@ describe('setGenerated（生成列 / 计算列原地编辑，#189）', () => {
     E.setGenerated(m, total, null);
     expect(E.get(m, total, 'column').ext?.mssql?.inferredNotNull).toBeUndefined();
 
-    // 仅由 inferredNotNull 满足主键的持久化计算列：不能直接切为非 PERSISTED 或取消计算列
+    // 仅由 inferredNotNull 满足主键的持久化计算列：不能直接切为非 PERSISTED 或取消计算列，
+    // 但原地修改表达式时保留 inferredNotNull 直到影子库规范化刷新，避免 validate() 提前 422
     E.setGenerated(m, total, { expr: 'price * qty', stored: true });
     E.setMssqlInferredNotNull(E.get(m, total, 'column'), true);
     E.addPrimaryKey(m, t, [total]);
     E.setNotNull(m, total, false);
     expect(() => E.setGenerated(m, total, { expr: 'price * qty', stored: false })).toThrow(/主键列/);
     expect(() => E.setGenerated(m, total, null)).toThrow(/主键列必须 NOT NULL/);
+    E.setGenerated(m, total, { expr: 'price + qty', stored: true });
+    expect(E.get(m, total, 'column').ext?.mssql?.inferredNotNull).toBe(true);
+    expect(E.validate(m)).toEqual([]);
+  });
+
+  test('PG serial 转为生成列自动解绑序列（绝不静默删序列），并禁止序列归属于生成列（Finding 2）', () => {
+    const m = E.emptyModel('pg');
+    const s = E.createSchema(m, 'public', 's1');
+    const t = E.createTable(m, s, 'orders', 't1');
+    E.addColumn(m, t, { id: 'c_a', name: 'a', type: 'integer', notNull: true });
+    const id = E.addColumn(m, t, { id: 'c_id', name: 'id', type: 'serial' });
+    const seq = E.all(m, 'sequence')[0]!;
+    expect(seq.ownedBy).toBe(id);
+
+    // 1. setDefault(null) + setGenerated 自动解绑序列（不删序列）
+    const m1 = structuredClone(m);
+    E.setDefault(m1, id, null);
+    E.setGenerated(m1, id, { expr: 'a + 1', stored: true });
+    const seq1 = E.get(m1, seq.id, 'sequence');
+    expect(seq1.ownedBy).toBeNull();
+    expect(E.validate(m1)).toEqual([]);
+
+    // 2. alterColumn 一步完成 { default: null, generated }
+    const m2 = structuredClone(m);
+    E.runMacro(m2, 'alterColumn', {
+      id,
+      default: null,
+      generated: { expr: 'a + 1', stored: true },
+    });
+    expect(E.get(m2, seq.id, 'sequence').ownedBy).toBeNull();
+    expect(E.get(m2, id, 'column').generated).toEqual({ expr: 'a + 1', stored: true });
+    expect(E.validate(m2)).toEqual([]);
+
+    // 3. 禁止 setSequenceOwnedBy 指向生成列，且 raw IR 强行写入时 validate() 报错
+    expect(() => E.setSequenceOwnedBy(m1, seq.id, id)).toThrow(/生成列/);
+    (m1.objects[seq.id] as E.Sequence).ownedBy = id;
+    expect(E.validate(m1).some((err) => err.includes('不能归属于生成列'))).toBe(true);
+  });
+
+  test('四方言拒绝循环生成列引用，且损坏 IR 上的 dropColumn 带环保护不栈溢出（Finding 3）', () => {
+    for (const dialect of ['pg', 'mysql', 'sqlite', 'mssql'] as const) {
+      const m = E.emptyModel(dialect);
+      const s = E.createSchema(
+        m,
+        dialect === 'pg' ? 'public' : dialect === 'mssql' ? 'dbo' : dialect === 'mysql' ? 'default' : 'main',
+      );
+      const t = E.createTable(m, s, 'cyc');
+      const base = E.addColumn(m, t, { id: 'c_base', name: 'base', type: 'int', notNull: true });
+      const a = E.addColumn(m, t, { id: 'c_a', name: 'a', type: 'int' });
+      const b = E.addColumn(m, t, { id: 'c_b', name: 'b', type: 'int' });
+      E.setGenerated(m, a, { expr: 'b + 1', stored: true });
+      expect(() => E.setGenerated(m, b, { expr: 'a + 1', stored: true })).toThrow(
+        /循环引用|不能引用|定义在它之前/,
+      );
+
+      // 构造损坏的原始 IR（a <-> b 互相引用）
+      const corrupted = structuredClone(m);
+      (corrupted.objects[b] as E.Column).generated = { expr: 'a + 1', stored: true };
+      expect(E.validate(corrupted).some((err) => err.includes('循环引用'))).toBe(true);
+
+      // dropColumn 不会 RangeError: Maximum call stack size exceeded
+      expect(() => E.dropColumn(corrupted, a)).not.toThrow();
+      expect(corrupted.objects[a]).toBeUndefined();
+      expect(corrupted.objects[b]).toBeUndefined();
+      expect(corrupted.objects[base]).toBeDefined();
+    }
+  });
+
+  test('四方言真实引擎生成列硬规则：SQLite / PG / MySQL / SQL Server 写入与 validate() 统一拦死（Finding 4）', () => {
+    // 1. SQLite：PK 不能含生成列；表至少保留一个非生成列；非循环链式生成列允许
+    {
+      const m = E.emptyModel('sqlite');
+      const s = E.createSchema(m, 'main');
+      const t = E.createTable(m, s, 'items');
+      const a = E.addColumn(m, t, { id: 'c_a', name: 'a', type: 'INTEGER', notNull: true });
+      const g1 = E.addColumn(m, t, {
+        id: 'c_g1',
+        name: 'g1',
+        type: 'INTEGER',
+        notNull: true,
+        generated: { expr: 'a + 1', stored: true },
+      });
+      const g2 = E.addColumn(m, t, {
+        id: 'c_g2',
+        name: 'g2',
+        type: 'INTEGER',
+        generated: { expr: 'g1 + 1', stored: false },
+      });
+      expect(E.validate(m)).toEqual([]);
+      expect(() => E.addPrimaryKey(m, t, [g1])).toThrow(/SQLite 生成列/);
+      expect(() => E.addPrimaryKey(m, t, [a, g1])).toThrow(/SQLite 生成列/);
+      E.addPrimaryKey(m, t, [a]);
+      expect(() => E.setPrimaryKey(m, t, [g1])).toThrow(/SQLite 生成列/);
+      expect(() => E.setGenerated(m, a, { expr: '1', stored: true })).toThrow(/SQLite/);
+      // 无主键时把最后一个普通列设为生成列或删掉最后一个普通列均拒绝
+      const mSolo = E.emptyModel('sqlite');
+      const sSolo = E.createSchema(mSolo, 'main');
+      const tSolo = E.createTable(mSolo, sSolo, 'solo');
+      const sa = E.addColumn(mSolo, tSolo, { id: 'sa', name: 'a', type: 'INTEGER' });
+      const sg = E.addColumn(mSolo, tSolo, {
+        id: 'sg',
+        name: 'g',
+        type: 'INTEGER',
+        generated: { expr: '1 + 1', stored: true },
+      });
+      expect(() => E.setGenerated(mSolo, sa, { expr: '2 + 2', stored: true })).toThrow(/非生成列/);
+      expect(() => E.dropColumn(mSolo, sa)).toThrow(/非生成列/);
+      (mSolo.objects[sa] as E.Column).generated = { expr: '2 + 2', stored: true };
+      expect(E.validate(mSolo).some((e) => e.includes('非生成列'))).toBe(true);
+      expect(g2).toBe('c_g2');
+      expect(sg).toBe('sg');
+    }
+
+    // 2. PostgreSQL：生成列不能引用生成列；VIRTUAL 禁 PK/UNIQUE/INDEX/FK；FK 子表生成列禁 ON UPDATE CASCADE/SET NULL/SET DEFAULT 与 ON DELETE SET NULL/SET DEFAULT
+    {
+      const m = E.emptyModel('pg');
+      const s = E.createSchema(m, 'public');
+      const p = E.createTable(m, s, 'parents');
+      const pid = E.addColumn(m, p, { id: 'p_id', name: 'id', type: 'integer', notNull: true });
+      E.addPrimaryKey(m, p, [pid]);
+
+      const t = E.createTable(m, s, 'child');
+      const a = E.addColumn(m, t, { id: 'c_a', name: 'a', type: 'integer', notNull: true });
+      const b = E.addColumn(m, t, { id: 'c_b', name: 'b', type: 'integer', notNull: true });
+      const g1 = E.addColumn(m, t, {
+        id: 'c_g1',
+        name: 'g1',
+        type: 'integer',
+        notNull: true,
+        generated: { expr: 'a + 1', stored: true },
+      });
+      // 生成列不能引用另一生成列（双向拦截）
+      expect(() =>
+        E.addColumn(m, t, { name: 'g2', type: 'integer', generated: { expr: 'g1 + 1', stored: true } }),
+      ).toThrow(/不能引用其他生成列/);
+      expect(() => E.setGenerated(m, b, { expr: 'g1 + 1', stored: true })).toThrow(/不能引用其他生成列/);
+      expect(() => E.setGenerated(m, a, { expr: 'b + 1', stored: true })).toThrow(/不能引用其他生成列/);
+
+      // VIRTUAL 禁 PK / UNIQUE / INDEX（列/表达式/INCLUDE/WHERE）/ FK
+      const gv = E.addColumn(m, t, {
+        id: 'c_gv',
+        name: 'gv',
+        type: 'integer',
+        notNull: true,
+        generated: { expr: 'b + 1', stored: false },
+      });
+      expect(() => E.addPrimaryKey(m, t, [gv])).toThrow(/VIRTUAL/);
+      expect(() => E.addUnique(m, t, [gv])).toThrow(/VIRTUAL/);
+      expect(() => E.addIndex(m, t, [{ column: gv }])).toThrow(/VIRTUAL/);
+      expect(() => E.addIndex(m, t, [{ expr: 'gv + 1' }])).toThrow(/VIRTUAL/);
+      expect(() => E.addIndex(m, t, [{ column: b }], { include: [gv] })).toThrow(/VIRTUAL/);
+      expect(() => E.addIndex(m, t, [{ column: b }], { where: 'gv > 0' })).toThrow(/VIRTUAL/);
+      expect(() => E.addForeignKey(m, t, [gv], p, [pid])).toThrow(/VIRTUAL/);
+
+      // STORED 允许 PK / UNIQUE / INDEX / FK (NO ACTION / RESTRICT / ON DELETE CASCADE)，但禁 ON UPDATE CASCADE & ON DELETE SET NULL
+      expect(() => E.addForeignKey(m, t, [g1], p, [pid], { onUpdate: 'cascade' })).toThrow(/ON UPDATE/);
+      expect(() => E.addForeignKey(m, t, [g1], p, [pid], { onUpdate: 'setNull' })).toThrow(/ON UPDATE/);
+      expect(() => E.addForeignKey(m, t, [g1], p, [pid], { onDelete: 'setNull' })).toThrow(/ON DELETE/);
+      expect(() => E.addForeignKey(m, t, [g1], p, [pid], { onDelete: 'setDefault' })).toThrow(/ON DELETE/);
+      E.addForeignKey(m, t, [g1], p, [pid], { onUpdate: 'noAction', onDelete: 'cascade' });
+      // 已有约束时不能切回 VIRTUAL
+      expect(() => E.setGenerated(m, g1, { expr: 'a + 1', stored: false })).toThrow(/VIRTUAL/);
+      expect(E.validate(m)).toEqual([]);
+    }
+
+    // 3. MySQL：VIRTUAL 禁 PK/FK；STORED 允许 PK 与 ON DELETE CASCADE，但禁子列 ON UPDATE CASCADE 与基础列级联 FK；链式引用必须先定义后引用
+    {
+      const m = E.emptyModel('mysql');
+      const s = E.createSchema(m, 'default');
+      const p = E.createTable(m, s, 'parents');
+      const pid = E.addColumn(m, p, { id: 'p_id', name: 'id', type: 'int', notNull: true });
+      E.addPrimaryKey(m, p, [pid]);
+
+      const t = E.createTable(m, s, 'child');
+      const a = E.addColumn(m, t, { id: 'c_a', name: 'a', type: 'int', notNull: true });
+      const b = E.addColumn(m, t, { id: 'c_b', name: 'b', type: 'int', notNull: true });
+      const gv = E.addColumn(m, t, {
+        id: 'c_gv',
+        name: 'gv',
+        type: 'int',
+        notNull: true,
+        generated: { expr: '`a` + 1', stored: false },
+      });
+      const gs = E.addColumn(m, t, {
+        id: 'c_gs',
+        name: 'gs',
+        type: 'int',
+        notNull: true,
+        generated: { expr: '`gv` + 1', stored: true },
+      });
+      expect(E.validate(m)).toEqual([]);
+      // MySQL 禁止向前引用后面定义的生成列（含 moveColumn 破坏顺序）
+      expect(() => E.moveColumn(m, gs, gv)).toThrow(/定义在它之前/);
+      expect(() => E.setGenerated(m, b, { expr: '`gs` + 1', stored: false })).toThrow(/定义在它之前/);
+
+      expect(() => E.addPrimaryKey(m, t, [gv])).toThrow(/VIRTUAL/);
+      expect(() => E.addForeignKey(m, t, [gv], p, [pid])).toThrow(/VIRTUAL/);
+      expect(() => E.addForeignKey(m, t, [gs], p, [pid], { onUpdate: 'cascade' })).toThrow(/ON UPDATE/);
+      expect(() => E.addForeignKey(m, t, [gs], p, [pid], { onDelete: 'setNull' })).toThrow(/ON DELETE/);
+      // 基础列 a 被 STORED 生成列 gs 间接引用 → 禁级联/置空 FK，允许 NO ACTION / RESTRICT
+      expect(() => E.addForeignKey(m, t, [a], p, [pid], { onUpdate: 'cascade' })).toThrow(/STORED/);
+      expect(() => E.addForeignKey(m, t, [a], p, [pid], { onDelete: 'cascade' })).toThrow(/STORED/);
+      E.addPrimaryKey(m, t, [gs]);
+      E.addForeignKey(m, t, [gs], p, [pid], { onUpdate: 'noAction', onDelete: 'cascade' });
+      E.addForeignKey(m, t, [a], p, [pid], { onUpdate: 'noAction', onDelete: 'restrict' });
+      expect(E.validate(m)).toEqual([]);
+    }
+
+    // 4. SQL Server：计算列不能引用计算列；非 PERSISTED 禁 PK/CHECK/FK（允许 UNIQUE/INDEX）；PERSISTED 子 FK 禁 ON UPDATE CASCADE / ON DELETE SET NULL
+    {
+      const m = E.emptyModel('mssql');
+      const s = E.createSchema(m, 'dbo');
+      const p = E.createTable(m, s, 'parents');
+      const pid = E.addColumn(m, p, { id: 'p_id', name: 'id', type: 'int', notNull: true });
+      E.addPrimaryKey(m, p, [pid]);
+
+      const t = E.createTable(m, s, 'child');
+      E.addColumn(m, t, { id: 'c_a', name: 'a', type: 'int', notNull: true });
+      const gnp = E.addColumn(m, t, {
+        id: 'c_gnp',
+        name: 'gnp',
+        type: 'int',
+        generated: { expr: '[a] + 1', stored: false },
+      });
+      const gp = E.addColumn(m, t, {
+        id: 'c_gp',
+        name: 'gp',
+        type: 'int',
+        notNull: true,
+        generated: { expr: '[a] + 2', stored: true },
+      });
+
+      expect(() =>
+        E.addColumn(m, t, { name: 'g2', type: 'int', generated: { expr: '[gp] + 1', stored: true } }),
+      ).toThrow(/不能引用其他计算列/);
+      expect(() => E.addPrimaryKey(m, t, [gnp])).toThrow(/非 PERSISTED/);
+      expect(() => E.addCheck(m, t, '[gnp] > 0')).toThrow(/非 PERSISTED/);
+      expect(() => E.addForeignKey(m, t, [gnp], p, [pid])).toThrow(/非 PERSISTED/);
+      // SQL Server 2022 实测允许在非 PERSISTED 确定性计算列上建 UNIQUE / INDEX
+      E.addUnique(m, t, [gnp]);
+      E.addIndex(m, t, [{ column: gnp }]);
+
+      expect(() => E.addForeignKey(m, t, [gp], p, [pid], { onUpdate: 'cascade' })).toThrow(/ON UPDATE/);
+      expect(() => E.addForeignKey(m, t, [gp], p, [pid], { onDelete: 'setNull' })).toThrow(/ON DELETE/);
+      E.addCheck(m, t, '[gp] > 0');
+      E.addForeignKey(m, t, [gp], p, [pid], { onUpdate: 'noAction', onDelete: 'cascade' });
+      expect(() => E.setGenerated(m, gp, { expr: '[a] + 2', stored: false })).toThrow(/非 PERSISTED/);
+      expect(E.validate(m)).toEqual([]);
+    }
   });
 });

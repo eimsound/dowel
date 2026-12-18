@@ -7,6 +7,7 @@ import {
   type Obj,
   runMutator,
   setMssqlInferredNotNull,
+  validate,
 } from '@dowel/core';
 import { describe, expect, test } from 'vitest';
 
@@ -1033,6 +1034,17 @@ describe('pendingRefreshIds：MSSQL 持久化计算列的可空性（#145）', (
     const pgToggled = structuredClone(pg);
     runMutator(pgToggled, 'setGenerated', { id: 'g', generated: { expr: '(total * 2)', stored: false } });
     expect(pendingRefreshIds(pg, pgToggled)).toEqual(['g']);
+
+    // MSSQL 主键持久化计算列仅靠 inferredNotNull 满足非空时：改 expr 保留 inferredNotNull 不破坏 validate()，且仍触发待规范化
+    const pkBase = mssqlBase();
+    setMssqlInferredNotNull(pkBase.objects.g as Column, true);
+    runMutator(pkBase, 'addPrimaryKey', { id: 'pk1', table: 't', columns: ['g'] });
+    runMutator(pkBase, 'setNotNull', { id: 'g', notNull: false });
+    const pkEdited = structuredClone(pkBase);
+    runMutator(pkEdited, 'setGenerated', { id: 'g', generated: { expr: '([code]) + 1', stored: true } });
+    expect((pkEdited.objects.g as Column).ext?.mssql?.inferredNotNull).toBe(true);
+    expect(validate(pkEdited)).toEqual([]);
+    expect(pendingRefreshIds(pkBase, pkEdited)).toEqual(['g']);
   });
 });
 

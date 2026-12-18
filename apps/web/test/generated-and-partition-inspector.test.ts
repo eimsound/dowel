@@ -1,11 +1,18 @@
 import type { Me, ProjectInfo, VersionInfo, VersionModel } from '@dowel/api';
 import {
+  addCheck,
   addColumn,
+  addForeignKey,
+  addIndex,
   addPrimaryKey,
+  addUnique,
   buildModelIndex,
   type Column,
+  createPartition,
   createSchema,
+  createSequence,
   createTable,
+  detachPartition,
   emptyModel,
   type Model,
   renameColumn,
@@ -13,6 +20,7 @@ import {
   setMssqlInferredNotNull,
   setNotNull,
   setPartitionBy,
+  type Sequence,
   type Table,
 } from '@dowel/core';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -31,6 +39,7 @@ import {
 import i18n from '../src/i18n.ts';
 import { ProjectProvider } from '../src/project.tsx';
 import { isPublishedPartitionKeyChanged, publishedPartitionKeyChange } from '../src/published-head.ts';
+import { eligibleSequenceOwnerColumns } from '../src/sequence-inspector.ts';
 import { Workspace } from '../src/workspace.ts';
 
 afterEach(async () => {
@@ -549,5 +558,169 @@ describe('已发布分区表分区键变更提前警告（#149）', () => {
     });
     expect(newTableHtml).not.toContain(i18n.t('part.guard.keyChanged'));
     expect(newTableHtml).not.toContain(i18n.t('part.guard.toggled'));
+  });
+
+  test('已发布子分区脱离后重命名分区键列（或先改名再脱离、表达式分区键）不误报，真正换键时准确警告（Finding 5）', () => {
+    // 构造已发布多级分区表：root (RANGE created_at) -> sub (LIST region)
+    const makePublished = (exprKey = false) => {
+      const m = emptyModel('pg');
+      const s = createSchema(m, 'public', 's1');
+      const root = createTable(m, s, 'events', 't_root');
+      const cCreated = addColumn(m, root, {
+        id: 'c_created',
+        name: 'created_at',
+        type: 'date',
+        notNull: true,
+      });
+      const cRegion = addColumn(m, root, { id: 'c_region', name: 'region', type: 'text', notNull: true });
+      const cOther = addColumn(m, root, { id: 'c_other', name: 'other', type: 'text', notNull: true });
+      setPartitionBy(m, root, {
+        strategy: 'range',
+        keys: [{ column: cCreated, expr: null, opclass: null, collation: null }],
+      });
+      const sub = createPartition(
+        m,
+        root,
+        'events_2026',
+        "FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')",
+        't_sub',
+      );
+      setPartitionBy(m, sub, {
+        strategy: 'list',
+        keys: exprKey
+          ? [{ column: null, expr: 'lower(region)', opclass: null, collation: null }]
+          : [{ column: cRegion, expr: null, opclass: null, collation: null }],
+      });
+      return { m, root, sub, cRegion, cOther };
+    };
+
+    // (a) 已发布子分区脱离 + 重命名其分区键列 → 不误报
+    {
+      const { m: pub, sub } = makePublished(false);
+      const cur = structuredClone(pub);
+      detachPartition(cur, sub);
+      const detRegion = Object.values(cur.objects).find(
+        (o): o is Column => o.kind === 'column' && o.parent === sub && o.name === 'region',
+      )!;
+      renameColumn(cur, detRegion.id, 'area');
+      expect(publishedPartitionKeyChange(pub, cur, cur.objects[sub] as Table)).toBeNull();
+    }
+
+    // (b) 先在根表重命名分区键列 + 再脱离已发布子分区 → 不误报
+    {
+      const { m: pub, sub, cRegion } = makePublished(false);
+      const cur = structuredClone(pub);
+      renameColumn(cur, cRegion, 'area');
+      detachPartition(cur, sub);
+      expect(publishedPartitionKeyChange(pub, cur, cur.objects[sub] as Table)).toBeNull();
+    }
+
+    // (c) 表达式分区键的已发布子分区脱离后重命名被引用的列 → 不误报
+    {
+      const { m: pub, sub } = makePublished(true);
+      const cur = structuredClone(pub);
+      detachPartition(cur, sub);
+      const detRegion = Object.values(cur.objects).find(
+        (o): o is Column => o.kind === 'column' && o.parent === sub && o.name === 'region',
+      )!;
+      renameColumn(cur, detRegion.id, 'area');
+      expect(publishedPartitionKeyChange(pub, cur, cur.objects[sub] as Table)).toBeNull();
+    }
+
+    // (d) 脱离后的已发布子分区真正把分区键换成了另一列 → 准确警告
+    {
+      const { m: pub, sub } = makePublished(false);
+      const cur = structuredClone(pub);
+      detachPartition(cur, sub);
+      const detOther = Object.values(cur.objects).find(
+        (o): o is Column => o.kind === 'column' && o.parent === sub && o.name === 'other',
+      )!;
+      setPartitionBy(cur, sub, {
+        strategy: 'list',
+        keys: [{ column: detOther.id, expr: null, opclass: null, collation: null }],
+      });
+      expect(publishedPartitionKeyChange(pub, cur, cur.objects[sub] as Table)).toBe(
+        'key_or_strategy_changed',
+      );
+      expect(isPublishedPartitionKeyChanged(pub, cur, cur.objects[sub] as Table)).toBe(true);
+    }
+  });
+
+  test('Web 生成列守卫与序列归属列候选与四方言真实引擎规则对齐（Finding 2 & 4）', () => {
+    // SQLite：PK 列禁生成列；最后 1 个非生成列禁生成列
+    const sq = emptyModel('sqlite');
+    const ss = createSchema(sq, 'main', 'ss');
+    const st = createTable(sq, ss, 't', 'ts');
+    const sa = addColumn(sq, st, { id: 'sa', name: 'a', type: 'INTEGER', notNull: true });
+    const sb = addColumn(sq, st, { id: 'sb', name: 'b', type: 'INTEGER' });
+    addPrimaryKey(sq, st, [sa]);
+    expect(canEnableGeneratedColumn(sq, sq.objects[sa] as Column, false).reasonKey).toBe(
+      'insp.generatedBlockedSqlitePk',
+    );
+    expect(canEnableGeneratedColumn(sq, sq.objects[sb] as Column, false).allowed).toBe(true);
+
+    const sq2 = emptyModel('sqlite');
+    const ss2 = createSchema(sq2, 'main', 'ss2');
+    const st2 = createTable(sq2, ss2, 't2', 'ts2');
+    const sOnly = addColumn(sq2, st2, { id: 's_only', name: 'a', type: 'INTEGER' });
+    addColumn(sq2, st2, {
+      id: 's_g',
+      name: 'g',
+      type: 'INTEGER',
+      generated: { expr: '1 + 1', stored: true },
+    });
+    expect(canEnableGeneratedColumn(sq2, sq2.objects[sOnly] as Column, false).reasonKey).toBe(
+      'insp.generatedBlockedSqliteOnlyGenerated',
+    );
+
+    // PG：被其他生成列引用的列禁生成列；UNIQUE/INDEX/FK 列禁 VIRTUAL；序列归属列排除生成列
+    const pg = emptyModel('pg');
+    const ps = createSchema(pg, 'public', 'ps');
+    const pp = createTable(pg, ps, 'p', 'tp');
+    const ppid = addColumn(pg, pp, { id: 'pp_id', name: 'id', type: 'integer', notNull: true });
+    addPrimaryKey(pg, pp, [ppid]);
+    const pt = createTable(pg, ps, 'c', 'tc');
+    const pa = addColumn(pg, pt, { id: 'pa', name: 'a', type: 'integer', notNull: true });
+    const pb = addColumn(pg, pt, { id: 'pb', name: 'b', type: 'integer', notNull: true });
+    const pgCol = addColumn(pg, pt, {
+      id: 'pg_col',
+      name: 'g',
+      type: 'integer',
+      notNull: true,
+      generated: { expr: 'a + 1', stored: true },
+    });
+    addUnique(pg, pt, [pgCol]);
+    addIndex(pg, pt, [{ column: pb }]);
+    addForeignKey(pg, pt, [pb], pp, [ppid], { onUpdate: 'cascade' });
+    const seqId = createSequence(pg, ps, 'my_seq', {}, 'seq_1');
+
+    expect(canEnableGeneratedColumn(pg, pg.objects[pa] as Column, false).reasonKey).toBe(
+      'insp.generatedBlockedReferencedByGenerated',
+    );
+    expect(canEnableGeneratedColumn(pg, pg.objects[pb] as Column, false).reasonKey).toBe(
+      'insp.generatedBlockedFkAction',
+    );
+    expect(canUseVirtualGenerated(pg, pg.objects[pgCol] as Column, false, 18).reasonKey).toBe(
+      'insp.generatedBlockedPgVirtualConstraint',
+    );
+    const ownerIds = eligibleSequenceOwnerColumns(pg, pg.objects[seqId] as Sequence).map((o) => o.id);
+    expect(ownerIds).toContain(pa);
+    expect(ownerIds).not.toContain(pgCol);
+
+    // MSSQL：带 CHECK 约束的列禁非 PERSISTED
+    const ms = emptyModel('mssql');
+    const msS = createSchema(ms, 'dbo', 'ms_s');
+    const msT = createTable(ms, msS, 't', 'ms_t');
+    addColumn(ms, msT, { id: 'ma', name: 'a', type: 'int', notNull: true });
+    const mg = addColumn(ms, msT, {
+      id: 'mg',
+      name: 'g',
+      type: 'int',
+      generated: { expr: '[a] + 1', stored: true },
+    });
+    addCheck(ms, msT, '[g] > 0');
+    expect(canUseVirtualGenerated(ms, ms.objects[mg] as Column, false, null).reasonKey).toBe(
+      'insp.generatedBlockedMssqlVirtualConstraint',
+    );
   });
 });

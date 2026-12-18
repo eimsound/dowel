@@ -12,6 +12,7 @@ export {
 export * from './diagnostics.ts';
 export * from './edit.ts';
 export * from './empty.ts';
+export * from './generated.ts';
 export * from './ids.ts';
 export * from './ir.ts';
 export * from './json.ts';

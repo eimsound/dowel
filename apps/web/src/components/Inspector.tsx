@@ -1039,6 +1039,7 @@ const TableInspector = ({
   const [genDraftExpr, setGenDraftExpr] = useState('');
   const [genDraftStored, setGenDraftStored] = useState(true);
   const [genDraftErr, setGenDraftErr] = useState<string | null>(null);
+  const genDraftBasisRef = useRef<Versions | null>(null);
   const [adding, setAdding] = useState<'check' | 'unique' | 'fk' | 'index' | null>(null);
   const [picked, setPicked] = useState<string[]>([]);
   const [indexUnique, setIndexUnique] = useState(false);
@@ -1775,6 +1776,7 @@ const TableInspector = ({
                       onCancelDraft={() => {
                         setGenDraftCol(null);
                         setGenDraftErr(null);
+                        genDraftBasisRef.current = null;
                       }}
                       onCommitDraft={() => {
                         const trimmed = genDraftExpr.trim();
@@ -1784,16 +1786,14 @@ const TableInspector = ({
                         }
                         const virtualGen = canUseVirtualGenerated(model, c, isPk, project.targetPgMajor);
                         const stored = virtualGen.allowed ? genDraftStored : true;
+                        const basis = genDraftBasisRef.current ?? ws.client.basisOf([c.id, ...tableIds]);
                         if (
-                          ws.act(
-                            'setGenerated',
-                            { id: c.id, generated: { expr: trimmed, stored } },
-                            ws.client.basisOf([c.id, ...tableIds]),
-                          )
+                          ws.act('setGenerated', { id: c.id, generated: { expr: trimmed, stored } }, basis)
                         ) {
                           setGenDraftCol(null);
                           setGenDraftExpr('');
                           setGenDraftErr(null);
+                          genDraftBasisRef.current = null;
                         }
                       }}
                     />
@@ -1820,9 +1820,13 @@ const TableInspector = ({
                             type="checkbox"
                             checked={isPk}
                             disabled={
-                              model.dialect === 'mssql' &&
                               !isPk &&
-                              (!!c.ext?.mssql?.sparse || (c.generated !== null && !c.generated.stored))
+                              ((model.dialect === 'sqlite' && c.generated !== null) ||
+                                ((model.dialect === 'pg' || model.dialect === 'mysql') &&
+                                  c.generated !== null &&
+                                  !c.generated.stored) ||
+                                (model.dialect === 'mssql' &&
+                                  (!!c.ext?.mssql?.sparse || (c.generated !== null && !c.generated.stored))))
                             }
                             onChange={(e) => setPk(c.id, e.target.checked)}
                           />
@@ -1841,6 +1845,7 @@ const TableInspector = ({
                                   disabled={!enableGen.allowed}
                                   onChange={(e) => {
                                     if (e.target.checked) {
+                                      genDraftBasisRef.current = ws.client.basisOf([c.id, ...tableIds]);
                                       setGenDraftCol(c.id);
                                       setGenDraftExpr('');
                                       setGenDraftStored(true);
