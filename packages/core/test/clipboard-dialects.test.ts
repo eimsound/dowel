@@ -685,7 +685,7 @@ describe('各方言专属特性测试', () => {
       notNull: true,
       ext: { mysql: { unsigned: true, autoIncrement: true } },
     });
-    const status = addColumn(m, articles, {
+    addColumn(m, articles, {
       name: 'status',
       type: "enum('draft','pub')",
       notNull: true,
@@ -735,7 +735,6 @@ describe('各方言专属特性测试', () => {
     runMutator(tgt, 'paste', { ops: pCi.ops });
     expect(validate(tgt)).toEqual([]);
     expect(tgt.objects[pCi.newTables[0]!]!.name).toBe('Articles_copy');
-    void status;
   });
 
   test('MSSQL: IDENTITY、显式/推导 DEFAULT 约束名后缀、CLUSTERED/NONCLUSTERED 与 items 单例限制', () => {

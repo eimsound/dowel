@@ -2165,16 +2165,14 @@ const planWithIndexes = (
       const o = to.objects[id]!;
       const c = cur.objects[id];
       if (!c) continue;
-      if (
-        !(
-          (c.kind === 'table' && Boolean(c.partitionBy) && o.kind === 'table' && Boolean(o.partitionBy)) ||
-          (c.kind === 'check' && o.kind === 'check') ||
-          (c.kind === 'index' && o.kind === 'index') ||
-          (c.kind === 'column' &&
-            o.kind === 'column' &&
-            (Boolean(c.generated) || Boolean(c.default && 'expr' in c.default)))
-        )
-      ) {
+      if (!(
+        (c.kind === 'table' && Boolean(c.partitionBy) && o.kind === 'table' && Boolean(o.partitionBy)) ||
+        (c.kind === 'check' && o.kind === 'check') ||
+        (c.kind === 'index' && o.kind === 'index') ||
+        (c.kind === 'column' &&
+          o.kind === 'column' &&
+          (Boolean(c.generated) || Boolean(c.default && 'expr' in c.default)))
+      )) {
         continue;
       }
       const tblId = o.kind === 'table' ? o.id : o.parent;

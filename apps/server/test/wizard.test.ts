@@ -1105,6 +1105,4 @@ describe.runIf(ADMIN)('新建项目向导', () => {
       await c.close();
     }
   };
-
-  void all;
 });

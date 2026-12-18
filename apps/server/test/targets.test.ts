@@ -2,7 +2,7 @@
 // 用测试 PG 实例（Testcontainers 或 DOWEL_TEST_PG，见 test/pg-container.ts），没有 Docker 时跳过。
 import type { AddressInfo } from 'node:net';
 
-import { all, plan } from '@dowel/core';
+import { all } from '@dowel/core';
 import { SyncClient, type ToClient } from '@dowel/sync';
 import { serve } from '@hono/node-server';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
@@ -278,5 +278,3 @@ describe.runIf(ADMIN)('真实 PG 实例', () => {
     expect(n!.n).toBe(0);
   });
 });
-
-void plan;

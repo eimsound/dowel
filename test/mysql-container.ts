@@ -38,5 +38,10 @@ export const startMysql = async (): Promise<{ url: string; stop: () => Promise<v
     .start();
 
   const url = `mysql://root:${encodeURIComponent(container.getRootPassword())}@${container.getHost()}:${container.getPort()}/mysql`;
-  return { url, stop: async () => void (await container.stop().catch(() => {})) };
+  return {
+    url,
+    stop: async () => {
+      await container.stop().catch(() => {});
+    },
+  };
 };

@@ -173,9 +173,8 @@ const runScale = async (
     const snapReadStats = summarizeSamples(snapTimes);
     const snapshotJsonBytes = Buffer.byteLength(JSON.stringify(lastSnap.payload), 'utf8');
     const tImp0 = performance.now();
-    const importedFromSnap = pgEngine.importSnapshot(lastSnap);
+    pgEngine.importSnapshot(lastSnap);
     const importSnapshotMs = performance.now() - tImp0;
-    void importedFromSnap;
     const slowestCatalogQuery =
       [...inst.records.filter((r) => r.phase === 'readSnapshot')].sort(
         (a, b) => b.elapsedMs - a.elapsedMs,

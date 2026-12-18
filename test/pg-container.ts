@@ -44,5 +44,10 @@ export const startPg = async (): Promise<{ url: string; stop: () => Promise<void
       'checkpoint_timeout=1h',
     ])
     .start();
-  return { url: c.getConnectionUri(), stop: async () => void (await c.stop()) };
+  return {
+    url: c.getConnectionUri(),
+    stop: async () => {
+      await c.stop();
+    },
+  };
 };

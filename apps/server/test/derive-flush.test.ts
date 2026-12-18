@@ -407,7 +407,11 @@ describe('分支在各个 await 期间被 forget（Issue #144）', () => {
   test('normalize：读回（rooms.state）期间被 forget → BranchForgottenError，基线不推进', async () => {
     const { saved, r, handle } = await setup({
       // 第 1 次读是开始时，第 2 次是写回之后的读回
-      rooms: { onState: (n) => void (n === 2 && r.forget('b')) },
+      rooms: {
+        onState: (n) => {
+          if (n === 2) r.forget('b');
+        },
+      },
     });
     await expect(r.normalize('b', handle)).rejects.toBeInstanceOf(BranchForgottenError);
     expect(saved).toHaveLength(1);
