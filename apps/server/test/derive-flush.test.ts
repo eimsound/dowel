@@ -4,12 +4,21 @@
 // - 跑满 MAX_CATCHUP_ROUNDS 仍有待规范化对象时如实报 skipped（round_limit），不论期间是否写回过；
 // - 返回的 model / seq 就是判定所针对的房间状态（调用方不必、也不该再读一次房间）。
 // 以及分支在各个 await 期间被 forget（项目删除）时 flush / normalize 都不报成功（Issue #144）。
-import { emptyModel, type Model, type Obj, runMutator } from '@dowel/core';
+import { all, emptyModel, type Model, type Obj, runMutator } from '@dowel/core';
 import { describe, expect, test, vi } from 'vitest';
 
-import { BranchForgottenError, NormalizeConflictError, OpaqueRefresher } from '../src/derive.ts';
+import { createApp } from '../src/app.ts';
+import { openPlatformDb } from '../src/db.ts';
+import {
+  BranchForgottenError,
+  DeriveBusyError,
+  NormalizeConflictError,
+  OpaqueRefresher,
+  RefresherStoppedError,
+} from '../src/derive.ts';
 import type { Rooms } from '../src/rooms.ts';
-import type { Shadow } from '../src/shadow.ts';
+import { type Shadow, ShadowConfigChangedError, ShadowError, ShadowUnavailableError } from '../src/shadow.ts';
+import { editModel, makeUser, PASSWORD } from './support.ts';
 
 const base = () => {
   const m = emptyModel();
@@ -575,5 +584,303 @@ describe('分支在各个 await 期间被 forget（Issue #144）', () => {
     const { saved, r, handle } = await setup();
     await expect(r.normalize('b', handle)).resolves.toMatchObject({ ok: true, outcome: 'normalized' });
     expect(saved).toHaveLength(2);
+  });
+});
+
+describe('活分支平台库错误契约（Issue #192：flush store_failed）', () => {
+  test('首轮 rooms.state 抛错（尚无 last）→ 原样抛出，不吞成 store_failed、不编造空模型', async () => {
+    const live: Live = { m: base(), seq: 0 };
+    const { store } = memStore();
+    const rooms = ctlRooms(live, {
+      reject: 0,
+      onState: () => {
+        throw new Error('pg connection refused');
+      },
+    });
+    const r = new OpaqueRefresher(rooms, async () => canonicalShadow(), {
+      ...store,
+      existing: async (ids) => new Set(ids),
+    });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await expect(r.flush('b')).rejects.toThrow('pg connection refused');
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test('第 2 轮 rooms.state 抛错（已有首轮有效 last）→ 记告警并返回 skipped(store_failed, last)', async () => {
+    const live: Live = { m: base(), seq: 3 };
+    const { store } = memStore();
+    const rooms = ctlRooms(live, {
+      reject: 1,
+      onState: (n) => {
+        // 第 1 次：round 1 读状态；第 2 次：round 1 写回后读回（被拒）；第 3 次：round 2 开头读状态失败
+        if (n === 3) throw new Error('pg connection reset');
+      },
+    });
+    const r = new OpaqueRefresher(rooms, async () => canonicalShadow(), {
+      ...store,
+      existing: async (ids) => new Set(ids),
+    });
+    await r.reset('b', live.m);
+    runMutator(live.m, 'addCheck', { id: 'k', table: 't', expr: 'total > 0' });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const out = await r.flush('b');
+      expect(out).toMatchObject({ kind: 'skipped', skippedReason: 'store_failed', seq: 3 });
+      expect(out.model).toEqual(live.m);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls[0]?.[0]).toContain('读取房间状态失败');
+      expect(warn.mock.calls[0]?.[1]).toBe('pg connection reset');
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test('第 2 轮 rooms.state 抛错（首轮写回已接受、并发新编辑触发第 2 轮）→ 返回首轮写回后的 last 与 store_failed', async () => {
+    const live: Live = { m: base(), seq: 0 };
+    const { store } = memStore();
+    const rooms = ctlRooms(live, {
+      reject: 0,
+      onAccept: (l) => {
+        runMutator(l.m, 'addCheck', { id: 'k2', table: 't', expr: 'total < 100' });
+        l.seq++;
+      },
+      onState: (n) => {
+        if (n === 3) throw new Error('pg read timeout');
+      },
+    });
+    const r = new OpaqueRefresher(rooms, async () => canonicalShadow(), {
+      ...store,
+      existing: async (ids) => new Set(ids),
+    });
+    await r.reset('b', live.m);
+    runMutator(live.m, 'addCheck', { id: 'k', table: 't', expr: 'total > 0' });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const out = await r.flush('b');
+      expect(out).toMatchObject({ kind: 'skipped', skippedReason: 'store_failed', seq: 2 });
+      expect(exprOf(out.model, 'k')).toBe('(total > 0::integer)');
+      expect(exprOf(out.model, 'k2')).toBe('total < 100');
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls[0]?.[0]).toContain('读取房间状态失败');
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test('loadGood（store.load）在活分支抛错 → 记告警并返回 skipped(store_failed, last)；分支已删时仍返回 skipped(forgotten)', async () => {
+    const live: Live = { m: base(), seq: 4 };
+    runMutator(live.m, 'addCheck', { id: 'k', table: 't', expr: 'total > 0' });
+    let alive = true;
+    const flakyStore = {
+      load: async () => {
+        throw new Error('pg pool exhausted');
+      },
+      save: async () => {},
+      existing: async (ids: string[]) => (alive ? new Set(ids) : new Set<string>()),
+    };
+    const r = new OpaqueRefresher(ctlRooms(live, { reject: 0 }), async () => canonicalShadow(), flakyStore);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const outLive = await r.flush('b');
+      expect(outLive).toMatchObject({ kind: 'skipped', skippedReason: 'store_failed', seq: 4 });
+      expect(outLive.model).toEqual(live.m);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls[0]?.[0]).toContain('读取规范化基线失败');
+      expect(warn.mock.calls[0]?.[1]).toBe('pg pool exhausted');
+
+      alive = false;
+      warn.mockClear();
+      const outGone = await r.flush('b');
+      expect(outGone).toMatchObject({ kind: 'skipped', skippedReason: 'forgotten', seq: 4 });
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test('shadowOf 平台库查询抛错（活分支）→ 记告警并返回 skipped(store_failed, last)；分支已删时仍返回 skipped(forgotten)', async () => {
+    const live: Live = { m: base(), seq: 7 };
+    runMutator(live.m, 'addCheck', { id: 'k', table: 't', expr: 'total > 0' });
+    let alive = true;
+    const { store } = memStore();
+    const r = new OpaqueRefresher(
+      ctlRooms(live, { reject: 0 }),
+      async () => {
+        throw new Error('select project_id from branches failed');
+      },
+      {
+        ...store,
+        existing: async (ids) => (alive ? new Set(ids) : new Set<string>()),
+      },
+    );
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const outLive = await r.flush('b');
+      expect(outLive).toMatchObject({ kind: 'skipped', skippedReason: 'store_failed', seq: 7 });
+      expect(outLive.model).toEqual(live.m);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls[0]?.[0]).toContain('解析影子库失败');
+      expect(warn.mock.calls[0]?.[1]).toBe('select project_id from branches failed');
+
+      alive = false;
+      warn.mockClear();
+      const outGone = await r.flush('b');
+      expect(outGone).toMatchObject({ kind: 'skipped', skippedReason: 'forgotten', seq: 7 });
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test('shadowOf 抛出预期错误（ShadowError / BranchForgottenError / RefresherStoppedError / DeriveBusyError）绝不被吞成 store_failed', async () => {
+    const live: Live = { m: base(), seq: 2 };
+    runMutator(live.m, 'addCheck', { id: 'k', table: 't', expr: 'total > 0' });
+    const { store } = memStore();
+    let errToThrow: Error = new ShadowUnavailableError('connect timeout');
+    let alive = true;
+    const r = new OpaqueRefresher(
+      ctlRooms(live, { reject: 0 }),
+      async () => {
+        throw errToThrow;
+      },
+      {
+        ...store,
+        existing: async (ids) => (alive ? new Set(ids) : new Set<string>()),
+      },
+    );
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      // 非 preConnect ShadowError（含 ShadowConfigChangedError）→ shadow_unavailable，无告警
+      await expect(r.flush('b')).resolves.toMatchObject({
+        kind: 'skipped',
+        skippedReason: 'shadow_unavailable',
+        seq: 2,
+      });
+      errToThrow = new ShadowConfigChangedError();
+      await expect(r.flush('b')).resolves.toMatchObject({
+        kind: 'skipped',
+        skippedReason: 'shadow_unavailable',
+        seq: 2,
+      });
+      // preConnect ShadowError → no_shadow，无告警
+      errToThrow = new ShadowError('项目还没有配置环境', { preConnect: true });
+      await expect(r.flush('b')).resolves.toMatchObject({
+        kind: 'skipped',
+        skippedReason: 'no_shadow',
+        seq: 2,
+      });
+      // BranchForgottenError → forgotten，无告警
+      errToThrow = new BranchForgottenError('b');
+      await expect(r.flush('b')).resolves.toMatchObject({
+        kind: 'skipped',
+        skippedReason: 'forgotten',
+        seq: 2,
+      });
+      // RefresherStoppedError → stopped，无告警
+      errToThrow = new RefresherStoppedError();
+      await expect(r.flush('b')).resolves.toMatchObject({
+        kind: 'skipped',
+        skippedReason: 'stopped',
+        seq: 2,
+      });
+      // DeriveBusyError → 原样抛出（不被吞成 store_failed），无告警
+      errToThrow = new DeriveBusyError('b');
+      await expect(r.flush('b')).rejects.toBeInstanceOf(DeriveBusyError);
+      // 并发删除导致 ShadowConfigChangedError → 仍走 gone() 判 forgotten
+      alive = false;
+      errToThrow = new ShadowConfigChangedError();
+      await expect(r.flush('b')).resolves.toMatchObject({
+        kind: 'skipped',
+        skippedReason: 'forgotten',
+        seq: 2,
+      });
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test('app.ts shadowOf 集成：branches / environments 平台库查询抛错 → store_failed，连库 ShadowError → shadow_unavailable', async () => {
+    process.env.DOWEL_SECRET ??= 'derive-flush-test-secret-0123456789';
+    const db = await openPlatformDb(':memory:');
+    const created = createApp(db);
+    try {
+      await makeUser(db, 'admin', { name: '管理员', role: 'admin' });
+      const login = await created.app.request('/api/auth/login', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ username: 'admin', password: PASSWORD }),
+      });
+      const cookie = (login.headers.get('set-cookie') ?? '').split(';')[0]!;
+      const grp = await created.app.request('/api/groups', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie },
+        body: JSON.stringify({ slug: 'g-shadow-err', name: 'g' }),
+      });
+      const gid = ((await grp.json()) as { id: string }).id;
+      const proj = await created.app.request('/api/projects', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie },
+        body: JSON.stringify({ name: 'p', slug: 'p', groupId: gid, dialect: 'pg' }),
+      });
+      const pid = ((await proj.json()) as { id: string }).id;
+      const [b] = await db.query<{ id: string }>('select id from branches where project_id = $1', [pid]);
+      const branchId = b!.id;
+      await editModel(created.rooms, db, pid, (m) => {
+        const schema = all(m, 'schema')[0]!.id;
+        runMutator(m, 'createTable', { id: 't', schema, name: 'orders' });
+        runMutator(m, 'addColumn', { table: 't', column: { id: 'c', name: 'total', type: 'integer' } });
+        runMutator(m, 'addCheck', { id: 'k', table: 't', expr: 'total > 0' });
+      });
+
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const origQuery = db.query.bind(db);
+      let failSql: string | null = null;
+      db.query = (async (sql: string, params?: unknown[]) => {
+        if (failSql && sql.includes(failSql)) throw new Error(`db boom: ${failSql}`);
+        return origQuery(sql, params);
+      }) as typeof db.query;
+
+      try {
+        // 1. shadowOf 查 branches(project_id) 抛平台库错 → skipped(store_failed) + 告警
+        failSql = 'select project_id from branches where id = $1';
+        const out1 = await created.refresher.flush(branchId);
+        expect(out1).toMatchObject({ kind: 'skipped', skippedReason: 'store_failed' });
+        expect(exprOf(out1.model, 'k')).toBe('total > 0');
+        expect(warn).toHaveBeenCalledTimes(1);
+
+        // 2. shadows.forProjectTarget 查 environments 抛平台库错 → skipped(store_failed) + 告警
+        warn.mockClear();
+        failSql = 'from environments where project_id = $1';
+        const out2 = await created.refresher.flush(branchId);
+        expect(out2).toMatchObject({ kind: 'skipped', skippedReason: 'store_failed' });
+        expect(warn).toHaveBeenCalledTimes(1);
+
+        // 3. shadows.forProjectTarget 抛非 preConnect ShadowError → skipped(shadow_unavailable)，不打告警
+        warn.mockClear();
+        failSql = null;
+        created.shadows.forProjectTarget = async () => {
+          throw new ShadowUnavailableError('connection refused');
+        };
+        const out3 = await created.refresher.flush(branchId);
+        expect(out3).toMatchObject({ kind: 'skipped', skippedReason: 'shadow_unavailable' });
+        expect(warn).not.toHaveBeenCalled();
+      } finally {
+        db.query = origQuery;
+        warn.mockRestore();
+      }
+    } finally {
+      created.refresher.stop();
+      await created.refresher.drain();
+      created.rooms.close();
+      await created.rooms.flush();
+      await created.shadows.close();
+      await created.bus.close();
+      await db.close();
+    }
   });
 });

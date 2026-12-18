@@ -120,7 +120,10 @@ export const createApp = (db: PlatformDb, options: AppOptions = {}) => {
         if (e instanceof ProjectGoneError) return 'forgotten';
         // 尚未尝试连库就已知项目没有可用影子库（无环境）：直接报 no_shadow，避免每次 flush 多查一次 branches
         if (e instanceof ShadowError && e.preConnect) return 'no_shadow';
-        return null;
+        // 白名单拒绝 / 密钥解密失败按无可用影子库跳过；连库失败（ShadowError）与平台库查询失败继续抛出，
+        // 交由 OpaqueRefresher.flush() 区分 shadow_unavailable（经 gone() 复核）/ store_failed
+        if (e instanceof HTTPException || e instanceof SecretError) return null;
+        throw e;
       }
     },
     {
