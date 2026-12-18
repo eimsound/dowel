@@ -1,7 +1,7 @@
 // Issue #182：attach / takeover / wizard 创建的临时私有影子库句柄必须响应环境配置变更、
 // SSRF 白名单收紧（forgetAll）与服务停机（Shadows.close），且绝不进入复用缓存 this.cache。
 import type { TargetInfo, VerifyReport, WizardEvent } from '@dowel/api';
-import { createSchema, emptyModel, newId } from '@dowel/core';
+import { createSchema, createTable, emptyModel, newId } from '@dowel/core';
 import type { Db, HistoryVersionRow } from '@dowel/engines';
 import { stepsChecksum } from '@dowel/engines';
 import type { TargetState } from '@dowel/executor';
@@ -396,6 +396,70 @@ describe('Shadows 临时私有句柄生命周期跟踪与 forgetAll（Issue #182
     expect(raw3.close).toHaveBeenCalledTimes(1);
     expect(shadows.ephemeralSize).toBe(0);
   });
+
+  test('forgetAll() 在本机慢关句柄仍未结束时立即广播 shadows.forget，待本地关闭结束后返回', async () => {
+    let releaseClose!: () => void;
+    const closeGate = new Promise<void>((resolve) => {
+      releaseClose = resolve;
+    });
+    const slowClose = vi.fn(async () => {
+      await closeGate;
+    });
+    const slowShadow: Shadow = {
+      importSql: vi.fn(async () => emptyPgModel()),
+      verify: vi.fn(async () => passingReport()),
+      verifyScripts: vi.fn(async () => passingReport()),
+      canonicalize: vi.fn(async () => []),
+      close: slowClose,
+    };
+
+    const tracked = await shadows.trackEphemeral(slowShadow, { urls: [URL_1] });
+    expect(shadows.ephemeralSize).toBe(1);
+
+    let forgetDone = false;
+    const forgetPromise = shadows.forgetAll().then(() => {
+      forgetDone = true;
+    });
+
+    // 让出微任务队列：publish 必须立即触发，绝不被慢关句柄阻塞
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(slowClose).toHaveBeenCalledTimes(1);
+    expect(shadows.ephemeralSize).toBe(0);
+    expect(fb.published).toContainEqual({ t: 'shadows.forget', all: true });
+    expect(forgetDone).toBe(false);
+    expect(await settle(tracked.shadow.verifyScripts(emptyPgModel(), emptyPgModel(), [], []))).toBeInstanceOf(
+      ShadowConfigChangedError,
+    );
+
+    releaseClose();
+    await forgetPromise;
+    expect(forgetDone).toBe(true);
+  });
+
+  test('assertValid 遇到非 404 平台库查询错误时记录告警并按配置变更中止', async () => {
+    const raw = makeMockShadow();
+    const env1 = await shadows.env(PID, E1);
+    const tracked = await shadows.trackEphemeral(raw.shadow, {
+      envId: E1,
+      projectId: PID,
+      envSnapshot: env1,
+      urls: [URL_1],
+    });
+
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const querySpy = vi.spyOn(db, 'query').mockRejectedValueOnce(new Error('platform db connection lost'));
+    try {
+      const err = await settle(tracked.assertValid());
+      expect(err).toBeInstanceOf(ShadowConfigChangedError);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(raw.close).toHaveBeenCalledTimes(1);
+    } finally {
+      querySpy.mockRestore();
+      warnSpy.mockRestore();
+    }
+  });
 });
 
 // ───── 2. HTTP 路由回归测试（attach / takeover / wizard） ─────
@@ -415,6 +479,7 @@ describe('HTTP 路由临时私有影子库失效回归（attach / takeover / wiz
   let shadowClosedCount: number;
   let dropShadowCalls: number;
   let onVerifyStep: ((stepIndex: number) => Promise<void> | void) | null;
+  let verifyStepFailsAt: number | null;
   let onImportSql: (() => Promise<void> | void) | null;
   let prepareCreatesShadow: boolean;
 
@@ -507,6 +572,13 @@ describe('HTTP 路由临时私有影子库失效回归（attach / takeover / wiz
             const idx = executedVerifyCount++;
             await onVerifyStep?.(idx);
             if (closed) throw new ShadowConfigChangedError();
+            if (verifyStepFailsAt === idx) {
+              return {
+                ...passingReport(),
+                ok: false,
+                error: { step: null, message: 'simulated verify failure' },
+              };
+            }
             return passingReport();
           },
           canonicalize: async () => [],
@@ -537,6 +609,7 @@ describe('HTTP 路由临时私有影子库失效回归（attach / takeover / wiz
     shadowClosedCount = 0;
     dropShadowCalls = 0;
     onVerifyStep = null;
+    verifyStepFailsAt = null;
     onImportSql = null;
     prepareCreatesShadow = false;
 
@@ -717,6 +790,182 @@ describe('HTTP 路由临时私有影子库失效回归（attach / takeover / wiz
     expect(executedVerifyCount).toBe(1);
     expect(shadowClosedCount).toBe(1);
     expect(created.shadows.ephemeralSize).toBe(0);
+  });
+
+  const makeBranchDirty = async () => {
+    const [br] = await db.query<{ id: string }>('select id from branches where project_id = $1 limit 1', [
+      pid,
+    ]);
+    const dirty = emptyModel('pg');
+    const pubId = createSchema(dirty, 'public');
+    createTable(dirty, pubId, 'local_unsaved');
+    await created.rooms.replace(br!.id, 'admin', dirty, 'dirtyTest');
+    return br!.id;
+  };
+
+  test('attach 验证后发生 409 且借用环境仍有效时正常调用 dropSameInstanceShadow；验证后 flush 期间借用环境改为生产禁同实例则绝不调用 dropSameInstanceShadow', async () => {
+    await makeBranchDirty();
+    prepareCreatesShadow = true;
+
+    // 对照：借用环境未变更，409 working_dirty_confirm 清理路径正常调用 dropSameInstanceShadow
+    const okClean = await call('POST', `/api/projects/${pid}/environments/attach`, attachBody());
+    expect(okClean.status).toBe(409);
+    expect(okClean.data.code).toBe('working_dirty_confirm');
+    expect(executedVerifyCount).toBe(3);
+    expect(dropShadowCalls).toBe(1);
+
+    // 回归：验证已结束、finally 已释放临时跟踪，随后 flush 阶段把借用环境 E1 改为 production=true, allowSameInstance=false
+    executedVerifyCount = 0;
+    shadowClosedCount = 0;
+    dropShadowCalls = 0;
+    const origFlush = created.refresher.flush.bind(created.refresher);
+    const flushSpy = vi.spyOn(created.refresher, 'flush').mockImplementation(async (branchId) => {
+      const patch = await call('PATCH', `/api/projects/${pid}/environments/${existingEnvId}`, {
+        production: true,
+        allowSameInstance: false,
+      });
+      expect(patch.status).toBe(200);
+      return origFlush(branchId);
+    });
+    try {
+      const res = await call('POST', `/api/projects/${pid}/environments/attach`, attachBody());
+      expect(res.status).toBe(409);
+      expect(res.data.code).toBe('working_dirty_confirm');
+      expect(executedVerifyCount).toBe(3);
+      expect(shadowClosedCount).toBe(1);
+      expect(dropShadowCalls).toBe(0);
+      expect(created.shadows.ephemeralSize).toBe(0);
+    } finally {
+      flushSpy.mockRestore();
+    }
+  });
+
+  test('attach 最后一步验证中途跨副本静默修改 DB 把借用环境改为生产禁同实例：无论是 TakeoverRejected 还是后续 409 都绝不调用 dropSameInstanceShadow', async () => {
+    await makeBranchDirty();
+    prepareCreatesShadow = true;
+
+    // 场景 A：最后一步（stepIndex=2）静默改 DB 后验证成功，随后命中的 409 working_dirty_confirm 清理前复核跳过删库
+    onVerifyStep = async (stepIndex) => {
+      if (stepIndex === 2) {
+        await db.query(
+          'update environments set production = true, allow_same_instance = false where id = $1',
+          [existingEnvId],
+        );
+      }
+    };
+    const res409 = await call('POST', `/api/projects/${pid}/environments/attach`, attachBody());
+    expect(res409.status).toBe(409);
+    expect(res409.data.code).toBe('working_dirty_confirm');
+    expect(executedVerifyCount).toBe(3);
+    expect(shadowClosedCount).toBe(1);
+    expect(dropShadowCalls).toBe(0);
+    expect(created.shadows.ephemeralSize).toBe(0);
+
+    // 恢复借用环境为非生产
+    await db.query('update environments set production = false, allow_same_instance = false where id = $1', [
+      existingEnvId,
+    ]);
+    executedVerifyCount = 0;
+    shadowClosedCount = 0;
+    dropShadowCalls = 0;
+
+    // 场景 B：最后一步（stepIndex=2）静默改 DB 且该步验证失败（TakeoverRejected 422），清理前复核同样跳过删库
+    verifyStepFailsAt = 2;
+    const res422 = await call('POST', `/api/projects/${pid}/environments/attach`, attachBody());
+    expect(res422.status).toBe(422);
+    expect(executedVerifyCount).toBe(3);
+    expect(shadowClosedCount).toBe(1);
+    expect(dropShadowCalls).toBe(0);
+    expect(created.shadows.ephemeralSize).toBe(0);
+  });
+
+  test('PATCH /api/admin/settings 传入未变化的 connectionAllowlist（如仅改实例名）不失效缓存与临时句柄，也不广播 shadows.forget', async () => {
+    const publishSpy = vi.spyOn(created.bus, 'publish');
+    try {
+      // 1. 预热一个缓存句柄 + 一个临时私有句柄
+      await created.shadows.forProject(pid, existingEnvId);
+      expect(created.shadows.has(existingEnvId)).toBe(true);
+      expect(created.shadows.size).toBe(1);
+
+      const env1 = await created.shadows.env(pid, existingEnvId);
+      const ephClose = vi.fn(async () => {});
+      const tracked = await created.shadows.trackEphemeral(
+        {
+          importSql: async () => emptyPgModel(),
+          verify: async () => passingReport(),
+          verifyScripts: async () => passingReport(),
+          canonicalize: async () => [],
+          close: ephClose,
+        },
+        { envId: existingEnvId, projectId: pid, envSnapshot: env1, urls: [ENV_URL_EXISTING] },
+      );
+      expect(created.shadows.ephemeralSize).toBe(1);
+
+      // 2. 前端保存实例名时一并发送未变的空 connectionAllowlist：绝不失效、绝不广播
+      const noopEmpty = await call('PATCH', '/api/admin/settings', {
+        name: 'Renamed Dowel',
+        connectionAllowlist: [],
+      });
+      expect(noopEmpty.status).toBe(200);
+      expect(created.shadows.has(existingEnvId)).toBe(true);
+      expect(created.shadows.size).toBe(1);
+      expect(created.shadows.ephemeralSize).toBe(1);
+      expect(shadowClosedCount).toBe(0);
+      expect(ephClose).not.toHaveBeenCalled();
+      await tracked.assertValid();
+      expect(
+        publishSpy.mock.calls.filter(([ev]) => (ev as { t?: string }).t === 'shadows.forget'),
+      ).toHaveLength(0);
+
+      // 3. 真正修改 connectionAllowlist：缓存与临时句柄均立即失效并广播 shadows.forget(all: true)
+      const changed = await call('PATCH', '/api/admin/settings', {
+        connectionAllowlist: ['127.0.0.1', 'Example.COM'],
+      });
+      expect(changed.status).toBe(200);
+      expect(created.shadows.size).toBe(0);
+      expect(created.shadows.ephemeralSize).toBe(0);
+      expect(shadowClosedCount).toBe(1);
+      expect(ephClose).toHaveBeenCalledTimes(1);
+      expect(await settle(tracked.assertValid())).toBeInstanceOf(ShadowConfigChangedError);
+      expect(publishSpy.mock.calls.filter(([ev]) => (ev as { t?: string }).t === 'shadows.forget')).toEqual([
+        [{ t: 'shadows.forget', all: true }],
+      ]);
+
+      // 4. 重建缓存与临时句柄后，用语义等价（大小写/空白/顺序/重复不同）的 allowlist 再保存：同样不失效、不广播
+      publishSpy.mockClear();
+      shadowClosedCount = 0;
+      await created.shadows.forProject(pid, existingEnvId);
+      const ephClose2 = vi.fn(async () => {});
+      const tracked2 = await created.shadows.trackEphemeral(
+        {
+          importSql: async () => emptyPgModel(),
+          verify: async () => passingReport(),
+          verifyScripts: async () => passingReport(),
+          canonicalize: async () => [],
+          close: ephClose2,
+        },
+        { envId: existingEnvId, projectId: pid, envSnapshot: env1, urls: [ENV_URL_EXISTING] },
+      );
+
+      const noopEquivalent = await call('PATCH', '/api/admin/settings', {
+        name: 'Renamed Again',
+        connectionAllowlist: [' example.com ', '127.0.0.1', 'EXAMPLE.COM'],
+      });
+      expect(noopEquivalent.status).toBe(200);
+      expect(created.shadows.has(existingEnvId)).toBe(true);
+      expect(created.shadows.size).toBe(1);
+      expect(created.shadows.ephemeralSize).toBe(1);
+      expect(shadowClosedCount).toBe(0);
+      expect(ephClose2).not.toHaveBeenCalled();
+      await tracked2.assertValid();
+      expect(
+        publishSpy.mock.calls.filter(([ev]) => (ev as { t?: string }).t === 'shadows.forget'),
+      ).toHaveLength(0);
+
+      await tracked2.close();
+    } finally {
+      publishSpy.mockRestore();
+    }
   });
 
   const takeoverBody = () => ({

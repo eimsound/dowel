@@ -311,7 +311,7 @@ export class Shadows {
   }
 
   /**
-   * 选影前的缓存核对与过期淘汰（Issue #154）：`readValidatedEnv` 与 `forgetLocal` 都会 await，
+   * 选影前的缓存核对与过期淘汰（Issue #154）：`readValidatedEnv` 与 `evictCachedLocal` 都会 await，
    * 期间配置可能已被修改或有其他请求按新配置建好缓存条目。只要失效代际推进或缓存条目指纹不同，
    * 必须先重读最新配置再决定谁过期——且仅关闭重读之前就已经观察到的那个缓存条目（`stale === hit`），
    * 若重读期间条目已被并发替换或失效代际推进则回到循环开头重新核对。
@@ -713,7 +713,13 @@ export class Shadows {
         let latest: Env;
         try {
           latest = await this.env(entry.projectId, entry.envId);
-        } catch {
+        } catch (e) {
+          if (!(e instanceof HTTPException && e.status === 404)) {
+            console.warn(
+              `复核临时影子库环境配置失败，按配置变更中止（project=${entry.projectId}, env=${entry.envId}）`,
+              e instanceof Error ? scrubSecrets(e.message) : e,
+            );
+          }
           return failConfig();
         }
         const mid = abortError();
@@ -746,7 +752,11 @@ export class Shadows {
               'select schemas from projects where id = $1',
               [entry.projectId],
             );
-          } catch {
+          } catch (e) {
+            console.warn(
+              `复核临时影子库项目配置失败，按配置变更中止（project=${entry.projectId}）`,
+              e instanceof Error ? scrubSecrets(e.message) : e,
+            );
             return failConfig();
           }
           if (!row) return failConfig();
@@ -841,10 +851,15 @@ export class Shadows {
     await this.publish({ t: 'shadows.forget', envIds: [eid] });
   }
 
-  /** 关闭并移除全部影子库缓存与跟踪中的临时句柄（如实例 SSRF 白名单变更），并广播给其他副本 */
+  /** 关闭并移除全部影子库缓存与跟踪中的临时句柄（如实例 SSRF 白名单变更），先广播给其他副本再等待本机关闭完成 */
   async forgetAll() {
-    await this.clearLocal('config');
-    await this.publish({ t: 'shadows.forget', all: true });
+    // clearLocal 同步推进代际、清空缓存并标记全部临时句柄失效；先广播让其他副本立刻止血，不被慢关句柄阻塞
+    const closing = this.clearLocal('config');
+    try {
+      await this.publish({ t: 'shadows.forget', all: true });
+    } finally {
+      await closing;
+    }
   }
 
   /** 测试和排查用：这个环境是否还缓存着影子库连接 */

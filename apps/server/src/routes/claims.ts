@@ -273,7 +273,12 @@ export const registerClaims = (app: Hono<Env>, ctx: AppContext) => {
     //    2) 若产生了新的活跃链头，检查当前工作副本是否有未发布修改；有且未确认 → 409 working_dirty_confirm，已确认但 seq 变了 → 409 working_changed
     let verifiedReports = new Map<string, StoredVerifyReport>();
     let tracked: TrackedEphemeralShadow | null = null;
-    let createdShadow: { targetUrl: string; name: string; borrowedEnvId: string | null } | null = null;
+    let createdShadow: {
+      targetUrl: string;
+      name: string;
+      borrowedEnvId: string | null;
+      assertValid: () => Promise<void>;
+    } | null = null;
     let committed = false;
     let expectedWorkingSeq: number | undefined;
 
@@ -289,6 +294,15 @@ export const registerClaims = (app: Hono<Env>, ctx: AppContext) => {
         const s = createdShadow;
         createdShadow = null;
         if (!skipDrop && !ctx.shadows.isClosed) {
+          // 借用已有环境建出的同实例影子库：验证结束后的 flush / 409 / 事务失败阶段环境可能已改为生产禁同实例、被删或白名单收紧，
+          // 删库前必须复核配置与白名单，一旦失效绝不再回连该实例（Issue #182）
+          if (s.borrowedEnvId !== null) {
+            try {
+              await s.assertValid();
+            } catch {
+              return;
+            }
+          }
           await dropSameInstanceShadow(s.targetUrl, s.name, ctx.guard, a.dialect);
         }
       }
@@ -339,7 +353,11 @@ export const registerClaims = (app: Hono<Env>, ctx: AppContext) => {
           const prepared = await pickShadowWithLimit(c, ctx, candidates, scope, a.dialect, a.pid, a.schemas);
           tracked = prepared.tracked;
           createdShadow = prepared.created
-            ? { ...prepared.created, borrowedEnvId: prepared.borrowedEnvId }
+            ? {
+                ...prepared.created,
+                borrowedEnvId: prepared.borrowedEnvId,
+                assertValid: () => prepared.tracked.assertValid(),
+              }
             : null;
           verifiedReports = await verifyVersionChain({
             shadow: prepared.shadow,
