@@ -1,10 +1,21 @@
 // PG 表达式词法分析与列/限定名引用改写。
 import type { Token } from '../plan-types.ts';
-import { ident } from './quote.ts';
+import { ident, literal } from './quote.ts';
 
 export type { Token };
 
-/** 简单的 PG 表达式词法分析：识别字符串、带引号标识符、普通标识符，其余字符原样保留 */
+const isIdent = (t: Token | undefined): t is Token => !!t && t.kind !== 'other';
+const isPunct = (t: Token | undefined, ch: string): boolean => t?.kind === 'other' && t.text === ch;
+// PG 4.1.3 合法运算符字符集合（单个运算符 token 由连续的此类字符构成）
+const OP_CHAR_RE = /^[+\-*/<>=~!@#%^&|`?]$/;
+const isOpChar = (t: Token | undefined): t is Token =>
+  t?.kind === 'other' && t.text.length === 1 && OP_CHAR_RE.test(t.text);
+
+/** 判断 token 是否为空白或 SQL 注释（`-- ...` 或嵌套 `/* ... *\/`） */
+export const isTrivia = (t: Token): boolean =>
+  t.kind === 'other' && (/^\s+$/.test(t.text) || t.text.startsWith('--') || t.text.startsWith('/*'));
+
+/** 简单的 PG 表达式词法分析：识别字符串、美元引号字符串、注释（行注释与嵌套块注释）、带引号标识符、普通标识符，其余字符原样保留 */
 export const tokenize = (s: string): Token[] => {
   const out: Token[] = [];
   let i = 0;
@@ -15,7 +26,7 @@ export const tokenize = (s: string): Token[] => {
       if (ch !== "'") i++;
       i++;
       while (i < s.length) {
-        if (s[i] === '\\' && ch !== "'") i += 2;
+        if (s[i] === '\\' && ch !== "'") i = Math.min(s.length, i + 2);
         else if (s[i] === "'" && s[i + 1] === "'") i += 2;
         else if (s[i] === "'") {
           i++;
@@ -37,7 +48,25 @@ export const tokenize = (s: string): Token[] => {
           break;
         } else i++;
       }
-      out.push({ text: s.slice(start + 1, i - 1).replaceAll('""', '"'), kind: 'qident', start, end: i });
+      const endInner = i > start + 1 && s[i - 1] === '"' ? i - 1 : i;
+      out.push({ text: s.slice(start + 1, endInner).replaceAll('""', '"'), kind: 'qident', start, end: i });
+    } else if (ch === '-' && s[i + 1] === '-') {
+      i += 2;
+      while (i < s.length && s[i] !== '\n' && s[i] !== '\r') i++;
+      out.push({ text: s.slice(start, i), kind: 'other', start, end: i });
+    } else if (ch === '/' && s[i + 1] === '*') {
+      let depth = 1;
+      i += 2;
+      while (i < s.length && depth > 0) {
+        if (s[i] === '/' && s[i + 1] === '*') {
+          depth++;
+          i += 2;
+        } else if (s[i] === '*' && s[i + 1] === '/') {
+          depth--;
+          i += 2;
+        } else i++;
+      }
+      out.push({ text: s.slice(start, i), kind: 'other', start, end: i });
     } else if (/[A-Za-z_\u0080-\uFFFD]/.test(ch)) {
       while (i < s.length && /[A-Za-z0-9_$\u0080-\uFFFD]/.test(s[i]!)) i++;
       out.push({ text: s.slice(start, i).toLowerCase(), kind: 'ident', start, end: i });
@@ -50,23 +79,22 @@ export const tokenize = (s: string): Token[] => {
 };
 
 /**
- * 表达式里作为列引用出现的名字。跳过：函数名（后面跟括号）、类型名（`::` 之后的整个限定名，如 `::public."user"`）、
+ * 表达式里作为列引用出现的名字。跳过：注释、函数名（后面跟括号）、类型名（`::` 之后的整个限定名，如 `::public."user"`）、
  * 限定名中前面的部分（`t.col` 的 `t`）。
  */
 export const columnRefs = (expr: string): Token[] => {
-  const sig = tokenize(expr).filter((x) => !/^\s$/.test(x.text));
+  const sig = tokenize(expr).filter((x) => !isTrivia(x));
   const out: Token[] = [];
   for (let i = 0; i < sig.length; i++) {
     const x = sig[i]!;
-    if (x.text === ':' && sig[i + 1]?.text === ':') {
+    if (isPunct(x, ':') && isPunct(sig[i + 1], ':') && x.end === sig[i + 1]!.start) {
       // 跳过类型名：ident ( . ident )*
       i += 2;
-      while (sig[i + 1]?.text === '.' && sig[i + 2] && sig[i + 2]!.kind !== 'other') i += 2;
+      while (isPunct(sig[i + 1], '.') && isIdent(sig[i + 2])) i += 2;
       continue;
     }
     if (x.kind === 'other') continue;
-    const next = sig[i + 1]?.text;
-    if (next === '(' || next === '.') continue;
+    if (isPunct(sig[i + 1], '(') || isPunct(sig[i + 1], '.')) continue;
     out.push(x);
   }
   return out;
@@ -75,40 +103,168 @@ export const columnRefs = (expr: string): Token[] => {
 export const exprReferences = (expr: string, name: string): boolean =>
   columnRefs(expr).some((x) => x.text === name);
 
-/** 改写表达式里的限定名 `schema.name`（类型改名、schema 改名时用） */
-export const renameQualifiedInExpr = (
+interface IdentQualifiedRef {
+  kind: 'ident';
+  schema: Token;
+  name: Token;
+}
+
+interface RegclassQualifiedRef {
+  kind: 'regclass';
+  token: Token;
+  inner: string;
+  innerSchema: Token;
+}
+
+interface OperatorSchemaRef {
+  kind: 'operatorSchema';
+  schema: Token;
+}
+
+type FoundQualifiedRef = IdentQualifiedRef | RegclassQualifiedRef | OperatorSchemaRef;
+
+const isClosedIdent = (s: string, t: Token | undefined): t is Token => {
+  if (!isIdent(t)) return false;
+  if (t.kind === 'ident') return true;
+  return t.end - t.start >= 2 && s[t.end - 1] === '"';
+};
+
+/** 检查 sig[j...] 是否是 `regclass` 或 `pg_catalog.regclass`（后不跟 `.` 或 `[`），返回结束索引（含）或 -1 */
+const matchRegclassTypeEnd = (sig: readonly Token[], j: number): number => {
+  const t0 = sig[j];
+  if (!isIdent(t0)) return -1;
+  let end = -1;
+  if (t0.text === 'regclass' && !isPunct(sig[j + 1], '.')) {
+    end = j;
+  } else if (
+    t0.text === 'pg_catalog' &&
+    isPunct(sig[j + 1], '.') &&
+    isIdent(sig[j + 2]) &&
+    sig[j + 2]!.text === 'regclass' &&
+    !isPunct(sig[j + 3], '.')
+  ) {
+    end = j + 2;
+  }
+  if (end < 0 || isPunct(sig[end + 1], '[')) return -1;
+  return end;
+};
+
+/** 判断 sig[k]（单引号字符串字面量）是否显式强转为 `regclass`（`'...'::[pg_catalog.]regclass` 或 `CAST('...' AS [pg_catalog.]regclass)`） */
+const isRegclassCastAt = (sig: readonly Token[], k: number): boolean => {
+  if (
+    isPunct(sig[k + 1], ':') &&
+    isPunct(sig[k + 2], ':') &&
+    sig[k + 1]!.end === sig[k + 2]!.start &&
+    matchRegclassTypeEnd(sig, k + 3) >= 0
+  ) {
+    return true;
+  }
+  if (
+    sig[k - 2]?.kind === 'ident' &&
+    sig[k - 2]!.text === 'cast' &&
+    !isPunct(sig[k - 3], '.') &&
+    isPunct(sig[k - 1], '(') &&
+    sig[k + 1]?.kind === 'ident' &&
+    sig[k + 1]!.text === 'as'
+  ) {
+    const end = matchRegclassTypeEnd(sig, k + 2);
+    if (end >= 0 && isPunct(sig[end + 1], ')')) return true;
+  }
+  return false;
+};
+
+/** 解析单引号 `::regclass` 字面量内部的 `schema.name`（仅用于 schema 改名；`regclass` 引用关系而非枚举类型） */
+const parseRegclassLiteral = (expr: string, token: Token): RegclassQualifiedRef | null => {
+  if (
+    token.kind !== 'other' ||
+    token.text.length < 2 ||
+    !token.text.startsWith("'") ||
+    !token.text.endsWith("'")
+  ) {
+    return null;
+  }
+  let inner = '';
+  let i = token.start + 1;
+  const end = token.end - 1;
+  while (i < end) {
+    if (expr[i] === "'") {
+      if (i + 1 >= end || expr[i + 1] !== "'") return null;
+      inner += "'";
+      i += 2;
+    } else {
+      inner += expr[i]!;
+      i++;
+    }
+  }
+
+  const innerSig = tokenize(inner).filter((t) => !isTrivia(t));
+  if (innerSig.length !== 3) return null;
+  const innerSchema = innerSig[0]!;
+  const dot = innerSig[1]!;
+  const innerName = innerSig[2]!;
+  if (!isClosedIdent(inner, innerSchema) || !isPunct(dot, '.') || !isClosedIdent(inner, innerName)) {
+    return null;
+  }
+  return {
+    kind: 'regclass',
+    token,
+    inner,
+    innerSchema,
+  };
+};
+
+/** 匹配 `OPERATOR ( schema . <op> )`（允许各 token 间存在空白与注释；运算符字符须紧邻），返回 schema 引用与 `)` 索引 */
+const matchOperatorSchemaAt = (
   expr: string,
-  schema: string,
-  name: string | null,
-  to: { schema: string; name: string | null },
-): string => {
-  const t = tokenize(expr);
-  let out = expr;
-  const match = (x: Token | undefined, n: string) =>
-    !!x && ((x.kind === 'ident' && x.text === n) || (x.kind === 'qident' && x.text === n));
-  for (let i = t.length - 1; i >= 0; i--) {
-    if (!match(t[i], schema) || t[i + 1]?.text !== '.') continue;
-    if (name === null) {
-      out = out.slice(0, t[i]!.start) + ident(to.schema) + out.slice(t[i]!.end);
-    } else if (match(t[i + 2], name)) {
-      out = `${out.slice(0, t[i]!.start)}${ident(to.schema)}.${ident(to.name!)}${out.slice(t[i + 2]!.end)}`;
+  sig: readonly Token[],
+  i: number,
+): { ref: OperatorSchemaRef; endIndex: number } | null => {
+  const kw = sig[i];
+  if (kw?.kind !== 'ident' || kw.text !== 'operator' || isPunct(sig[i - 1], '.')) return null;
+  if (!isPunct(sig[i + 1], '(')) return null;
+  const schema = sig[i + 2];
+  if (!isClosedIdent(expr, schema) || !isPunct(sig[i + 3], '.')) return null;
+  let j = i + 4;
+  if (!isOpChar(sig[j])) return null;
+  while (isOpChar(sig[j + 1]) && sig[j]!.end === sig[j + 1]!.start) j++;
+  if (!isPunct(sig[j + 1], ')')) return null;
+  return { ref: { kind: 'operatorSchema', schema }, endIndex: j + 1 };
+};
+
+const findQualifiedRefs = (expr: string): FoundQualifiedRef[] => {
+  const sig = tokenize(expr).filter((t) => !isTrivia(t));
+  const out: FoundQualifiedRef[] = [];
+  for (let i = 0; i < sig.length; i++) {
+    const a = sig[i]!;
+    if (a.kind === 'other') {
+      if (a.text.startsWith("'") && isRegclassCastAt(sig, i)) {
+        const ref = parseRegclassLiteral(expr, a);
+        if (ref) out.push(ref);
+      }
+      continue;
+    }
+    const opMatch = matchOperatorSchemaAt(expr, sig, i);
+    if (opMatch) {
+      out.push(opMatch.ref);
+      i = opMatch.endIndex;
+      continue;
+    }
+    if (isPunct(sig[i - 1], '.')) continue; // 已是限定名的后半段（如 (rec).a.b 里的 a.b）
+    const dot = sig[i + 1];
+    const b = sig[i + 2];
+    if (isPunct(dot, '.') && isIdent(b)) {
+      out.push({ kind: 'ident', schema: a, name: b });
+      i += 2;
     }
   }
   return out;
 };
 
-/** 表达式里出现的两段限定名 `a.b`（`a`、`b` 是普通或带引号的标识符），按出现顺序 */
-export const qualifiedRefs = (expr: string): { schema: Token; name: Token }[] => {
-  const t = tokenize(expr);
-  const out: { schema: Token; name: Token }[] = [];
-  for (let i = 0; i + 2 < t.length; i++) {
-    const a = t[i]!;
-    const b = t[i + 2]!;
-    if (t[i - 1]?.text === '.') continue; // 已是限定名的后半段（如 (rec).a.b 里的 a.b）
-    if (a.kind !== 'other' && t[i + 1]!.text === '.' && b.kind !== 'other') out.push({ schema: a, name: b });
-  }
-  return out;
-};
+/** 表达式里出现的两段标识符限定名 `a.b`（`a`、`b` 是普通或带引号的标识符；不含 `::regclass` 与 `OPERATOR(schema.op)`），按出现顺序 */
+export const qualifiedRefs = (expr: string): { schema: Token; name: Token }[] =>
+  findQualifiedRefs(expr)
+    .filter((ref): ref is IdentQualifiedRef => ref.kind === 'ident')
+    .map(({ schema, name }) => ({ schema, name }));
 
 /** 同时改名用的映射：schema 旧名 → 新名；(schema 旧名, 类型旧名) → 新的限定名 */
 export interface QualifiedRemap {
@@ -119,7 +275,8 @@ export interface QualifiedRemap {
 /**
  * 按映射**一趟**改写表达式里的限定名：每处引用只按旧名查一次表、直接换成新名，
  * 不会被后面的改名再改一次，所以两个名字对调、多个名字轮换都正确（相当于两阶段占位改名）。
- * `schema.类型` 命中类型映射时整体替换；否则只要 schema 改了名就替换 schema 部分（其他对象如函数跟着 schema 走）。
+ * `schema.类型` 命中类型映射时整体替换；否则只要 schema 改了名就替换 schema 部分
+ * （其他对象如函数、`::regclass` 字面量、`OPERATOR(schema.op)` 仅跟着 schema 改名走，不应用类型映射）。
  */
 export const remapQualifiedInExpr = (expr: string, remap: QualifiedRemap): string => {
   if (remap.schemas.size === 0 && remap.types.size === 0) return expr;
@@ -128,31 +285,66 @@ export const remapQualifiedInExpr = (expr: string, remap: QualifiedRemap): strin
   const keys = [...remap.schemas.keys(), ...remap.types.keys()];
   const mentions = (k: string) => {
     const l = k.toLowerCase();
-    return lower.includes(l) || lower.includes(l.replaceAll('"', '""'));
+    if (lower.includes(l)) return true;
+    const dq = l.replaceAll('"', '""');
+    if (dq !== l && lower.includes(dq)) return true;
+    const sq = l.replaceAll("'", "''");
+    if (sq !== l && lower.includes(sq)) return true;
+    const both = dq.replaceAll("'", "''");
+    return both !== dq && both !== sq && lower.includes(both);
   };
   if (!keys.some(mentions)) return expr;
+
   let out = '';
   let last = 0;
-  const t = tokenize(expr);
-  for (let i = 0; i + 2 < t.length; i++) {
-    const a = t[i]!;
-    const b = t[i + 2]!;
-    if (a.kind === 'other' || t[i + 1]!.text !== '.' || b.kind === 'other') continue;
-    if (t[i - 1]?.text === '.') continue; // 已是限定名的后半段，不是 schema
-    const ty = remap.types.get(a.text)?.get(b.text);
-    if (ty) {
-      out += `${expr.slice(last, a.start)}${ident(ty.schema)}.${ident(ty.name)}`;
-      last = b.end;
-      i += 2;
-      continue;
-    }
-    const sch = remap.schemas.get(a.text);
-    if (sch !== undefined) {
-      out += `${expr.slice(last, a.start)}${ident(sch)}`;
-      last = a.end;
+  for (const ref of findQualifiedRefs(expr)) {
+    if (ref.kind === 'ident') {
+      const ty = remap.types.get(ref.schema.text)?.get(ref.name.text);
+      if (ty) {
+        out +=
+          expr.slice(last, ref.schema.start) +
+          ident(ty.schema) +
+          expr.slice(ref.schema.end, ref.name.start) +
+          ident(ty.name);
+        last = ref.name.end;
+        continue;
+      }
+      const sch = remap.schemas.get(ref.schema.text);
+      if (sch === undefined) continue;
+      out += expr.slice(last, ref.schema.start) + ident(sch);
+      last = ref.schema.end;
+    } else if (ref.kind === 'operatorSchema') {
+      const sch = remap.schemas.get(ref.schema.text);
+      if (sch === undefined) continue;
+      out += expr.slice(last, ref.schema.start) + ident(sch);
+      last = ref.schema.end;
+    } else {
+      // `::regclass` 引用关系（表/序列/索引），绝不是枚举类型：只响应 schema 改名，跳过 remap.types
+      const sch = remap.schemas.get(ref.innerSchema.text);
+      if (sch === undefined) continue;
+      const nextInner =
+        ref.inner.slice(0, ref.innerSchema.start) + ident(sch) + ref.inner.slice(ref.innerSchema.end);
+      out += expr.slice(last, ref.token.start) + literal(nextInner);
+      last = ref.token.end;
     }
   }
   return out + expr.slice(last);
+};
+
+/** 改写表达式里的限定名 `schema.name`（类型改名、schema 改名时用） */
+export const renameQualifiedInExpr = (
+  expr: string,
+  schema: string,
+  name: string | null,
+  to: { schema: string; name: string | null },
+): string => {
+  if (name === null) {
+    return remapQualifiedInExpr(expr, { schemas: new Map([[schema, to.schema]]), types: new Map() });
+  }
+  return remapQualifiedInExpr(expr, {
+    schemas: new Map(),
+    types: new Map([[schema, new Map([[name, { schema: to.schema, name: to.name! }]])]]),
+  });
 };
 
 export const renameInExpr = (expr: string, from: string, to: string): string => {
