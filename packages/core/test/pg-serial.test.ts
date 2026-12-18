@@ -459,7 +459,10 @@ describe('PG 规划器：serial DDL 与 alterSequence START WITH 修复', () => 
     const clearedStart = structuredClone(sameTypeWithMin);
     (clearedStart.objects.q2 as Sequence).options.start = null;
     const clearedSql = plan(sameTypeWithMin, clearedStart)[0]!.sql;
-    expect(clearedSql).toContain('MINVALUE 10 NO MAXVALUE START WITH 10');
+    // 同类型修改不输出冗余 AS <type>（避免触发 PG init_params 的 reset_min_value/reset_max_value）
+    expect(clearedSql).toBe(
+      'ALTER SEQUENCE public.min_s INCREMENT BY 1 MINVALUE 10 NO MAXVALUE START WITH 10 CACHE 1 NO CYCLE',
+    );
     expect(clearedSql).not.toContain('RESTART');
 
     // 降序序列：输出 START WITH -1（或有 max 时 START WITH <max>）
@@ -567,6 +570,98 @@ describe('PG 规划器：serial DDL 与 alterSequence START WITH 修复', () => 
 
     expect(alterIdentity({}, { cache: '10' })).not.toContain('START WITH');
   });
+
+  test('alterSequence 同类型省略冗余 AS <type>，跨类型反转方向或重置极值时显式输出 MINVALUE 1 / MAXVALUE -1', () => {
+    // 同类型降序（默认 min = -2147483648）→ 升序（默认 min = 1）：必须省略 AS integer
+    const descToAsc = alterSeqSql(
+      { type: 'integer', increment: '-2', min: null, max: '50000', start: null },
+      { increment: '5', min: null, max: null, start: '100' },
+    );
+    expect(descToAsc).toBe(
+      'ALTER SEQUENCE public.x INCREMENT BY 5 NO MINVALUE NO MAXVALUE START WITH 100 CACHE 1 NO CYCLE',
+    );
+    expect(descToAsc).not.toContain(' AS ');
+
+    // 同类型升序（默认 max = 32767）→ 降序（默认 max = -1）：必须省略 AS smallint
+    const ascToDesc = alterSeqSql(
+      { type: 'smallint', increment: '10', min: '-10', max: null, start: null },
+      { increment: '-1', min: '-100', max: null, start: '-10' },
+    );
+    expect(ascToDesc).toBe(
+      'ALTER SEQUENCE public.x INCREMENT BY -1 MINVALUE -100 NO MAXVALUE START WITH -10 CACHE 1 NO CYCLE',
+    );
+    expect(ascToDesc).not.toContain(' AS ');
+
+    // 跨类型升序（默认 max = 2147483647 == oldTypeMax）→ bigint 降序（max = null）：
+    // 带 AS bigint 会触发 PG reset_max_value，必须显式输出 MAXVALUE -1
+    const widenFlipDesc = alterSeqSql(
+      { type: 'integer', increment: '10', min: '-50000', max: null, start: '-1' },
+      { type: 'bigint', increment: '-10', min: '-100', max: null, start: null },
+    );
+    expect(widenFlipDesc).toBe(
+      'ALTER SEQUENCE public.x AS bigint INCREMENT BY -10 MINVALUE -100 MAXVALUE -1 CACHE 1 NO CYCLE',
+    );
+
+    // 跨类型降序（默认 min = -9223372036854775808 == oldTypeMin）→ smallint 升序（min = null）：
+    // 带 AS smallint 会触发 PG reset_min_value，必须显式输出 MINVALUE 1
+    const narrowFlipAsc = alterSeqSql(
+      { type: 'bigint', increment: '-1', min: null, max: '100', start: '50' },
+      { type: 'smallint', increment: '1', min: null, max: null, start: '50' },
+    );
+    expect(narrowFlipAsc).toBe(
+      'ALTER SEQUENCE public.x AS smallint INCREMENT BY 1 MINVALUE 1 NO MAXVALUE START WITH 50 CACHE 1 NO CYCLE',
+    );
+
+    // 同方向跨类型且旧显式 min 恰好等于 oldTypeMin → 归 null：同样需显式输出 MINVALUE 1
+    const sameDirExtremeMin = alterSeqSql(
+      { type: 'integer', increment: '1', min: '-2147483648', max: null, start: '10' },
+      { type: 'bigint', increment: '1', min: null, max: null, start: '10' },
+    );
+    expect(sameDirExtremeMin).toBe(
+      'ALTER SEQUENCE public.x AS bigint INCREMENT BY 1 MINVALUE 1 NO MAXVALUE START WITH 10 CACHE 1 NO CYCLE',
+    );
+
+    // 同方向跨类型且旧显式 max 恰好等于 oldTypeMax → 归 null：同样需显式输出 MAXVALUE -1
+    const sameDirExtremeMax = alterSeqSql(
+      { type: 'integer', increment: '-1', min: null, max: '2147483647', start: '-10' },
+      { type: 'bigint', increment: '-1', min: null, max: null, start: '-10' },
+    );
+    expect(sameDirExtremeMax).toBe(
+      'ALTER SEQUENCE public.x AS bigint INCREMENT BY -1 NO MINVALUE MAXVALUE -1 START WITH -10 CACHE 1 NO CYCLE',
+    );
+  });
+
+  test('IDENTITY 缩窄先更新序列选项再改类型，放宽先改类型再更新序列选项（绝不发射 RESTART）', () => {
+    const { m: mBig, t } = setupPg();
+    const cid = addColumn(mBig, t, {
+      id: 'c1',
+      name: 'id',
+      type: 'bigint',
+      notNull: true,
+      identity: {
+        always: false,
+        options: { type: 'bigint', min: '-5000000000', max: '5000000000', start: '100' },
+      },
+    });
+    const mInt = structuredClone(mBig);
+    setColumnType(mInt, cid, 'integer');
+    col(mInt, cid).identity!.options.min = '-100';
+    col(mInt, cid).identity!.options.max = '1000';
+
+    // 缩窄：必须先 SET MINVALUE/MAXVALUE，再 ALTER COLUMN ... TYPE integer
+    const narrowSteps = plan(mBig, mInt);
+    expect(narrowSteps.map((s) => s.kind)).toEqual(['alterIdentity', 'alterType']);
+    expect(narrowSteps[0]!.sql).toContain('SET MINVALUE -100 SET MAXVALUE 1000');
+    expect(narrowSteps[1]!.sql).toContain('TYPE integer');
+    expect(narrowSteps.map((s) => s.sql).join('\n')).not.toContain('RESTART');
+
+    // 放宽：必须先 ALTER COLUMN ... TYPE bigint，再 SET MINVALUE/MAXVALUE
+    const widenSteps = plan(mInt, mBig);
+    expect(widenSteps.map((s) => s.kind)).toEqual(['alterType', 'alterIdentity']);
+    expect(widenSteps[0]!.sql).toContain('TYPE bigint');
+    expect(widenSteps[1]!.sql).toContain('SET MINVALUE -5000000000 SET MAXVALUE 5000000000');
+    expect(widenSteps.map((s) => s.sql).join('\n')).not.toContain('RESTART');
+  });
 });
 
 describe('PG 规划器：ALTER SEQUENCE 范围收紧越界拦截（#173）', () => {
@@ -650,7 +745,9 @@ describe('PG 规划器：ALTER SEQUENCE 范围收紧越界拦截（#173）', () 
     expect(err.message).toContain(expectedRange);
     expect(err.message).toContain('RESTART');
     expect(err.message).toContain('last_value');
-    expect(err.message).toContain('若只是放宽范围（回滚脚本会反向收紧）');
+    expect(err.message).toContain(
+      '若只是放宽范围（回滚脚本会反向收紧），请在新版本中显式保留旧版本的有效起始值',
+    );
     expect(err.message).toContain('删除并重建该序列');
   });
 
@@ -855,7 +952,7 @@ describe('PG 规划器：ALTER SEQUENCE 范围收紧越界拦截（#173）', () 
       expect(() => plan(to, from)).not.toThrow();
     }
 
-    // 单向放宽可规划，反向收紧报错并提示在新版本显式保留原有效起始值（使回滚脚本也合法）
+    // 单向放宽可规划，反向收紧报错并提示在新版本显式保留旧版本的有效起始值（使回滚脚本也合法）
     for (const [looseFrom, looseTo, expectedKeepStart] of [
       [{ min: '10' }, { min: null }, '10'],
       [{ increment: '-1', max: '-5' }, { max: null }, '-5'],
@@ -864,8 +961,9 @@ describe('PG 规划器：ALTER SEQUENCE 范围收紧越界拦截（#173）', () 
       const { from, to } = seqPair(looseFrom, looseTo);
       expect(() => plan(from, to)).not.toThrow();
       const downErr = planErr(() => plan(to, from));
-      expect(downErr.message).toContain('若只是放宽范围（回滚脚本会反向收紧）');
-      expect(downErr.message).toContain(`start = ${expectedKeepStart}`);
+      expect(downErr.message).toContain(
+        `若只是放宽范围（回滚脚本会反向收紧），请在新版本中显式保留旧版本的有效起始值（例如 start = ${expectedKeepStart}）`,
+      );
     }
 
     // 默认边界下方向反转：正反两个方向均报错
