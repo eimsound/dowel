@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import type { SchemaInfo, TargetInfo, VerifyReport } from '@dowel/api';
 import { MAX_MSSQL_IDENT, type Model, mssqlIdent, mssqlLiteral } from '@dowel/core';
 import {
+  abortMssqlDb,
   type Db,
   fromMssql,
   importMssqlSnapshot,
@@ -41,6 +42,7 @@ const MSSQL_SCHEME = /^(?:mssql|sqlserver):\/\//i;
 const MSSQL_SYSTEM_DATABASES = new Set(['master', 'tempdb', 'model', 'msdb']);
 const SHADOW_PROP_NAME = 'dowel_shadow';
 const SHADOW_LIFECYCLE_LOCK_TIMEOUT_MS = 15_000;
+const MSSQL_CLOSE_TIMEOUT_MS = 3_000;
 
 const rawError = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const mssqlErrText = (e: unknown) => scrubSecrets(rawError(e));
@@ -309,7 +311,7 @@ const shadowSetupError = (e: unknown, step: 'create' | 'claim' | 'claim-read' | 
   );
 };
 
-/** 延迟建立 MSSQL 连接（首次 query/exec 前才过 guard 与连接池建连） */
+/** 延迟建立 MSSQL 连接（首次 query/exec 前才过 guard 与连接池建连；关闭时主动 cancel 在途 Request 与活跃事务） */
 export const connectMssql = (
   url: string,
   connectTimeoutSec = 10,
@@ -320,6 +322,7 @@ export const connectMssql = (
   let innerDb: Db | null = null;
   let opening: Promise<Db> | null = null;
   let closed = false;
+  const liveTds = new Set<{ close?: () => void }>();
 
   const ensureOpen = (): Promise<Db> => {
     if (closed) return Promise.reject(new ConnectError('MSSQL 连接已关闭'));
@@ -327,7 +330,18 @@ export const connectMssql = (
     opening ??= (async () => {
       await guard?.(url);
       if (closed) throw new ConnectError('MSSQL 连接已关闭');
-      const config = toMssqlConfig(url, { connectTimeoutSec, requestTimeoutMs, maxPool: 1 });
+      const baseConfig = toMssqlConfig(url, { connectTimeoutSec, requestTimeoutMs, maxPool: 1 });
+      const config: sql.config = {
+        ...baseConfig,
+        beforeConnect: (conn) => {
+          const c = conn as unknown as {
+            close?: () => void;
+            once?: (ev: string, fn: () => void) => void;
+          };
+          liveTds.add(c);
+          c.once?.('end', () => liveTds.delete(c));
+        },
+      };
       const p = new sql.ConnectionPool(config);
       p.on('error', () => {});
       try {
@@ -341,9 +355,11 @@ export const connectMssql = (
         throw new ConnectError('MSSQL 连接已关闭');
       }
       pool = p;
-      innerDb = fromMssql(p, config);
+      innerDb = fromMssql(p, baseConfig);
       return innerDb;
-    })();
+    })().finally(() => {
+      opening = null;
+    });
     return opening;
   };
 
@@ -368,11 +384,38 @@ export const connectMssql = (
       closed = true;
       const inFlight = opening;
       opening = null;
-      if (inFlight) await inFlight.catch(() => null);
+      if (innerDb) {
+        abortMssqlDb(innerDb);
+      } else if (inFlight) {
+        await inFlight.catch(() => null);
+        abortMssqlDb(innerDb);
+      }
       const p = pool;
       pool = null;
       innerDb = null;
-      await p?.close().catch(() => {});
+      if (!p) return;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          p.close().catch(() => {}),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(() => {
+              for (const c of [...liveTds]) {
+                try {
+                  c.close?.();
+                } catch {
+                  // 忽略强关底层 TDS 连接时的异常
+                }
+              }
+              liveTds.clear();
+              resolve();
+            }, MSSQL_CLOSE_TIMEOUT_MS);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
     },
   };
 };

@@ -34,6 +34,9 @@ export interface MssqlConnState {
   pool: sql.ConnectionPool;
   config?: sql.config;
   activeTx: sql.Transaction | null;
+  activeRequests: Set<sql.Request>;
+  reservedChildren: Set<Db>;
+  aborted: boolean;
   requestTimeoutMs: number | null;
 }
 
@@ -141,25 +144,72 @@ const withRequestTimeout = async <T>(
 const toPlainRow = <T>(row: unknown): T =>
   row && typeof row === 'object' ? ({ ...(row as Record<string, unknown>) } as T) : (row as T);
 
+const mssqlClosedError = (): Error & { code: string } => {
+  const err = new Error('MSSQL 连接已关闭') as Error & { code: string };
+  err.code = 'ECONNCLOSED';
+  return err;
+};
+
+/** 标记 MSSQL 连接已中止：主动 cancel 全部在途 Request、回滚无在途请求的活跃事务并级联中止已借出子连接 */
+export const abortMssqlDb = (db: Db | null | undefined): void => {
+  if (!db) return;
+  const st = getMssqlState(db);
+  if (!st) return;
+  st.aborted = true;
+  const hadActiveRequests = st.activeRequests.size > 0;
+  for (const req of [...st.activeRequests]) {
+    st.activeRequests.delete(req);
+    try {
+      req.cancel();
+    } catch {
+      // 忽略取消异常（连接可能已关闭或请求尚未开始）
+    }
+  }
+  if (!hadActiveRequests && st.activeTx) {
+    void st.activeTx.rollback().catch(() => {});
+  }
+  for (const child of [...st.reservedChildren]) {
+    abortMssqlDb(child);
+    void getMssqlState(child)
+      ?.pool.close()
+      .catch(() => {});
+  }
+};
+
 /** 将已连接的 mssql ConnectionPool 适配为统一的 Db 接口（传入 config 以启用独立单连接 reserve()） */
 export const fromMssql = (pool: sql.ConnectionPool, config?: sql.config): Db => {
   const state: MssqlConnState = {
     pool,
     config,
     activeTx: null,
+    activeRequests: new Set(),
+    reservedChildren: new Set(),
+    aborted: false,
     requestTimeoutMs: null,
   };
 
   const makeRequest = (): sql.Request =>
     state.activeTx ? new sql.Request(state.activeTx) : new sql.Request(state.pool);
 
+  const runTracked = async <T>(exec: (req: sql.Request) => Promise<T>): Promise<T> => {
+    if (state.aborted) throw mssqlClosedError();
+    const req = makeRequest();
+    state.activeRequests.add(req);
+    try {
+      return await withRequestTimeout(req, state.requestTimeoutMs, () => exec(req));
+    } finally {
+      state.activeRequests.delete(req);
+    }
+  };
+
   const db: TaggedMssqlDb = {
     [MSSQL_STATE]: state,
 
     query: async <T = Record<string, unknown>>(sqlText: string, params?: unknown[]): Promise<T[]> => {
-      const req = makeRequest();
-      bindParams(req, params);
-      const res = await withRequestTimeout(req, state.requestTimeoutMs, () => req.query(sqlText));
+      const res = await runTracked((req) => {
+        bindParams(req, params);
+        return req.query(sqlText);
+      });
       const rows = res.recordset ?? [];
       return rows.map((r) => toPlainRow<T>(r));
     },
@@ -167,14 +217,14 @@ export const fromMssql = (pool: sql.ConnectionPool, config?: sql.config): Db => 
     exec: async (sqlText: string): Promise<void> => {
       const batches = splitMssqlBatches(sqlText);
       for (const batch of batches) {
-        const req = makeRequest();
-        await withRequestTimeout(req, state.requestTimeoutMs, () => req.batch(batch));
+        await runTracked((req) => req.batch(batch));
       }
     },
   };
 
   if (config) {
     db.reserve = async (): Promise<Db> => {
+      if (state.aborted) throw mssqlClosedError();
       const dedicatedConfig: sql.config = {
         ...config,
         pool: {
@@ -191,11 +241,18 @@ export const fromMssql = (pool: sql.ConnectionPool, config?: sql.config): Db => 
         await dedicatedPool.close().catch(() => {});
         throw e;
       }
+      if (state.aborted) {
+        await dedicatedPool.close().catch(() => {});
+        throw mssqlClosedError();
+      }
       const one = fromMssql(dedicatedPool, dedicatedConfig);
+      state.reservedChildren.add(one);
       let released = false;
       one.release = () => {
         if (released) return;
         released = true;
+        state.reservedChildren.delete(one);
+        abortMssqlDb(one);
         void dedicatedPool.close().catch(() => {});
       };
       return one;
@@ -226,13 +283,16 @@ export const runMssqlTransaction = async <T>(
     hooks.afterCommit?.();
     return r;
   }
+  if (st.aborted) throw mssqlClosedError();
   const tx = new sql.Transaction(st.pool);
   await tx.begin();
   const prev = st.activeTx;
   st.activeTx = tx;
   let r: T;
   try {
+    if (st.aborted) throw mssqlClosedError();
     r = await fn();
+    if (st.aborted) throw mssqlClosedError();
     hooks.beforeCommit?.();
     await tx.commit();
     st.activeTx = prev;

@@ -50,6 +50,7 @@ import {
   isInfraFailure,
   needsMssqlNullabilityProbe,
   type Shadow,
+  ShadowConfigChangedError,
   ShadowError,
   shadowOps,
 } from '../src/shadow.ts';
@@ -1499,4 +1500,76 @@ describe(`MSSQL (${MSSQL_VERSION}) target driver & server E2E`, () => {
       await t.close();
     }
   }, 180_000);
+
+  test('Issue #180：MSSQL 影子库在途慢查询（非事务与事务内）期间 close() 主动 cancel Request，pool.close() 不阻塞且锁及时释放', async () => {
+    const adminUrl = await getMssqlAdminUrl();
+    if (!adminUrl) return;
+    const t = await createTestMssqlDb('srv_cancel');
+    if (!t) return;
+
+    const waitForWaitfor = async () => {
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline) {
+        const rows = await t.db.query<{ sid: number }>(
+          `SELECT session_id AS sid
+             FROM sys.dm_exec_requests
+            WHERE database_id = DB_ID()
+              AND session_id <> @@SPID
+              AND command = 'WAITFOR'`,
+        );
+        if (rows[0]?.sid) return rows[0].sid;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      return null;
+    };
+
+    try {
+      await claimMssqlShadow(t.url);
+
+      // 1. 非事务批处理（importSql）执行 WAITFOR DELAY 期间 close()
+      const shadow1 = mssqlShadow(t.url);
+      const inFlight1 = shadow1.importSql(assertImportable("WAITFOR DELAY '00:00:30';", 'mssql')).then(
+        () => null,
+        (e: unknown) => e,
+      );
+      expect(await waitForWaitfor()).not.toBeNull();
+
+      const t1 = Date.now();
+      await shadow1.close();
+      expect(Date.now() - t1).toBeLessThan(5_000);
+      expect(await inFlight1).toBeInstanceOf(ShadowConfigChangedError);
+
+      // 2. 显式事务内步骤（verifyScripts）执行 WAITFOR DELAY 期间 close()
+      const emptyMssql = emptyModel('mssql');
+      const shadow2 = mssqlShadow(t.url);
+      const inFlight2 = shadow2
+        .verifyScripts(emptyMssql, emptyMssql, [{ sql: "WAITFOR DELAY '00:00:30'", transactional: true }], [])
+        .then(
+          () => null,
+          (e: unknown) => e,
+        );
+      expect(await waitForWaitfor()).not.toBeNull();
+
+      const t2 = Date.now();
+      await shadow2.close();
+      expect(Date.now() - t2).toBeLessThan(5_000);
+      expect(await inFlight2).toBeInstanceOf(ShadowConfigChangedError);
+
+      // 3. 新影子库句柄立刻可以拿到 sp_getapplock 并正常导入；旧句柄永不重连
+      const shadow3 = mssqlShadow(t.url);
+      try {
+        const model = await shadow3.importSql(
+          assertImportable('CREATE TABLE [dbo].[t_after_cancel] ([id] int NOT NULL PRIMARY KEY);', 'mssql'),
+        );
+        expect(all(model, 'table').map((tb) => tb.name)).toContain('t_after_cancel');
+      } finally {
+        await shadow3.close();
+      }
+      await expect(
+        shadow1.importSql(assertImportable('CREATE TABLE [dbo].[t_no_reconnect] ([id] int);', 'mssql')),
+      ).rejects.toBeInstanceOf(ShadowConfigChangedError);
+    } finally {
+      await t.close();
+    }
+  }, 120_000);
 });
