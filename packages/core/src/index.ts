@@ -46,6 +46,7 @@ export * from './pg/versioning.ts';
 export * from './plan-types.ts';
 export * from './registry.ts';
 export * from './scrub.ts';
+export * from './sequence.ts';
 export { SQLITE_CAPABILITIES, sqliteDialect } from './sqlite/dialect.ts';
 export * from './sqlite/naming.ts';
 export * from './sqlite/nontx.ts';

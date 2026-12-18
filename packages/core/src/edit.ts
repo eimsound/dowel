@@ -54,9 +54,15 @@ import {
   resolvePartitionBy,
   validatePartitionBound,
 } from './pg/partition.ts';
-import { isPgDescSeq, parsePgSeqBigInt, PG_SEQ_TYPE_LIMITS } from './pg/sequence.ts';
 import { isPgSerialArrayType, parsePgSerialType, PG_SERIAL_BASE, type PgSerialBase } from './pg/serial.ts';
 import { getDialect } from './registry.ts';
+import {
+  isDescendingSequence,
+  normalizeSequenceOptions,
+  parseSequenceInt,
+  SEQUENCE_TYPE_LIMITS,
+  validateSequenceOptions,
+} from './sequence.ts';
 import {
   isSqliteUniqueMergedIntoPk,
   SQLITE_STRICT_TYPES,
@@ -239,6 +245,18 @@ export const dropEnum = (m: Model, id: string) => {
   delete m.objects[id];
 };
 
+const mergeSequenceOptions = (base: SequenceOptions, patch: Partial<SequenceOptions>): SequenceOptions => {
+  const next: SequenceOptions = { ...base };
+  if (patch.type !== undefined) next.type = patch.type;
+  if (patch.increment !== undefined) next.increment = patch.increment;
+  if (patch.min !== undefined) next.min = patch.min;
+  if (patch.max !== undefined) next.max = patch.max;
+  if (patch.start !== undefined) next.start = patch.start;
+  if (patch.cache !== undefined) next.cache = patch.cache;
+  if (patch.cycle !== undefined) next.cycle = patch.cycle;
+  return next;
+};
+
 export const createSequence = (
   m: Model,
   schema: string,
@@ -250,14 +268,8 @@ export const createSequence = (
   get(m, schema, 'schema');
   assertIdent(m, name, 'sequence');
   if (relTaken(m, schema, name, '')) throw new EditError(`名字 ${name} 已被占用`);
-  const o: Sequence = {
-    id,
-    kind: 'sequence',
-    parent: schema,
-    name,
-    nameMode: 'explicit',
-    ownedBy: null,
-    options: {
+  const merged = mergeSequenceOptions(
+    {
       type: 'bigint',
       increment: '1',
       min: null,
@@ -265,12 +277,33 @@ export const createSequence = (
       start: null,
       cache: '1',
       cycle: false,
-      ...options,
     },
+    options,
+  );
+  const errs = validateSequenceOptions(m.dialect, merged);
+  if (errs.length > 0) throw new EditError(errs[0]!.message);
+  const o: Sequence = {
+    id,
+    kind: 'sequence',
+    parent: schema,
+    name,
+    nameMode: 'explicit',
+    ownedBy: null,
+    options: normalizeSequenceOptions(merged),
     comment: null,
   };
   m.objects[o.id] = o;
   return o.id;
+};
+
+/** 更新独立序列参数（仅覆盖明确传入的字段，并按当前方言校验与规范化） */
+export const updateSequence = (m: Model, id: string, options: Partial<SequenceOptions>) => {
+  if (!getDialect(m.dialect).capabilities.sequences) throw new EditError('当前方言不支持独立序列');
+  const s = get(m, id, 'sequence');
+  const merged = mergeSequenceOptions(s.options, options);
+  const errs = validateSequenceOptions(m.dialect, merged);
+  if (errs.length > 0) throw new EditError(errs[0]!.message);
+  s.options = normalizeSequenceOptions(merged);
 };
 
 export const renameSequence = (m: Model, id: string, name: string) => {
@@ -1125,17 +1158,17 @@ const clampSeqOptionsForType = (
   opts: SequenceOptions,
   base: PgSerialBase,
 ): { min: string | null; max: string | null; start: string | null } => {
-  const [typeMin, typeMax] = PG_SEQ_TYPE_LIMITS[base];
-  const minVal = parsePgSeqBigInt(opts.min);
+  const [typeMin, typeMax] = SEQUENCE_TYPE_LIMITS[base];
+  const minVal = opts.min === null ? null : parseSequenceInt(opts.min);
   const nextMin = minVal !== null && minVal >= typeMin && minVal <= typeMax ? opts.min : null;
-  const maxVal = parsePgSeqBigInt(opts.max);
+  const maxVal = opts.max === null ? null : parseSequenceInt(opts.max);
   const nextMax = maxVal !== null && maxVal >= typeMin && maxVal <= typeMax ? opts.max : null;
 
-  const desc = isPgDescSeq(opts);
-  const effectiveMin = nextMin !== null ? parsePgSeqBigInt(nextMin)! : desc ? typeMin : 1n;
-  const effectiveMax = nextMax !== null ? parsePgSeqBigInt(nextMax)! : desc ? -1n : typeMax;
+  const desc = isDescendingSequence(opts.increment);
+  const effectiveMin = nextMin !== null ? parseSequenceInt(nextMin)! : desc ? typeMin : 1n;
+  const effectiveMax = nextMax !== null ? parseSequenceInt(nextMax)! : desc ? -1n : typeMax;
 
-  const startVal = parsePgSeqBigInt(opts.start);
+  const startVal = opts.start === null ? null : parseSequenceInt(opts.start);
   const nextStart =
     startVal !== null &&
     startVal >= typeMin &&
