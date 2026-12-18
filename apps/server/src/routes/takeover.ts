@@ -14,7 +14,7 @@ import {
   type WizardEvent,
   type WizardStage,
 } from '@dowel/api';
-import { hasDialect, newId } from '@dowel/core';
+import { engineFullVersion, hasDialect, newId, type VersionEngineDiff } from '@dowel/core';
 import { getEngine, HistoryError, ScopeError } from '@dowel/engines';
 import {
   type ChainVersion,
@@ -42,7 +42,8 @@ import { ShadowConfigChangedError, ShadowError, ShadowShuttingDownError } from '
 import type { TrackedEphemeralShadow } from '../shadows.ts';
 import { sseSender } from '../sse.ts';
 import {
-  pickShadow,
+  mergeCollectedEngineDiffs,
+  pickShadowsByEngineVersion,
   readSource,
   restoreChain,
   TakeoverRejected,
@@ -191,21 +192,23 @@ export const runTakeover = (c: Context<Env>, ctx: AppContext, b: ProjectWizard, 
     const send = sseSender<WizardEvent>(stream);
     let stage: WizardStage = 'connect';
     let committed = false;
-    let tracked: TrackedEphemeralShadow | null = null;
-    let createdShadow: { targetUrl: string; name: string } | null = null;
-    const closeShadow = async () => {
-      const t = tracked;
-      tracked = null;
-      await t?.close();
+    let trackedShadows: TrackedEphemeralShadow[] = [];
+    let createdShadows: { targetUrl: string; name: string }[] = [];
+    const closeShadows = async () => {
+      const list = trackedShadows;
+      trackedShadows = [];
+      for (const t of list) await t.close().catch(() => {});
     };
-    const cleanupShadow = async (skipDrop = false) => {
-      // 先关闭本请求自己的影子库连接，再尝试删库（不带 WITH (FORCE)，避免被自身连接阻塞）
-      await closeShadow();
-      if (!committed && createdShadow) {
-        const s = createdShadow;
-        createdShadow = null;
+    const cleanupShadows = async (skipDrop = false) => {
+      // 先关闭本请求自己的全部影子库连接，再尝试删库（不带 WITH (FORCE)，避免被自身连接阻塞）
+      await closeShadows();
+      if (!committed && createdShadows.length) {
+        const list = createdShadows;
+        createdShadows = [];
         if (!skipDrop && !ctx.shadows.isClosed) {
-          await dropSameInstanceShadow(s.targetUrl, s.name, ctx.guard, dialect);
+          for (const s of list) {
+            await dropSameInstanceShadow(s.targetUrl, s.name, ctx.guard, dialect);
+          }
         }
       }
     };
@@ -282,27 +285,44 @@ export const runTakeover = (c: Context<Env>, ctx: AppContext, b: ProjectWizard, 
       stage = 'verify';
       await send({ stage });
       let verifiedReports: Map<string, StoredVerifyReport>;
+      let verifiedEngineDiffs: Record<string, Record<string, VersionEngineDiff>>;
       try {
-        const prepared = await pickShadow(
-          environments,
+        const versionedSources = environments.map((e) => {
+          const v = inspected.get(e.name);
+          return {
+            ...e,
+            engineVersion: engineFullVersion(dialect, {
+              version: v?.version ?? null,
+              versionNum: v?.versionNum ?? null,
+            }),
+            engineVersionNum: v?.versionNum ?? null,
+          };
+        });
+        const preparedList = await pickShadowsByEngineVersion(
+          versionedSources,
           unionScopes(merged.versions),
           ctx.guard,
           dialect,
           ctx.shadows,
         );
-        tracked = prepared.tracked ?? null;
-        createdShadow = prepared.created;
-        verifiedReports = await verifyVersionChain({
-          shadow: prepared.shadow,
-          shadowLabel: prepared.label,
+        trackedShadows = preparedList.flatMap((p) => (p.tracked ? [p.tracked] : []));
+        createdShadows = preparedList.flatMap((p) => (p.created ? [p.created] : []));
+        const verified = await verifyVersionChain({
+          targets: preparedList.map((p) => ({
+            shadow: p.shadow,
+            shadowLabel: p.label,
+            engineVersion: p.engineVersion,
+            beforeVersion: () => p.tracked?.assertValid(),
+          })),
           versions: merged.versions,
-          beforeVersion: () => tracked?.assertValid(),
           onVersion: async (v, i, total) => {
             await send({ stage: 'verify', detail: `v${v.number} (${i + 1}/${total})` });
           },
         });
+        verifiedReports = verified.reports;
+        verifiedEngineDiffs = mergeCollectedEngineDiffs(merged.engineDiffs, verified.engineDiffs);
       } finally {
-        await closeShadow();
+        await closeShadows();
       }
 
       stage = 'write';
@@ -364,7 +384,14 @@ export const runTakeover = (c: Context<Env>, ctx: AppContext, b: ProjectWizard, 
               scopeId: projectId,
               createdBy: u.id,
             });
-            await restoreChain(tx, { pid: projectId, branch, merged, envs: envRows, verifiedReports });
+            await restoreChain(tx, {
+              pid: projectId,
+              branch,
+              merged,
+              envs: envRows,
+              verifiedReports,
+              engineDiffs: verifiedEngineDiffs,
+            });
             return 'ok';
           });
         } catch (e) {
@@ -527,7 +554,7 @@ export const runTakeover = (c: Context<Env>, ctx: AppContext, b: ProjectWizard, 
       }
       // 提交之前失败：清理本次新建的同实例影子库（服务停机或白名单/配置已变更时不再回连删库）
       const skipDrop = e instanceof ShadowShuttingDownError || e instanceof ShadowConfigChangedError;
-      await cleanupShadow(skipDrop);
+      await cleanupShadows(skipDrop);
       let code: string | undefined;
       let message: string;
       if (
@@ -553,7 +580,7 @@ export const runTakeover = (c: Context<Env>, ctx: AppContext, b: ProjectWizard, 
       }
       await send({ stage, error: message, ...(code ? { code } : {}) });
     } finally {
-      await closeShadow();
+      await closeShadows();
     }
   });
 };

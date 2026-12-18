@@ -7,6 +7,7 @@ import {
   isNontransactionalSql,
   type Step,
   scrubSecrets,
+  type VersionEngineDiff,
   verifiedForEngine,
 } from '@dowel/core';
 import {
@@ -27,7 +28,14 @@ import {
   type TxHooks,
 } from '@dowel/engines';
 
-import { classifyFirstRun, diffAgainst } from './compare.ts';
+import {
+  classifyFirstRun,
+  diffAgainst,
+  needsReverifyForEngine,
+  REVERIFY_UPGRADE_HINT,
+  snapshotEngineVersion,
+  versionModelForEngine,
+} from './compare.ts';
 import { ExecutorError, type ExecutorErrorDetails } from './errors.ts';
 import {
   assertPlatformChain,
@@ -124,7 +132,9 @@ interface Ctx {
 
 const verifyAndRecord = async (conn: Db, c: Ctx, m: Migration) => {
   const snapshot = await c.engine.readSnapshot(conn, m.to.scope);
-  const diff = diffAgainst(snapshot, m.to.model);
+  const engineVersion = snapshotEngineVersion(snapshot, c.dialect);
+  const { model: expectedModel, diff: versionDiff } = versionModelForEngine(m.to, engineVersion);
+  const diff = diffAgainst(snapshot, expectedModel);
   if (diff.total)
     throw new ExecutorError(
       'readback_mismatch',
@@ -143,6 +153,8 @@ const verifyAndRecord = async (conn: Db, c: Ctx, m: Migration) => {
     checksum: m.to.checksum,
     model: m.to.model,
     fingerprint: c.engine.fingerprint(snapshot),
+    engineVersion,
+    versionDiff,
     publishedAt: m.to.publishedAt,
     publishedBy: m.to.publishedBy,
   });
@@ -217,7 +229,14 @@ const execStep = async (
   }
 };
 
-const writeBaseline = async (conn: Db, c: Ctx, m: Migration, snapshotFp: string): Promise<number> => {
+const writeBaseline = async (
+  conn: Db,
+  c: Ctx,
+  m: Migration,
+  snapshotFp: string,
+  engineVersion: string | null,
+  versionDiff: VersionEngineDiff | null,
+): Promise<number> => {
   return c.engine.inTransaction(
     conn,
     async () => {
@@ -233,6 +252,8 @@ const writeBaseline = async (conn: Db, c: Ctx, m: Migration, snapshotFp: string)
         checksum: m.to.checksum,
         model: m.to.model,
         fingerprint: snapshotFp,
+        engineVersion,
+        versionDiff,
         publishedAt: m.to.publishedAt,
         publishedBy: m.to.publishedBy,
       });
@@ -544,6 +565,8 @@ const locked = async (conn: Db, c: Ctx): Promise<ExecuteResult> => {
   let resumeAfter: number | null = null;
   let resumeFromCrash = false;
   let snapshotFp = '';
+  let baselineEngineVersion: string | null = null;
+  let baselineVersionDiff: VersionEngineDiff | null = null;
 
   if (state.unfinished) {
     const p = state.unfinished;
@@ -584,20 +607,26 @@ const locked = async (conn: Db, c: Ctx): Promise<ExecuteResult> => {
     await c.emit({ type: 'phase', phase: 'drift' });
     const snapshot = await engine.readSnapshot(conn, first.scope);
     const cls = classifyFirstRun(snapshot, first, emptyBase(first.model, first.scope));
-    if (cls.kind === 'drift')
+    if (cls.kind === 'drift') {
+      const reverifyVer = needsReverifyForEngine(dialect, first, cls.engineVersion)
+        ? cls.engineVersion
+        : undefined;
       throw new ExecutorError(
         'first_run_drift',
         `这个库还没有 Dowel 的历史，而且它的结构既不等于基线版本 ${label(first)}、也不是空库（${cls.diff.total} 处差异）。` +
           '请先让库的结构与基线一致（或改用“从这个库导入”建项目），再执行' +
-          manualNote(state),
+          manualNote(state) +
+          (reverifyVer ? `。${REVERIFY_UPGRADE_HINT}` : ''),
         {
           diff: cls.diff.items,
           diffTotal: cls.diff.total,
           versionId: first.id,
           number: first.number,
+          ...(reverifyVer ? { unverifiedEngineVersion: reverifyVer } : {}),
           ...manualOf(state),
         },
       );
+    }
     if (cls.kind === 'baseline') {
       planned = buildRoute(byId, first.id, target.id);
       if (!planned.migrations.length) {
@@ -615,6 +644,8 @@ const locked = async (conn: Db, c: Ctx): Promise<ExecuteResult> => {
       }
       baseline = baselineMigration(first);
       snapshotFp = engine.fingerprint(snapshot);
+      baselineEngineVersion = cls.engineVersion;
+      baselineVersionDiff = cls.versionDiff;
     } else planned = buildRoute(byId, null, target.id);
     migrations = planned.migrations;
   } else {
@@ -657,19 +688,26 @@ const locked = async (conn: Db, c: Ctx): Promise<ExecuteResult> => {
     const snapshot = await engine.readSnapshot(conn, cur!.scope);
     const recorded = state.versions.find((v) => v.versionId === cur!.id)?.fingerprint;
     if (!recorded || recorded !== engine.fingerprint(snapshot)) {
-      const diff = diffAgainst(snapshot, cur!.model);
-      if (diff.total)
+      const targetEngineVersion = snapshotEngineVersion(snapshot, dialect);
+      const { model: expectedModel } = versionModelForEngine(cur!, targetEngineVersion);
+      const diff = diffAgainst(snapshot, expectedModel);
+      if (diff.total) {
+        const reverifyVer = needsReverifyForEngine(dialect, cur!, targetEngineVersion)
+          ? targetEngineVersion
+          : undefined;
         throw new ExecutorError(
           'drift',
-          `目标库的结构与环境当前版本 ${label(cur!)} 不一致（${diff.total} 处差异），可能有人绕过 Dowel 直接改过库。已拒绝执行${manualNote(state)}`,
+          `目标库的结构与环境当前版本 ${label(cur!)} 不一致（${diff.total} 处差异），可能有人绕过 Dowel 直接改过库。已拒绝执行${manualNote(state)}${reverifyVer ? `。${REVERIFY_UPGRADE_HINT}` : ''}`,
           {
             diff: diff.items,
             diffTotal: diff.total,
             versionId: cur!.id,
             number: cur!.number,
+            ...(reverifyVer ? { unverifiedEngineVersion: reverifyVer } : {}),
             ...manualOf(state),
           },
         );
+      }
     }
   }
 
@@ -814,7 +852,14 @@ const locked = async (conn: Db, c: Ctx): Promise<ExecuteResult> => {
         direction: 'baseline',
         steps: 0,
       });
-      const runId = await writeBaseline(conn, c, baseline, snapshotFp).catch((e) => {
+      const runId = await writeBaseline(
+        conn,
+        c,
+        baseline,
+        snapshotFp,
+        baselineEngineVersion,
+        baselineVersionDiff,
+      ).catch((e) => {
         throw wrap(e, c, baseline!, false);
       });
       await c.emit({

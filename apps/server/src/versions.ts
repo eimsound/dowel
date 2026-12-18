@@ -1,6 +1,7 @@
 // 版本查询、模型引用解析、DDL 生成、迁移预览与跨版本影子库验证辅助函数。
 // 供 HTTP 路由（routes/versions.ts）与 MCP 工具（mcp-server.ts）共同复用，避免两套实现分叉。
 import type {
+  EngineVersionDiffSummary,
   MigrationVerifyResponse,
   StoredVerifyReport,
   UncoveredEnvironment,
@@ -12,16 +13,20 @@ import type {
 } from '@dowel/api';
 import {
   createAll,
+  deepEqual,
   type Dialect,
   engineFullVersion,
   formatScript,
   getDialect,
+  inspectVersionEngineDiff,
+  isVersionEngineDiffEmpty,
   type Model,
   plan,
   type PlanOptions,
   type Step,
   validate,
   verifiedForEngine,
+  type VersionEngineDiff,
 } from '@dowel/core';
 import {
   type Db,
@@ -47,9 +52,15 @@ import {
   ShadowConfigChangedError,
   ShadowError,
   ShadowShuttingDownError,
+  type ShadowVerifyReport,
   storedReport,
 } from './shadow.ts';
 import { type ProjectEngineShadows, ProjectGoneError, type Shadows } from './shadows.ts';
+import {
+  type CapturedEngineDiffPair,
+  formatEngineDiffs,
+  loadVersionEngineDiffRows,
+} from './version-diffs.ts';
 
 /** 概要字段：版本列表用 */
 export interface InfoRow {
@@ -282,23 +293,34 @@ export const toVersionInfo = (v: InfoRow, flags: InfoFlags): VersionInfo => ({
   restoredAt: iso(v.restoredAt),
 });
 
-export const toVersionDetail = (v: VersionRow, flags: InfoFlags): VersionDetail => ({
+export const toVersionDetail = (
+  v: VersionRow,
+  flags: InfoFlags,
+  engineDiffs?: EngineVersionDiffSummary[],
+): VersionDetail => ({
   ...toVersionInfo(v, flags),
   upSteps: v.upSteps,
   downSteps: v.downSteps,
   checksum: v.checksum,
   verifyReport: v.verifyReport,
+  ...(engineDiffs?.length ? { engineDiffs } : {}),
 });
 
 export const versionDetailOf = async (db: Db, pid: string, v: VersionRow): Promise<VersionDetail> => {
   const analysis = analyzeUnretire(await loadVersionTree(db, pid));
   const executed =
     (v.executedAt !== null && v.executedAt !== undefined) || (await versionExecutedAnywhere(db, v.id));
-  return toVersionDetail(v, {
-    latest: v.id === (analysis.activeHead?.id ?? null),
-    executed,
-    unretirable: analysis.ids.has(v.id),
-  });
+  const diffRows = await loadVersionEngineDiffRows(db, v.id);
+  const engineDiffs = formatEngineDiffs(v.model, diffRows);
+  return toVersionDetail(
+    v,
+    {
+      latest: v.id === (analysis.activeHead?.id ?? null),
+      executed,
+      unretirable: analysis.ids.has(v.id),
+    },
+    engineDiffs,
+  );
 };
 
 /** 列出项目的版本列表（按 number 倒序），可限制条数 */
@@ -355,8 +377,14 @@ export const mergeRecords = (
 
 export type ShadowVerifyOutcome =
   /** 通过：verifiedOn 是合并后通过的完整版本号，uncovered 是还没有覆盖到的环境 */
-  | { kind: 'ok'; stored: StoredVerifyReport; verifiedOn: string[]; uncovered: UncoveredEnvironment[] }
-  /** 某个可用影子库验证失败（脚本失败、结构不一致，或读回核对发现写法差异 readback = true） */
+  | {
+      kind: 'ok';
+      stored: StoredVerifyReport;
+      verifiedOn: string[];
+      uncovered: UncoveredEnvironment[];
+      capturedDiffs: Map<string, CapturedEngineDiffPair>;
+    }
+  /** 某个可用影子库验证失败（脚本失败、结构不一致，或 SQLite 读回核对发现写法差异 readback = true） */
   | {
       kind: 'failed';
       report: VerifyResponse;
@@ -365,6 +393,7 @@ export type ShadowVerifyOutcome =
       engineVersion: string | null;
       verifiedOn: string[];
       uncovered: UncoveredEnvironment[];
+      capturedDiffs: Map<string, CapturedEngineDiffPair>;
     }
   /** 都通过了，但没有一个影子库与项目环境的数据库完整版本号一致（或环境的版本还未知） */
   | {
@@ -373,6 +402,7 @@ export type ShadowVerifyOutcome =
       reason: string;
       verifiedOn: string[];
       uncovered: UncoveredEnvironment[];
+      capturedDiffs: Map<string, CapturedEngineDiffPair>;
     };
 
 /**
@@ -383,7 +413,44 @@ const isReadbackOnly = (r: VerifyReport) =>
   !r.ok && !r.error && !r.upDiff.length && !r.downDiff.length && (r.readbackTotal ?? 0) > 0;
 
 /**
- * 闭环验证冻结脚本，发布、重新验证共用（ADR 0017 决定 1 / 4 / 5）：
+ * 过滤出在 `from → to` 中新增或修改的对象对应的读回差异，用于发布期的同版本规范化自检警告：
+ * 原地升级后未触碰的历史对象仍保留旧版本规范写法，读回出现 diff 属于预期行为，不应误报规范化缺陷。
+ */
+const filterChangedObjectDiff = (
+  from: Model,
+  to: Model,
+  up: VersionEngineDiff,
+  down: VersionEngineDiff | null,
+): VersionEngineDiff | null => {
+  const changedInTransition = (id: string): boolean =>
+    !Object.hasOwn(from.objects, id) || !deepEqual(from.objects[id], to.objects[id]);
+
+  const patch: NonNullable<VersionEngineDiff['patch']> = {};
+  if (up.patch) {
+    for (const [id, entry] of Object.entries(up.patch)) {
+      if (changedInTransition(id)) patch[id] = entry;
+    }
+  }
+  const removed = (up.removed ?? []).filter(changedInTransition);
+  const added: NonNullable<VersionEngineDiff['added']> = {};
+  if (up.added) {
+    for (const [id, obj] of Object.entries(up.added)) {
+      if (Object.hasOwn(to.objects, id)) {
+        if (changedInTransition(id)) added[id] = obj;
+      } else if (!(down?.added && Object.hasOwn(down.added, id))) {
+        added[id] = obj;
+      }
+    }
+  }
+  const out: VersionEngineDiff = {};
+  if (Object.keys(patch).length > 0) out.patch = patch;
+  if (Object.keys(added).length > 0) out.added = added;
+  if (removed.length > 0) out.removed = removed;
+  return isVersionEngineDiffEmpty(out) ? null : out;
+};
+
+/**
+ * 闭环验证冻结脚本，发布、重新验证共用（ADR 07 第 6 / 7 / 8 节）：
  * - 按项目环境的**数据库完整版本号**分组选影子库（Shadows.forProjectEngineVersions），逐个验证（含读回核对），
  *   风险分析只在第一个可用的影子库上做一次；每个影子库按它实际读到的完整版本号记一条验证记录，与 previous 合并；
  * - 任何一个可用影子库验证失败 → failed（发布拒绝；重新验证如实记下）；
@@ -409,6 +476,8 @@ export const verifyOnShadows = async (
     previous?: readonly VerifyRecord[];
     /** 指定选影结果（迁移预览验证指定了环境时只用它的影子库）；缺省按完整版本号分组选影 */
     selection?: ProjectEngineShadows;
+    /** 仅在发布新版本时启用同版本规范化自检警告（历史版本重新验证不触发，且只针对本次新增或修改的对象） */
+    checkNormalizationSelfTest?: boolean;
   },
 ): Promise<ShadowVerifyOutcome> => {
   const selection = o.selection ?? (await shadows.forProjectEngineVersions(pid));
@@ -421,8 +490,9 @@ export const verifyOnShadows = async (
   const at = new Date().toISOString();
   const fresh: VerifyRecord[] = [];
   const passed: { label: string; engineVersion: string | null }[] = [];
+  const capturedDiffs = new Map<string, CapturedEngineDiffPair>();
   const runtimeSkipped: string[] = [];
-  let primary: { report: VerifyReport; label: string } | null = null;
+  let primary: { report: ShadowVerifyReport; label: string } | null = null;
 
   const coverage = (records: readonly VerifyRecord[]) => {
     const merged = mergeRecords(o.previous ?? [], records);
@@ -437,7 +507,7 @@ export const verifyOnShadows = async (
   };
 
   for (const entry of selection.entries) {
-    let report: VerifyReport;
+    let report: ShadowVerifyReport;
     try {
       report = await entry.shadow.verifyScripts(o.from, o.to, o.up, o.down, {
         checkDown: o.checkDown,
@@ -462,22 +532,50 @@ export const verifyOnShadows = async (
       engineVersion !== null && !selection.identical ? `${entry.label}（${engineVersion}）` : entry.label;
     if (!report.ok) {
       const cov = coverage(fresh);
+      const { capturedDiffs: _dropDiffs, ...cleanReport } = report;
       const withPrefix =
-        engineVersion !== null && !selection.identical && report.error
+        engineVersion !== null && !selection.identical && cleanReport.error
           ? {
-              ...report,
-              error: { ...report.error, message: `${engineVersion} 验证失败：${report.error.message}` },
+              ...cleanReport,
+              error: {
+                ...cleanReport.error,
+                message: `${engineVersion} 验证失败：${cleanReport.error.message}`,
+              },
             }
-          : report;
+          : cleanReport;
       return {
         kind: 'failed',
-        readback: isReadbackOnly(report),
+        readback: isReadbackOnly(cleanReport),
         engineVersion,
         report: { ...withPrefix, shadow: shadowLabel, records: cov.merged },
         stored: storedReport(withPrefix, shadowLabel, { records: cov.merged, at }),
         verifiedOn: cov.verifiedOn,
         uncovered: cov.uncovered,
+        capturedDiffs,
       };
+    }
+    if (!selection.identical && engineVersion !== null) {
+      const up =
+        report.capturedDiffs?.up && !isVersionEngineDiffEmpty(report.capturedDiffs.up)
+          ? report.capturedDiffs.up
+          : null;
+      const down =
+        report.capturedDiffs?.down && !isVersionEngineDiffEmpty(report.capturedDiffs.down)
+          ? report.capturedDiffs.down
+          : null;
+      capturedDiffs.set(engineVersion, { up, down });
+      // 同版本自检告警（ADR 07 第 6 节）：仅发布新版本时检查本次新增/修改的对象在规范化首选影子库同版本上是否仍有非空 diff，
+      // 原地升级后未触碰的历史对象或历史版本重新验证不告警；告警不阻塞发布
+      if (o.checkNormalizationSelfTest && up && selection.normalizationEngineVersion === engineVersion) {
+        const changedDiff = filterChangedObjectDiff(o.from, o.to, up, down);
+        if (changedDiff) {
+          const sample = inspectVersionEngineDiff(o.to, changedDiff, 10).items;
+          console.warn(
+            `同版本读回自检发现非空差异（项目 ${pid}，引擎版本 ${engineVersion}，共 ${sample.length}+ 处）：规范化或写入层可能存在缺陷`,
+            JSON.stringify(sample),
+          );
+        }
+      }
     }
     passed.push({ label: entry.label, engineVersion });
   }
@@ -513,9 +611,10 @@ export const verifyOnShadows = async (
       stored,
       verifiedOn: cov.verifiedOn,
       uncovered: cov.uncovered,
+      capturedDiffs,
     };
   }
-  return { kind: 'ok', stored, verifiedOn: cov.verifiedOn, uncovered: cov.uncovered };
+  return { kind: 'ok', stored, verifiedOn: cov.verifiedOn, uncovered: cov.uncovered, capturedDiffs };
 };
 
 /** flush 被跳过的原因 → 给用户看的一句话 */
@@ -716,6 +815,14 @@ export const verifyMigration = async (
     ...(selection ? { selection } : {}),
   });
   const coverage = { verifiedOn: outcome.verifiedOn, uncovered: outcome.uncovered };
+  const engineDiffs = formatEngineDiffs(
+    o.to,
+    [...outcome.capturedDiffs.entries()].map(([engineVersion, pair]) => ({
+      engineVersion,
+      diff: pair.up,
+    })),
+  );
+  const diffField = engineDiffs.length ? { engineDiffs } : {};
   // 报告里的步骤沿用规划器的 kind / target（与 GET /migration 一致），带上冻结时的 transactional
   const withTx = (planned: Step[], script: ScriptStep[]) =>
     planned.map((x, i) => ({ ...x, transactional: script[i]!.transactional }));
@@ -723,7 +830,7 @@ export const verifyMigration = async (
   const { at: _at, ...stored } = outcome.stored;
   switch (outcome.kind) {
     case 'ok':
-      return { ...stored, ...steps, code: null, ...coverage };
+      return { ...stored, ...steps, code: null, ...coverage, ...diffField };
     case 'failed':
       if (outcome.readback)
         // 读回不一致说明写入层 / 规范化有缺陷（ADR 0017 决定 3）：和发布一样记日志便于定位，不自动修复
@@ -736,6 +843,7 @@ export const verifyMigration = async (
         ...steps,
         code: outcome.readback ? 'readback_mismatch' : 'verify_failed',
         ...coverage,
+        ...diffField,
       };
     case 'unmatched':
       // 影子库都通过了，但发布会被拒绝：ok 为 false，只看 ok 的调用方不会把它当成可以发布（记录里仍是各影子库的真实结论）
@@ -746,6 +854,7 @@ export const verifyMigration = async (
         code: 'no_matching_shadow',
         reason: outcome.reason,
         ...coverage,
+        ...diffField,
       };
   }
 };

@@ -1,5 +1,5 @@
 // 认领与接入已有历史：全面按 dialect 派发至 EngineAdapter。
-import { type Dialect, stableJson } from '@dowel/core';
+import { type Dialect, isVersionEngineDiffEmpty, stableJson, type VersionEngineDiff } from '@dowel/core';
 import {
   activePath,
   type ClaimInput,
@@ -126,6 +126,8 @@ export type AttachInspection =
       retiredAheadIds: string[];
       /** 合并后产生了新的活跃链头时对应的版本行；仅补齐已作废岔路时为 null */
       newActiveHead: HistoryVersionRow | null;
+      /** 目标库历史自带的增量读回差异（ADR 02 第 2 节 / ADR 07 第 7 节，`versionId → engineVersion → VersionEngineDiff`） */
+      engineDiffs: Record<string, Record<string, VersionEngineDiff>>;
       claim: ReturnType<typeof claimOf>;
     };
 
@@ -229,6 +231,18 @@ export const inspectAttach = async (
   const byId = new Map<string, ChainVersion>(chain.map((v) => [v.id, v]));
   for (const r of missing) byId.set(r.versionId, rowToChainVersion(r, retiredSet.has(r.versionId)));
   const current = state.current ? (byId.get(state.current) ?? null) : null;
+  const engineDiffs: Record<string, Record<string, VersionEngineDiff>> = {};
+  for (const r of state.versions) {
+    if (!r.engineVersion || !r.versionDiff || isVersionEngineDiffEmpty(r.versionDiff)) continue;
+    let perVer = engineDiffs[r.versionId];
+    if (!perVer) {
+      perVer = {};
+      engineDiffs[r.versionId] = perVer;
+    }
+    if (!Object.hasOwn(perVer, r.engineVersion)) {
+      perVer[r.engineVersion] = r.versionDiff;
+    }
+  }
   return {
     hasHistory: true,
     state,
@@ -236,6 +250,7 @@ export const inspectAttach = async (
     aheadVersions: missing,
     retiredAheadIds,
     newActiveHead,
+    engineDiffs,
     claim: claimOf(state, instanceId),
   };
 };

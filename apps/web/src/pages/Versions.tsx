@@ -39,6 +39,7 @@ import {
   unretireSpan,
 } from '../components/VersionLifecycle.tsx';
 import {
+  EngineVersionDiffs,
   EnvVersionList,
   RiskNote,
   useVersionName,
@@ -529,6 +530,7 @@ const VersionDetailView = ({ vid }: { vid: string }) => {
           {version.verifiedOn.length > 0 && (
             <p className="hint">{t('versions.verifiedOn', { versions: version.verifiedOn.join(' · ') })}</p>
           )}
+          <EngineVersionDiffs diffs={version.engineDiffs} />
           {!editing && dir === 'up' && <RiskNote report={report} />}
           {editing ? (
             <StepsEditor detail={version} onDone={() => setEditing(false)} />

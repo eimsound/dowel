@@ -10,6 +10,7 @@ import { DiffList } from './ExecDialog.tsx';
 import { Modal } from './Modal.tsx';
 import { useToast } from './Toasts.tsx';
 import { Banner } from './ui.tsx';
+import { ReverifyUpgradeHint } from './VersionStatus.tsx';
 
 export const RepairDialog = ({
   pid,
@@ -74,6 +75,7 @@ export const RepairDialog = ({
         {r && (
           <>
             <p className="m-0 text-text-2">{t('dr.repairIntro', { number: r.versionNumber ?? '?' })}</p>
+            <ReverifyUpgradeHint version={r.unverifiedEngineVersion} />
             {r.risks.drops > 0 && (
               <Banner kind="warn" role="status">
                 {t('dr.repairDrops', { count: r.risks.drops })}

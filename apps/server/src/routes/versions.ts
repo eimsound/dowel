@@ -61,6 +61,12 @@ import { WorkingChangedError } from '../rooms.ts';
 import { scrubSecrets } from '../secrets.ts';
 import { ShadowConfigChangedError, ShadowError } from '../shadow.ts';
 import {
+  deleteVersionEngineDiffs,
+  formatEngineDiffs,
+  loadVersionEngineDiffRows,
+  saveBidirectionalVersionDiffs,
+} from '../version-diffs.ts';
+import {
   activeHead,
   activeHeadWithModel,
   analyzeUnretire,
@@ -255,6 +261,7 @@ export const registerVersions = (app: Hono<Env>, ctx: AppContext) => {
         checkDown: true,
         planOpts,
         scope: a.schemas?.length ? a.schemas : null,
+        checkNormalizationSelfTest: true,
       });
     } catch (e) {
       if (!(e instanceof ShadowError) || e instanceof ShadowConfigChangedError) throw e;
@@ -344,6 +351,16 @@ export const registerVersions = (app: Hono<Env>, ctx: AppContext) => {
             a.schemas?.length ? JSON.stringify(a.schemas) : null,
           ],
         );
+        // ADR 07 第 7 节：双向记录各外部数据库完整版本的增量读回差异（稀疏存储，不修改 versions.model / verify_report）
+        if (outcome.capturedDiffs.size > 0) {
+          await saveBidirectionalVersionDiffs(tx, {
+            versionId: id,
+            parentId: parent?.id ?? null,
+            checkDown: true,
+            diffsByEngine: outcome.capturedDiffs,
+            recordedAt: verifiedAt,
+          });
+        }
       });
     } catch (e) {
       // (project_id, number) 唯一索引兜底：两个发布同时通过了上面的检查
@@ -431,6 +448,7 @@ export const registerVersions = (app: Hono<Env>, ctx: AppContext) => {
           where id = $1`,
         [v.id, JSON.stringify(up), JSON.stringify(down), checksum, true],
       );
+      await deleteVersionEngineDiffs(tx, v.id);
       return true;
     });
     if (changed)
@@ -495,13 +513,28 @@ export const registerVersions = (app: Hono<Env>, ctx: AppContext) => {
         JSON.stringify((report.readbackDiff ?? []).slice(0, 10)),
       );
     // 只在脚本没有被同时改动时写回（checksum 没变）；否则这份报告属于旧脚本，丢弃
-    const written = await db.query<{ id: string }>(
-      `update versions set verified_at = $3, verify_report = $4::text::jsonb
-        where id = $1 and checksum = $2 returning id`,
-      [v.id, v.checksum, verifiedAt, JSON.stringify(report)],
-    );
-    if (!written.length)
+    const written = await db.transaction(async (tx) => {
+      const updated = await tx.query<{ id: string }>(
+        `update versions set verified_at = $3, verify_report = $4::text::jsonb
+          where id = $1 and checksum = $2 returning id`,
+        [v.id, v.checksum, verifiedAt, JSON.stringify(report)],
+      );
+      if (!updated.length) return false;
+      if (outcome.capturedDiffs.size > 0) {
+        await saveBidirectionalVersionDiffs(tx, {
+          versionId: v.id,
+          parentId: v.parentId,
+          checkDown,
+          diffsByEngine: outcome.capturedDiffs,
+          recordedAt: report.at,
+        });
+      }
+      return true;
+    });
+    if (!written)
       throw new HTTPException(409, { message: '验证期间脚本被改动了，这次的结果作废，请重新验证' });
+    const diffRows = await loadVersionEngineDiffRows(db, v.id);
+    const engineDiffs = formatEngineDiffs(v.model, diffRows);
     await audit(
       db,
       c,
@@ -529,6 +562,7 @@ export const registerVersions = (app: Hono<Env>, ctx: AppContext) => {
       verifiedAt,
       verifiedOn: outcome.verifiedOn,
       uncovered: outcome.uncovered,
+      ...(engineDiffs.length ? { engineDiffs } : {}),
     });
   });
 

@@ -1,7 +1,7 @@
 // MSSQL 目标库里的 Dowel 迁移历史：固定放在 [dowel] schema 下，
 // 包含 [dowel].[meta] / [dowel].[projects] / [dowel].[versions] / [dowel].[history] / [dowel].[claims]；
 // 用 AFTER UPDATE, DELETE 触发器保护只追加语义，用独占单连接上的 Session 级 sp_getapplock 实现项目互斥锁。
-import { type Model, mssqlIdent } from '@dowel/core';
+import { type Model, mssqlIdent, type VersionEngineDiff } from '@dowel/core';
 
 import { HISTORY_FORMAT, readSteps } from '../history-common.ts';
 import { canonicalSteps, stepsChecksum } from '../steps.ts';
@@ -51,6 +51,8 @@ const toVersionRow = (r: Record<string, unknown>): HistoryVersionRow => {
     checksum: asStr(r.checksum),
     model: parseJson<Model>(r.model),
     fingerprint: asStr(r.fingerprint),
+    engineVersion: asOptStr(r.engine_version),
+    versionDiff: r.version_diff ? parseJson<VersionEngineDiff | null>(r.version_diff) : null,
     publishedAt: asStr(r.published_at),
     publishedBy: asOptStr(r.published_by),
   };
@@ -320,6 +322,8 @@ const ensureHistory = async (db: Db): Promise<void> => {
           [checksum] NVARCHAR(128) NOT NULL,
           [model] NVARCHAR(MAX) NOT NULL,
           [fingerprint] NVARCHAR(128) NOT NULL,
+          [engine_version] NVARCHAR(128) NULL,
+          [version_diff] NVARCHAR(MAX) NULL,
           [published_at] NVARCHAR(64) NOT NULL,
           [published_by] NVARCHAR(128) NULL,
           CONSTRAINT [PK_dowel_versions] PRIMARY KEY ([project_id], [version_id]),
@@ -455,8 +459,8 @@ const recordVersion = async (db: Db, row: HistoryVersionRow): Promise<void> => {
     await db.query(
       `INSERT INTO ${S}.[versions]
          ([project_id], [version_id], [number], [parent_id], [name], [scope], [up_steps], [down_steps],
-          [checksum], [model], [fingerprint], [published_at], [published_by])
-       VALUES (@p1, @p2, @p3, @p4, @p5, @p6, @p7, @p8, @p9, @p10, @p11, @p12, @p13)`,
+          [checksum], [model], [fingerprint], [engine_version], [version_diff], [published_at], [published_by])
+       VALUES (@p1, @p2, @p3, @p4, @p5, @p6, @p7, @p8, @p9, @p10, @p11, @p12, @p13, @p14, @p15)`,
       [
         row.projectId,
         row.versionId,
@@ -469,6 +473,8 @@ const recordVersion = async (db: Db, row: HistoryVersionRow): Promise<void> => {
         row.checksum,
         JSON.stringify(row.model),
         row.fingerprint,
+        row.engineVersion ?? null,
+        row.versionDiff ? JSON.stringify(row.versionDiff) : null,
         row.publishedAt,
         row.publishedBy,
       ],

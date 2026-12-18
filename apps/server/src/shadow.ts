@@ -15,6 +15,7 @@ import {
   plan,
   setMssqlInferredNotNull,
   type Step,
+  type VersionEngineDiff,
 } from '@dowel/core';
 import {
   type Db,
@@ -54,11 +55,23 @@ export interface ShadowVerifyScriptsOptions extends VerifyScriptsOptions {
   skipRisk?: boolean;
 }
 
+/**
+ * 影子库验证返回的服务端内部报告（扩展 VerifyReport）：
+ * `capturedDiffs` 仅在服务端内存流传，供发布 / 重新验证 / 接手写入平台库 `version_engine_diffs`，
+ * 绝不进 `versions.verify_report` JSON 或 HTTP 响应正文（ADR 07 第 7 节）。
+ */
+export interface ShadowVerifyReport extends VerifyReport {
+  capturedDiffs?: {
+    up: VersionEngineDiff | null;
+    down: VersionEngineDiff | null;
+  };
+}
+
 export interface Shadow {
   /** 在空的影子库里执行一段已检查过的 DDL（assertImportable），读出结构并导入成 IR（只读 schema 范围内的） */
   importSql(sql: ImportableSql): Promise<Model>;
   /** 闭环验证 from → to，并分析每一步的锁和重写 */
-  verify(from: Model, to: Model, opts?: PlanOptions): Promise<VerifyReport>;
+  verify(from: Model, to: Model, opts?: PlanOptions): Promise<ShadowVerifyReport>;
   /**
    * 闭环验证**给定的脚本**（冻结的 up / down，可能被人工改过），不重新 plan：建 from → 执行 up → 必须等于 to →
    * 执行 down → 必须等于 from，并分析 up 每一步的锁和重写。
@@ -69,7 +82,7 @@ export interface Shadow {
     up: ScriptStep[],
     down: ScriptStep[],
     options?: ShadowVerifyScriptsOptions,
-  ): Promise<VerifyReport>;
+  ): Promise<ShadowVerifyReport>;
   /**
    * 派生数据（04-ir-design.md 2.6）：建出 prev（已规范化的版本）并执行到 next 的迁移（若规划抛 `PlanError`，
    * 或非空 prev 建库遇非基础设施 `StepError` 且无依赖或父对象改名的不透明对象，则回退为从空库直接建出 next），
@@ -450,21 +463,25 @@ export const assertImportable = (sql: string, dialect: Dialect = 'pg'): Importab
 };
 
 /**
- * verifier 的结果 → 影子库报告：ok 要求两份快照一致且读回核对没有差异（verifyPassed，ADR 0017 决定 2）。
- * readback 本身不发给客户端，换成 readbackTotal / readbackDiff 明细。
+ * verifier 的结果 → 影子库报告（ADR 07 第 7 节）：
+ * - SQLite 内置引擎要求零读回差异（verifyPassed）；不通过时把 readback 转成 readbackTotal / readbackDiff 错误明细；
+ * - 外部影子库方言（PG / MySQL / SQL Server）闭环一致即通过，差异通过 `capturedDiffs` 交给服务端写入 `version_engine_diffs`，
+ *   不作为错误明细。
  */
-const reportOf = (r: VerifyResult, risk: { risks: StepRisk[]; riskError?: string }): VerifyReport => {
-  const { readback: _readback, ...rest } = r;
-  const rb = readbackItemsOf(r);
+const reportOf = (r: VerifyResult, risk: { risks: StepRisk[]; riskError?: string }): ShadowVerifyReport => {
+  const { readback: _readback, versionDiffs, dialect: _dialect, ...rest } = r;
+  const ok = verifyPassed(r);
+  const rb = ok ? { total: 0, items: [] } : readbackItemsOf(r);
   return {
     ...rest,
-    ok: verifyPassed(r),
+    ok,
     ...risk,
     error: null,
     shadowMajor: r.shadowMajor,
     shadowVersionNum: r.shadowVersionNum,
     engineVersion: r.engineVersion ?? null,
     ...(rb.total ? { readbackTotal: rb.total, readbackDiff: rb.items } : {}),
+    ...(versionDiffs ? { capturedDiffs: versionDiffs } : {}),
   };
 };
 
@@ -742,7 +759,7 @@ export const shadowOps = (
     up: ScriptStep[],
     down: ScriptStep[],
     options?: ShadowVerifyScriptsOptions,
-  ): Promise<VerifyReport> => {
+  ): Promise<ShadowVerifyReport> => {
     const d = await db();
     const dDialect = to.dialect;
     try {
@@ -777,7 +794,7 @@ export const shadowOps = (
       return failedReport(e, statementTimeoutMs, dDialect);
     }
   },
-  verify: async (from: Model, to: Model, opts?: PlanOptions): Promise<VerifyReport> => {
+  verify: async (from: Model, to: Model, opts?: PlanOptions): Promise<ShadowVerifyReport> => {
     const d = await db();
     const dDialect = to.dialect;
     try {

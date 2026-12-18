@@ -2,7 +2,13 @@
 import { type Dialect, scrubSecrets } from '@dowel/core';
 import { type Db, getEngine, HistoryError, indexTree, routeBetween } from '@dowel/engines';
 
-import { diffAgainst } from './compare.ts';
+import {
+  diffAgainst,
+  needsReverifyForEngine,
+  REVERIFY_UPGRADE_HINT,
+  snapshotEngineVersion,
+  versionModelForEngine,
+} from './compare.ts';
 import { ExecutorError } from './errors.ts';
 import { ensureHistoryMapped } from './execute.ts';
 import { assertPlatformChain, assertTargetHistory, readState } from './state.ts';
@@ -124,13 +130,25 @@ const markLocked = async (o: MarkOptions, seen: (current: string | null) => void
           `环境已经记在 ${label(to)}，不需要标记。如果线上结构和它对不上，那是漂移，请先处理漂移`,
         );
       const snapshot = await engine.readSnapshot(conn, to.scope);
-      const diff = diffAgainst(snapshot, to.model);
-      if (diff.total)
+      const targetEngineVersion = snapshotEngineVersion(snapshot, dialect);
+      const { model: expectedModel } = versionModelForEngine(to, targetEngineVersion);
+      const diff = diffAgainst(snapshot, expectedModel);
+      if (diff.total) {
+        const reverifyVer = needsReverifyForEngine(dialect, to, targetEngineVersion)
+          ? targetEngineVersion
+          : undefined;
         throw new ExecutorError(
           'mark_mismatch',
-          `线上结构和 ${label(to)} 的模型不一致（${diff.total} 处差异），不能标记。标记只记录“已经到达这个版本”，不改库：请先把库改成这个版本的样子`,
-          { diff: diff.items, diffTotal: diff.total, versionId: to.id, number: to.number },
+          `线上结构和 ${label(to)} 的模型不一致（${diff.total} 处差异），不能标记。标记只记录“已经到达这个版本”，不改库：请先把库改成这个版本的样子${reverifyVer ? `。${REVERIFY_UPGRADE_HINT}` : ''}`,
+          {
+            diff: diff.items,
+            diffTotal: diff.total,
+            versionId: to.id,
+            number: to.number,
+            ...(reverifyVer ? { unverifiedEngineVersion: reverifyVer } : {}),
+          },
         );
+      }
       const route = routeBetween(byId, cur?.id ?? null, to.id);
       if (!route) throw new ExecutorError('chain_broken', '平台库里的版本树断裂，无法计算标记路线');
       const direction: MarkPlan['direction'] =
@@ -199,7 +217,8 @@ const markLocked = async (o: MarkOptions, seen: (current: string | null) => void
               claimedAt: new Date().toISOString(),
               claimedBy: o.executedBy,
             });
-          for (const v of plan.skipped)
+          for (const v of plan.skipped) {
+            const { diff: versionDiff } = versionModelForEngine(v, targetEngineVersion);
             await engine.history.recordVersion(conn, {
               projectId: o.projectId,
               versionId: v.id,
@@ -212,9 +231,12 @@ const markLocked = async (o: MarkOptions, seen: (current: string | null) => void
               checksum: v.checksum,
               model: v.model,
               fingerprint: v.id === to.id ? plan.fingerprint : '',
+              engineVersion: targetEngineVersion,
+              versionDiff,
               publishedAt: v.publishedAt,
               publishedBy: v.publishedBy,
             });
+          }
           const id = await engine.history.startRun(conn, {
             projectId: o.projectId,
             fromVersion: plan.from?.id ?? null,

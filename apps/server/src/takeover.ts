@@ -4,8 +4,15 @@
 // （ADR 0003）。恢复就是把这些原样写回平台库：对象 ID 不变，所以接手之后改名仍然是 RENAME，不是先删后加。
 //
 // 这个文件只放“读目标库 + 影子库验证 + 写平台库”的函数，路由（routes/takeover.ts / routes/claims.ts）负责权限、进度和审计。
-import type { StoredVerifyReport, VerifyReport } from '@dowel/api';
-import { type Dialect, getDialect, type Model } from '@dowel/core';
+import type { StoredVerifyReport, VerifyRecord, VerifyReport } from '@dowel/api';
+import {
+  deepEqual,
+  type Dialect,
+  getDialect,
+  isVersionEngineDiffEmpty,
+  type Model,
+  type VersionEngineDiff,
+} from '@dowel/core';
 import { type Db, HistoryError, type HistoryVersionRow, ScopeError } from '@dowel/engines';
 import { ExecutorError, type MergedHistory, readState, type TargetState } from '@dowel/executor';
 import { HTTPException } from 'hono/http-exception';
@@ -15,10 +22,12 @@ import { syncEnvCache } from './envs.ts';
 import { classifyError } from './executions.ts';
 import { SecretError, scrubSecrets } from './secrets.ts';
 import {
+  recordOf,
   type Shadow,
   ShadowConfigChangedError,
   ShadowError,
   ShadowShuttingDownError,
+  type ShadowVerifyReport,
   storedReport,
 } from './shadow.ts';
 import { prepareShadow, type Shadows, type ShadowSource, type TrackedEphemeralShadow } from './shadows.ts';
@@ -27,8 +36,11 @@ import {
   ConnectError,
   type ConnectionGuard,
   connectTarget,
+  dropSameInstanceShadow,
   type PreparedShadow,
 } from './targets.ts';
+import { saveCollectedVersionDiffs } from './version-diffs.ts';
+import { mergeRecords } from './versions.ts';
 
 export type { PreparedShadow };
 
@@ -86,6 +98,104 @@ export const unionScopes = (
 export interface PickedShadow extends PreparedShadow {
   tracked?: TrackedEphemeralShadow;
 }
+
+export interface VersionedShadowSource extends ShadowSource {
+  /** 环境的数据库完整版本号（尚未探测为 null） */
+  engineVersion: string | null;
+  /** 环境的数值版本号（用于升序排序，未知为 null） */
+  engineVersionNum: number | null;
+}
+
+export interface PickedVersionShadow extends PickedShadow {
+  /** 选它时依据的环境完整版本号（验证时以影子库实测版本为准） */
+  engineVersion: string | null;
+}
+
+/** 同版本组内候选环境选影优先级（与 Shadows.forProjectEngineVersions 一致）：显式 shadowUrl > 非生产 > 允许同实例生产 > 其余 */
+const sourcePriority = (s: ShadowSource): number => {
+  if (s.shadowUrl) return 0;
+  if (!s.production) return 1;
+  if (s.allowSameInstance) return 2;
+  return 3;
+};
+
+/**
+ * 按参与环境的**数据库完整版本号**分组挑选影子库（ADR 02 第 5 节 / ADR 07 第 7 节）：
+ * - SQLite（内置影子库）：返回 1 个内存影子库；
+ * - 外部方言：每个不同完整版本号按 `显式 shadowUrl > 非生产 > 允许同实例生产` 挑出 1 个代表影子库，按数值版本升序；
+ *   某个完整版本组没有可用影子库时跳过该组（该环境留作未覆盖，后续可通过重新验证补齐），
+ *   仅当所有组都拿不到可用影子库时抛 `TakeoverRejected('shadow_unavailable', …)`。
+ * 若中途遇到配置变更 / 服务停机 / 非 ShadowError 异常，先关闭已建好的句柄并清理新建的同实例影子库再抛出。
+ */
+export const pickShadowsByEngineVersion = async (
+  sources: VersionedShadowSource[],
+  schemas: string[] | null,
+  guard?: ConnectionGuard,
+  dialect: Dialect = 'pg',
+  shadows?: Shadows,
+): Promise<PickedVersionShadow[]> => {
+  if (!getDialect(dialect).capabilities.requiresExternalShadow) {
+    const picked = await pickShadow([], schemas, guard, dialect, shadows);
+    return [{ ...picked, engineVersion: null }];
+  }
+  if (!sources.length)
+    throw new TakeoverRejected(
+      'shadow_unavailable',
+      '没有可用的影子库：请先为至少一个环境配置独立影子库连接串，或允许使用同实例影子库',
+    );
+  const groups = new Map<string | null, { num: number | null; rows: VersionedShadowSource[] }>();
+  for (const s of sources) {
+    const key = s.engineVersion;
+    const g = groups.get(key);
+    if (g) g.rows.push(s);
+    else groups.set(key, { num: key === null ? null : s.engineVersionNum, rows: [s] });
+  }
+  const ordered = [...groups.entries()].sort(([ka, a], [kb, b]) => {
+    if (ka === null || kb === null) return ka === null ? (kb === null ? 0 : 1) : -1;
+    return (a.num ?? 0) - (b.num ?? 0) || ka.localeCompare(kb);
+  });
+
+  const picked: PickedVersionShadow[] = [];
+  const reasons: string[] = [];
+  try {
+    for (const [engineVersion, g] of ordered) {
+      const candidates = [...g.rows].sort((a, b) => sourcePriority(a) - sourcePriority(b));
+      for (const env of candidates) {
+        const token = shadows?.ephemeralToken();
+        try {
+          const prepared = await prepareShadow(env, schemas, guard, dialect);
+          if (!shadows) {
+            picked.push({ ...prepared, engineVersion });
+          } else {
+            const urls = env.shadowUrl ? [env.url, env.shadowUrl] : [env.url];
+            const tracked = await shadows.trackEphemeral(prepared.shadow, { urls, token });
+            picked.push({ ...prepared, shadow: tracked.shadow, tracked, engineVersion });
+          }
+          break;
+        } catch (e) {
+          if (!(e instanceof ShadowError) || e instanceof ShadowConfigChangedError) throw e;
+          reasons.push(scrubSecrets(e.message));
+        }
+      }
+    }
+  } catch (e) {
+    const skipDrop = e instanceof ShadowShuttingDownError || e instanceof ShadowConfigChangedError;
+    for (const p of picked) {
+      await (p.tracked ? p.tracked.close() : p.shadow.close()).catch(() => {});
+      if (p.created && !skipDrop && !shadows?.isClosed) {
+        await dropSameInstanceShadow(p.created.targetUrl, p.created.name, guard, dialect).catch(() => {});
+      }
+    }
+    throw e;
+  }
+
+  if (!picked.length)
+    throw new TakeoverRejected(
+      'shadow_unavailable',
+      `找不到可用的影子库，无法验证迁移版本链：${reasons[0] ?? '没有配置影子库'}`,
+    );
+  return picked;
+};
 
 /**
  * 从候选环境中挑选第一个可用的影子库：优先使用配置了独立 shadowUrl 的环境，其余按原顺序尝试。
@@ -149,28 +259,130 @@ const formatVerifyFailure = (v: Pick<HistoryVersionRow, 'number' | 'name'>, repo
   return `版本 v${v.number}「${v.name}」在影子库闭环验证失败：${reason}`;
 };
 
-/**
- * 按 parentId 追溯父模型并在影子库中闭环验证版本树（ADR 0012 / 0013）：
- * - 接手整棵版本树时 existingModels 为空（首版本按其 scope 建空库模型起跑）；
- * - 接入领先环境时 existingModels 传入原平台全部已有版本的模型映射（支持按 parentId 追溯分叉）；
- * - 按编号升序验证，确保父版本先于子版本进入 modelById；任意一个版本失败或影子库不可用立即拒绝。
- */
-export const verifyVersionChain = async (o: {
+export interface VerifyChainTarget {
   shadow: Shadow;
   shadowLabel: string;
+  /** 选影时依据的环境完整版本号（验证时优先使用影子库实测版本） */
+  engineVersion?: string | null;
+  /** 每个版本执行 verifyScripts 之前调用（用于复核临时影子库句柄配置 / 白名单 / 停机状态，Issue #182） */
+  beforeVersion?: (v: HistoryVersionRow, index: number, total: number) => Promise<void> | void;
+}
+
+export interface VerifyVersionChainResult {
+  reports: Map<string, StoredVerifyReport>;
+  /**
+   * 影子库验证阶段采集到的版本增量差异：versionId → engineVersion → VersionEngineDiff | null。
+   * 显式保留 `null` 表示影子库已实测该 `(versionId, engineVersion)` 为零差异，合并时可覆盖目标库历史里过时或被篡改的差异。
+   */
+  engineDiffs: Record<string, Record<string, VersionEngineDiff | null>>;
+}
+
+/**
+ * 合并目标库历史里携带的版本差异与影子库验证采集到的差异：
+ * 同一 `(versionId, engineVersion)` 以本实例影子库实测结果为准——若影子库实测为零差异（`null`），
+ * 显式移除目标库历史中可能过时或被篡改的差异；未在本轮验证的引擎版本保留历史差异。
+ */
+export const mergeCollectedEngineDiffs = (
+  historyDiffs: Readonly<Record<string, Readonly<Record<string, VersionEngineDiff>>>> | undefined,
+  shadowDiffs: Readonly<Record<string, Readonly<Record<string, VersionEngineDiff | null>>>> | undefined,
+): Record<string, Record<string, VersionEngineDiff>> => {
+  const out: Record<string, Record<string, VersionEngineDiff>> = {};
+  if (historyDiffs) {
+    for (const [vid, byEngine] of Object.entries(historyDiffs)) {
+      for (const [ev, diff] of Object.entries(byEngine)) {
+        if (isVersionEngineDiffEmpty(diff)) continue;
+        out[vid] ??= {};
+        out[vid]![ev] = diff;
+      }
+    }
+  }
+  if (shadowDiffs) {
+    for (const [vid, byEngine] of Object.entries(shadowDiffs)) {
+      for (const [ev, diff] of Object.entries(byEngine)) {
+        if (!diff || isVersionEngineDiffEmpty(diff)) {
+          if (out[vid]) {
+            delete out[vid]![ev];
+            if (Object.keys(out[vid]!).length === 0) delete out[vid];
+          }
+          continue;
+        }
+        out[vid] ??= {};
+        out[vid]![ev] = diff;
+      }
+    }
+  }
+  return out;
+};
+
+/**
+ * 汇总平台已有版本（`existingIds`）在接入阶段收集到的差异（保留影子库实测零差异 `null`，
+ * 以便与平台已存差异行核对一致性，同时覆盖目标库历史中的过时/篡改差异）。
+ */
+export const collectExistingVersionDiffs = (
+  existingIds: ReadonlySet<string>,
+  historyDiffs: Readonly<Record<string, Readonly<Record<string, VersionEngineDiff>>>> | undefined,
+  shadowDiffs: Readonly<Record<string, Readonly<Record<string, VersionEngineDiff | null>>>> | undefined,
+): Record<string, Record<string, VersionEngineDiff | null>> => {
+  const out: Record<string, Record<string, VersionEngineDiff | null>> = {};
+  if (historyDiffs) {
+    for (const [vid, byEngine] of Object.entries(historyDiffs)) {
+      if (!existingIds.has(vid)) continue;
+      for (const [ev, diff] of Object.entries(byEngine)) {
+        if (isVersionEngineDiffEmpty(diff)) continue;
+        out[vid] ??= {};
+        out[vid]![ev] = diff;
+      }
+    }
+  }
+  if (shadowDiffs) {
+    for (const [vid, byEngine] of Object.entries(shadowDiffs)) {
+      if (!existingIds.has(vid)) continue;
+      for (const [ev, diff] of Object.entries(byEngine)) {
+        out[vid] ??= {};
+        out[vid]![ev] = diff && !isVersionEngineDiffEmpty(diff) ? diff : null;
+      }
+    }
+  }
+  return out;
+};
+
+/**
+ * 按 parentId 追溯父模型并在影子库中闭环验证版本树（ADR 02 第 5 节 / ADR 07 第 7 节）：
+ * - 支持多目标影子库（每个不同完整数据库版本号一个代表），合并验证记录并收集各引擎版本的增量读回差异；
+ * - 接手整棵版本树时 existingModels 为空（首版本按其 scope 建空库模型起跑）；
+ * - 接入领先环境时 existingModels 传入原平台全部已有版本的模型映射（支持按 parentId 追溯分叉）；
+ * - 按编号升序验证，确保父版本先于子版本进入 modelById；单个影子库不可达时记录并跳过（该版本留作未覆盖），
+ *   仅当所有影子库均不可用或任一版本在可用影子库验证失败时拒绝。
+ */
+export const verifyVersionChain = async (o: {
+  /** 多版本影子库列表（优先于 shadow / shadowLabel） */
+  targets?: VerifyChainTarget[];
+  shadow?: Shadow;
+  shadowLabel?: string;
   versions: HistoryVersionRow[];
   existingModels?: ReadonlyMap<string, Model>;
   /** 每个版本执行 verifyScripts 之前调用（用于复核临时影子库句柄配置 / 白名单 / 停机状态，Issue #182） */
   beforeVersion?: (v: HistoryVersionRow, index: number, total: number) => Promise<void> | void;
   onVersion?: (v: HistoryVersionRow, index: number, total: number) => Promise<void> | void;
-}): Promise<Map<string, StoredVerifyReport>> => {
+}): Promise<VerifyVersionChainResult> => {
+  const targets: VerifyChainTarget[] =
+    o.targets && o.targets.length > 0
+      ? o.targets
+      : o.shadow && o.shadowLabel !== undefined
+        ? [{ shadow: o.shadow, shadowLabel: o.shadowLabel }]
+        : [];
   const reports = new Map<string, StoredVerifyReport>();
+  const engineDiffs: Record<string, Record<string, VersionEngineDiff | null>> = {};
   const modelById = new Map<string, Model>(o.existingModels ?? []);
   const ordered = [...o.versions].sort((a, b) => a.number - b.number);
+  const identical =
+    ordered.length > 0 && !getDialect(ordered[0]!.model.dialect).capabilities.requiresExternalShadow;
+  const failedTargets = new Set<number>();
+  const runtimeSkipped: string[] = [];
+
   for (let i = 0; i < ordered.length; i++) {
     const v = ordered[i]!;
     await o.onVersion?.(v, i, ordered.length);
-    await o.beforeVersion?.(v, i, ordered.length);
     const parentModel = v.parentId ? modelById.get(v.parentId) : undefined;
     if (v.parentId && !parentModel)
       throw new TakeoverRejected(
@@ -179,27 +391,88 @@ export const verifyVersionChain = async (o: {
       );
     const from = chainFrom(parentModel ? { model: parentModel } : null, v.model, v.scope);
     const checkDown = !(v.number === 0 && v.downSteps.length === 0);
-    let report: VerifyReport;
-    try {
-      // 与发布、重新验证同一套闭环验证（含读回核对，ADR 0012 / 0017 决定 4）；记录按影子库的数据库完整版本号
-      report = await o.shadow.verifyScripts(from, v.model, v.upSteps, v.downSteps, {
-        checkDown,
-        scope: v.scope?.length ? v.scope : null,
-      });
-    } catch (e) {
-      if (e instanceof ShadowConfigChangedError || e instanceof ShadowShuttingDownError) throw e;
-      if (e instanceof ShadowError)
-        throw new TakeoverRejected(
-          'shadow_unavailable',
-          `验证版本 v${v.number}「${v.name}」时影子库不可用：${scrubSecrets(e.message)}`,
-        );
-      throw e;
+    const at = new Date().toISOString();
+    const freshRecords: VerifyRecord[] = [];
+    const passed: { label: string; engineVersion: string | null }[] = [];
+    let primary: ShadowVerifyReport | null = null;
+
+    for (let tIdx = 0; tIdx < targets.length; tIdx++) {
+      if (failedTargets.has(tIdx)) continue;
+      const target = targets[tIdx]!;
+      await o.beforeVersion?.(v, i, ordered.length);
+      await target.beforeVersion?.(v, i, ordered.length);
+      let report: ShadowVerifyReport;
+      try {
+        // 与发布、重新验证同一套闭环验证（ADR 07 第 7 节）；多版本时只在首个可用影子库做风险分析
+        report = await target.shadow.verifyScripts(from, v.model, v.upSteps, v.downSteps, {
+          checkDown,
+          skipRisk: primary !== null,
+          scope: v.scope?.length ? v.scope : null,
+        });
+      } catch (e) {
+        if (e instanceof ShadowConfigChangedError || e instanceof ShadowShuttingDownError) throw e;
+        if (e instanceof ShadowError) {
+          // 单个引擎版本的影子库运行时不可达时跳过该目标（该环境留作未覆盖），继续验证其余引擎版本；
+          // 仅当全部影子库均不可用时才拒绝（与 verifyOnShadows 一致，ADR 02 第 5 节）
+          failedTargets.add(tIdx);
+          runtimeSkipped.push(scrubSecrets(e.message));
+          continue;
+        }
+        throw e;
+      }
+      const engineVersion = identical
+        ? (report.engineVersion ?? null)
+        : (report.engineVersion ?? target.engineVersion ?? null);
+      report = { ...report, engineVersion };
+      if (!report.ok) {
+        const prefix = engineVersion !== null && !identical ? `[${engineVersion}] ` : '';
+        throw new TakeoverRejected('verify_failed', `${prefix}${formatVerifyFailure(v, report)}`);
+      }
+      primary ??= report;
+      freshRecords.push(recordOf(report, target.shadowLabel, at));
+      passed.push({ label: target.shadowLabel, engineVersion });
+      if (!identical && engineVersion !== null) {
+        const upDiff =
+          report.capturedDiffs?.up && !isVersionEngineDiffEmpty(report.capturedDiffs.up)
+            ? report.capturedDiffs.up
+            : null;
+        engineDiffs[v.versionId] ??= {};
+        engineDiffs[v.versionId]![engineVersion] = upDiff;
+        if (v.parentId && checkDown) {
+          const downDiff =
+            report.capturedDiffs?.down && !isVersionEngineDiffEmpty(report.capturedDiffs.down)
+              ? report.capturedDiffs.down
+              : null;
+          const parentBucket = (engineDiffs[v.parentId] ??= {});
+          if (Object.hasOwn(parentBucket, engineVersion)) {
+            if (!deepEqual(parentBucket[engineVersion], downDiff)) {
+              console.warn(
+                `版本 v${v.number}「${v.name}」在 ${engineVersion} 上回滚得到的父版本 ${v.parentId} 读回差异与已测结果不一致（保留原记录不覆盖）`,
+              );
+            }
+          } else {
+            parentBucket[engineVersion] = downDiff;
+          }
+        }
+      }
     }
-    if (!report.ok) throw new TakeoverRejected('verify_failed', formatVerifyFailure(v, report));
-    reports.set(v.versionId, storedReport(report, o.shadowLabel));
+
+    if (!primary) {
+      throw new TakeoverRejected(
+        'shadow_unavailable',
+        `验证版本 v${v.number}「${v.name}」时影子库不可用：${runtimeSkipped[0] ?? '没有可用的影子库'}`,
+      );
+    }
+    const summary =
+      passed.length === 1 && (identical || passed[0]!.engineVersion === null)
+        ? passed[0]!.label
+        : passed
+            .map((p) => (p.engineVersion !== null ? `${p.label}（${p.engineVersion}）` : p.label))
+            .join(' · ');
+    reports.set(v.versionId, storedReport(primary, summary, { records: mergeRecords([], freshRecords), at }));
     modelById.set(v.versionId, v.model);
   }
-  return reports;
+  return { reports, engineDiffs };
 };
 
 /** 恢复版本并非由当前画布提交序列发布，seq 统一写哨兵值 -1（正常画布提交 seq >= 0） */
@@ -213,12 +486,15 @@ export const insertRestoredVersions = async (
     branch: string;
     versions: HistoryVersionRow[];
     verifiedReports: Map<string, StoredVerifyReport>;
+    engineDiffs?: Readonly<Record<string, Readonly<Record<string, VersionEngineDiff>>>>;
     retiredIds?: ReadonlySet<string>;
     restoredAt?: string;
   },
 ) => {
   const restoredAt = o.restoredAt ?? new Date().toISOString();
+  const insertedIds = new Set<string>();
   for (const v of o.versions) {
+    insertedIds.add(v.versionId);
     const report = o.verifiedReports.get(v.versionId) ?? null;
     const verifiedAt = report?.ok ? report.at : null;
     const retiredAt = o.retiredIds?.has(v.versionId) ? restoredAt : null;
@@ -248,6 +524,13 @@ export const insertRestoredVersions = async (
         retiredAt,
       ],
     );
+  }
+  if (o.engineDiffs) {
+    const filtered: Record<string, Readonly<Record<string, VersionEngineDiff>>> = {};
+    for (const [vid, byEngine] of Object.entries(o.engineDiffs)) {
+      if (insertedIds.has(vid)) filtered[vid] = byEngine;
+    }
+    await saveCollectedVersionDiffs(tx, filtered, restoredAt);
   }
 };
 
@@ -282,6 +565,7 @@ export const restoreChain = async (
     merged: MergedHistory;
     envs: RestoreEnv[];
     verifiedReports: Map<string, StoredVerifyReport>;
+    engineDiffs?: Readonly<Record<string, Readonly<Record<string, VersionEngineDiff>>>>;
     restoredAt?: string;
   },
 ) => {
@@ -301,6 +585,7 @@ export const restoreChain = async (
     branch: o.branch,
     versions: o.merged.versions,
     verifiedReports: o.verifiedReports,
+    engineDiffs: o.engineDiffs ?? o.merged.engineDiffs,
     retiredIds: new Set(o.merged.retired),
     restoredAt: o.restoredAt,
   });

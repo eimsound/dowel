@@ -1,7 +1,7 @@
 // MySQL 服务端目标库驱动：连接、探测、同实例影子库认领与清理、拉取结构。
 import { createHash } from 'node:crypto';
 
-import type { TargetInfo, VerifyReport } from '@dowel/api';
+import type { TargetInfo } from '@dowel/api';
 import { MAX_MYSQL_IDENT, type Model, MYSQL_SHADOW_MARK_TABLE, mysqlIdent } from '@dowel/core';
 import {
   type Db,
@@ -869,8 +869,8 @@ export const mysqlShadow = (
 
   return {
     importSql: (sql) => run((ops) => ops.importSql(sql)),
-    verify: (from, to, opts): Promise<VerifyReport> => run((ops) => ops.verify(from, to, opts)),
-    verifyScripts: (from, to, up, down, options): Promise<VerifyReport> =>
+    verify: (from, to, opts) => run((ops) => ops.verify(from, to, opts)),
+    verifyScripts: (from, to, up, down, options) =>
       run((ops) => ops.verifyScripts(from, to, up, down, options)),
     canonicalize: (prev, next) => run((ops) => ops.canonicalize(prev, next)),
     close: () => session.close(),

@@ -3,7 +3,7 @@
 // 使用独占连接上的 GET_LOCK / RELEASE_LOCK 实现跨实例项目互斥锁（释放失败时销毁连接防锁泄漏）。
 import { createHash } from 'node:crypto';
 
-import { type Model } from '@dowel/core';
+import { type Model, type VersionEngineDiff } from '@dowel/core';
 
 import { HISTORY_FORMAT, readSteps } from '../history-common.ts';
 import { canonicalSteps, stepsChecksum } from '../steps.ts';
@@ -56,6 +56,8 @@ const toVersionRow = (r: Record<string, unknown>): HistoryVersionRow => {
     checksum: asStr(r.checksum),
     model: parseJson<Model>(r.model),
     fingerprint: asStr(r.fingerprint),
+    engineVersion: asOptStr(r.engine_version),
+    versionDiff: r.version_diff ? parseJson<VersionEngineDiff | null>(r.version_diff) : null,
     publishedAt: asStr(r.published_at),
     publishedBy: asOptStr(r.published_by),
   };
@@ -358,6 +360,8 @@ const ensureHistory = async (db: Db): Promise<void> => {
         \`checksum\` VARCHAR(128) NOT NULL,
         \`model\` LONGTEXT NOT NULL,
         \`fingerprint\` VARCHAR(128) NOT NULL,
+        \`engine_version\` VARCHAR(128) NULL,
+        \`version_diff\` LONGTEXT NULL,
         \`published_at\` VARCHAR(64) NOT NULL,
         \`published_by\` VARCHAR(191) NULL,
         PRIMARY KEY (\`project_id\`, \`version_id\`),
@@ -536,8 +540,9 @@ const recordVersion = async (db: Db, row: HistoryVersionRow): Promise<void> => {
     await db.query(
       `INSERT INTO \`dowel_versions\`
          (\`project_id\`, \`version_id\`, \`number\`, \`parent_id\`, \`name\`, \`scope\`,
-          \`up_steps\`, \`down_steps\`, \`checksum\`, \`model\`, \`fingerprint\`, \`published_at\`, \`published_by\`)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          \`up_steps\`, \`down_steps\`, \`checksum\`, \`model\`, \`fingerprint\`, \`engine_version\`, \`version_diff\`,
+          \`published_at\`, \`published_by\`)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         row.projectId,
         row.versionId,
@@ -550,6 +555,8 @@ const recordVersion = async (db: Db, row: HistoryVersionRow): Promise<void> => {
         row.checksum,
         JSON.stringify(row.model),
         row.fingerprint,
+        row.engineVersion ?? null,
+        row.versionDiff ? JSON.stringify(row.versionDiff) : null,
         row.publishedAt,
         row.publishedBy,
       ],

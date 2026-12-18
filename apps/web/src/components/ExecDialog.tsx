@@ -23,7 +23,7 @@ import { streamExec } from '../envs.ts';
 import { Modal } from './Modal.tsx';
 import { PolicySummary } from './PolicyEditor.tsx';
 import { Banner, Sql } from './ui.tsx';
-import { useVersionName, VersionNumber } from './VersionStatus.tsx';
+import { ReverifyUpgradeHint, useVersionName, VersionNumber } from './VersionStatus.tsx';
 
 /** switch（ADR 0013）：环境停在已作废岔路上，经最近公共祖先先回滚再升级到活跃主链上的版本 */
 export type ExecKind = 'execute' | 'rollback' | 'switch';
@@ -176,6 +176,7 @@ const DryRunPanel = ({
           </div>
         </Banner>
         {res.code === 'mark_required' && <p className="hint m-0">{t('envx.exec.markRequiredHint')}</p>}
+        <ReverifyUpgradeHint version={res.details?.unverifiedEngineVersion} />
         {res.details?.diff && res.details.diff.length > 0 && (
           <DiffList items={res.details.diff} total={res.details.diffTotal} />
         )}
@@ -742,6 +743,7 @@ export const ExecDialog = ({
               details?.diff && (
                 <div className="space-y-1.5">
                   <h3 className="section-title">{t('envx.drift.diffTitle')}</h3>
+                  <ReverifyUpgradeHint version={details.unverifiedEngineVersion} />
                   <DiffList items={details.diff} total={details.diffTotal} />
                 </div>
               )}

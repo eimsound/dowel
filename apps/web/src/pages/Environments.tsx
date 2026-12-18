@@ -32,7 +32,12 @@ import { RepairDialog } from '../components/RepairDialog.tsx';
 import { PageHeader } from '../components/Shell.tsx';
 import { useToast } from '../components/Toasts.tsx';
 import { Banner, IconButton } from '../components/ui.tsx';
-import { useVersionName, VersionBadges, VersionNumber } from '../components/VersionStatus.tsx';
+import {
+  ReverifyUpgradeHint,
+  useVersionName,
+  VersionBadges,
+  VersionNumber,
+} from '../components/VersionStatus.tsx';
 import { dialectUiSpec, formatEngineVersion } from '../dialects.ts';
 import { attachRetiredMessage, attachSuccessMessage, useEnvHistory, useEnvStatus, useEnvs } from '../envs.ts';
 import { formatTime } from '../format.ts';
@@ -1020,6 +1025,7 @@ const EnvironmentDetailView = ({ eid }: { eid: string }) => {
                   : t('envx.drift.body', { number: env.drift.summary.versionNumber ?? '?' })}
                 {env.drift.summary.message && <p className="m-0 mt-1">{env.drift.summary.message}</p>}
               </Banner>
+              <ReverifyUpgradeHint version={env.drift.summary.unverifiedEngineVersion} />
               <DiffList items={env.drift.summary.items} total={env.drift.summary.total} />
               {/* 漂移的两个出口，不分主次（ADR 0004） */}
               <div

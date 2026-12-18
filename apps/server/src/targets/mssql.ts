@@ -1,7 +1,7 @@
 // MSSQL 服务端目标库驱动：连接解析（含 host\instance、TLS 默认严格校验）、探测、同实例影子库与扩展属性认领、拉取结构。
 import { createHash } from 'node:crypto';
 
-import type { SchemaInfo, TargetInfo, VerifyReport } from '@dowel/api';
+import type { SchemaInfo, TargetInfo } from '@dowel/api';
 import { MAX_MSSQL_IDENT, type Model, mssqlIdent, mssqlLiteral } from '@dowel/core';
 import {
   abortMssqlDb,
@@ -757,8 +757,8 @@ export const mssqlShadow = (
     });
   return {
     importSql: (sqlText) => run((ops) => ops.importSql(sqlText)),
-    verify: (from, to, opts): Promise<VerifyReport> => run((ops) => ops.verify(from, to, opts)),
-    verifyScripts: (from, to, up, down, options): Promise<VerifyReport> =>
+    verify: (from, to, opts) => run((ops) => ops.verify(from, to, opts)),
+    verifyScripts: (from, to, up, down, options) =>
       run((ops) => ops.verifyScripts(from, to, up, down, options)),
     canonicalize: (prev, next) => run((ops) => ops.canonicalize(prev, next)),
     probeMssqlNotNull: (model, ids) => run((ops) => ops.probeMssqlNotNull(model, ids)),
