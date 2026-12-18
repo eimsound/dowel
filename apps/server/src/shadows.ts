@@ -68,7 +68,7 @@ export interface ProjectEngineShadows {
   identical: boolean;
   /**
    * 规范化首选影子库所属环境的数据库完整版本号（按 `forProjectTarget` 同口径推导：最低已知版本组内首个可用候选）；
-   * 验证时用于同版本自检警告（ADR 09 决定 1：同版本仍出现非空 diff 记 console.warn，不阻塞发布）。
+   * 验证时用于同版本自检警告（ADR 07 第 6 节：发布时新增/修改对象在同版本仍出现非空 diff 记 console.warn，不阻塞发布）。
    */
   normalizationEngineVersion?: string | null;
 }

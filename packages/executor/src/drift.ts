@@ -26,7 +26,7 @@ export type DriftReport =
       diff: DiffResult;
       firstRun?: true;
       needsManual?: { versionId: string | null; direction: 'up' | 'down' | 'baseline' };
-      /** ADR 09：目标库处于该版本尚未验证过且无差异记录的数据库完整版本号（例如目标库刚原地升级） */
+      /** ADR 07 第 7 节：目标库处于该版本尚未验证过且无差异记录的数据库完整版本号（例如目标库刚原地升级） */
       unverifiedEngineVersion?: string;
     }
   | {

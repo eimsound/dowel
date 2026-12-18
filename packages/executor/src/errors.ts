@@ -101,7 +101,7 @@ export interface ExecutorErrorDetails {
   engineVersion?: string | null;
   verifiedOn?: string[];
   /**
-   * ADR 09：漂移或标记不一致时，若目标库处于该版本尚未验证过且无差异记录的数据库完整版本号（例如目标库刚原地升级），
+   * ADR 07 第 7 节：漂移或标记不一致时，若目标库处于该版本尚未验证过且无差异记录的数据库完整版本号（例如目标库刚原地升级），
    * 回退用基准模型比较并附上此版本号，供界面提示用户先在版本详情页重新验证以采集新版本的读回真相。
    */
   unverifiedEngineVersion?: string;

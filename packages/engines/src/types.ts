@@ -78,9 +78,9 @@ export interface HistoryVersionRow {
   checksum: string;
   model: Model;
   fingerprint: string;
-  /** 写入该版本行时的目标库数据库完整版本号（ADR 09；未知或未记录为 null） */
+  /** 写入该版本行时的目标库数据库完整版本号（ADR 02 第 2 节；未知或未记录为 null） */
   engineVersion?: string | null;
-  /** 该完整版本号相对基准模型 `model` 的增量读回差异（ADR 09；无差异为 null） */
+  /** 该完整版本号相对基准模型 `model` 的增量读回差异（ADR 02 第 2 节；无差异为 null） */
   versionDiff?: VersionEngineDiff | null;
   publishedAt: string;
   publishedBy: string | null;

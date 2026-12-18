@@ -3,7 +3,7 @@ import { describe, expect, test } from 'vitest';
 
 import { getEngine, openSqliteDb, stepsChecksum } from '../src/index.ts';
 
-describe('目标库历史表 engine_version 与 version_diff（ADR 09 决定 6）', () => {
+describe('目标库历史表 engine_version 与 version_diff（ADR 02 第 2 节）', () => {
   test('SQLite dowel_versions 读写 engine_version 与 version_diff，format_version 保持为 1 且 model 保持基准模型', async () => {
     const handle = openSqliteDb(':memory:');
     try {

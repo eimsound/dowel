@@ -58,7 +58,7 @@ export interface ShadowVerifyScriptsOptions extends VerifyScriptsOptions {
 /**
  * 影子库验证返回的服务端内部报告（扩展 VerifyReport）：
  * `capturedDiffs` 仅在服务端内存流传，供发布 / 重新验证 / 接手写入平台库 `version_engine_diffs`，
- * 绝不进 `versions.verify_report` JSON 或 HTTP 响应正文（ADR 09）。
+ * 绝不进 `versions.verify_report` JSON 或 HTTP 响应正文（ADR 07 第 7 节）。
  */
 export interface ShadowVerifyReport extends VerifyReport {
   capturedDiffs?: {
@@ -463,7 +463,7 @@ export const assertImportable = (sql: string, dialect: Dialect = 'pg'): Importab
 };
 
 /**
- * verifier 的结果 → 影子库报告（ADR 09）：
+ * verifier 的结果 → 影子库报告（ADR 07 第 7 节）：
  * - SQLite 内置引擎要求零读回差异（verifyPassed）；不通过时把 readback 转成 readbackTotal / readbackDiff 错误明细；
  * - 外部影子库方言（PG / MySQL / SQL Server）闭环一致即通过，差异通过 `capturedDiffs` 交给服务端写入 `version_engine_diffs`，
  *   不作为错误明细。

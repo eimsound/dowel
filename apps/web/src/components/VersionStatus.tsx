@@ -180,7 +180,7 @@ export const ReadbackTable = ({ items }: { items: ReadbackDiffItem[] }) => {
 };
 
 /**
- * 数据库版本差异（ADR 09）：外部影子库方言在多版本 / 原地升级后读回与基准模型存在差异时中性展示，
+ * 数据库版本差异（ADR 07 第 7 节）：外部影子库方言在多版本 / 原地升级后读回与基准模型存在差异时中性展示，
  * 不作为错误也不阻止发布。每条完整引擎版本使用原生非互斥 <details>/<summary>，展开可核对基准值与引擎读回值。
  */
 export const EngineVersionDiffs = ({ diffs }: { diffs: EngineVersionDiffSummary[] | undefined }) => {
@@ -246,7 +246,7 @@ export const EngineVersionDiffs = ({ diffs }: { diffs: EngineVersionDiffSummary[
   );
 };
 
-/** 原地升级后尚未在该数据库完整版本上重新验证时的引导提示（ADR 09 决定 5） */
+/** 原地升级后尚未在该数据库完整版本上重新验证时的引导提示（ADR 07 第 7 节） */
 export const ReverifyUpgradeHint = ({ version }: { version: string | undefined }) => {
   const { t } = useTranslation();
   if (!version) return null;

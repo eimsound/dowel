@@ -1,4 +1,4 @@
-// 闭环验证的读回核对与每版本读回真相（ADR 09）：
+// 闭环验证的读回核对与每版本读回真相（ADR 07 第 7 节）：
 // - 外部影子库方言（PG / MySQL / SQL Server）：闭环一致即通过，差异采集为相对基准模型的增量 VersionEngineDiff；
 //   effectiveModel(to, diff) 与真实读回完全一致（零 readbackDiff），规范形式产生 null（稀疏不存行）。
 // - SQLite：单内置引擎继续严格零差异读回核对，未规范化写法仍被拒绝（readback_mismatch）。
@@ -47,7 +47,7 @@ const expectRawCapturesDiffAndCanonicalIsNull = async (db: Db, dialect: Exclude<
   const raw = 'qty>0';
   const { from, to } = pair(dialect, raw);
   const r = await verify(db, from, to);
-  // ADR 09：外部影子库方言闭环一致即通过，同时采集增量读回差异
+  // ADR 07 第 7 节：外部影子库方言闭环一致即通过，同时采集增量读回差异
   expect(verifyPassed(r)).toBe(true);
   expect(r.upDiff).toEqual([]);
   expect(r.downDiff).toEqual([]);
@@ -78,7 +78,7 @@ const expectRawCapturesDiffAndCanonicalIsNull = async (db: Db, dialect: Exclude<
   expect(ok.engineVersion).toMatch(/^\d+\.\d+/);
 };
 
-describe('SQLite：严格读回核对保持不变（ADR 09 决定 1）', () => {
+describe('SQLite：严格读回核对保持不变（ADR 07 第 7 节）', () => {
   test('绕过规范化的原文类型在 SQLite 上仍被读回核对拒绝', async () => {
     const from = emptyModel('sqlite');
     createSchema(from, 'main', 's');
@@ -99,14 +99,14 @@ describe('SQLite：严格读回核对保持不变（ADR 09 决定 1）', () => {
   });
 });
 
-describe.skipIf(!PG_URL)('PG：每版本读回真相（ADR 09）', () => {
+describe.skipIf(!PG_URL)('PG：每版本读回真相（ADR 07 第 7 节）', () => {
   const conn = useTestDb('ver_readback');
   test('原文 CHECK 闭环通过并采集精确增量 diff，规范形式 diff 为 null', async () => {
     await expectRawCapturesDiffAndCanonicalIsNull(conn(), 'pg');
   });
 });
 
-describe('MySQL：每版本读回真相（ADR 09）', () => {
+describe('MySQL：每版本读回真相（ADR 07 第 7 节）', () => {
   const getDb = useMysqlTestDb('ver_readback');
   test('原文 CHECK 闭环通过并采集精确增量 diff，规范形式 diff 为 null', async () => {
     const handle = getDb();
@@ -115,7 +115,7 @@ describe('MySQL：每版本读回真相（ADR 09）', () => {
   });
 });
 
-describe('SQL Server：每版本读回真相（ADR 09）', () => {
+describe('SQL Server：每版本读回真相（ADR 07 第 7 节）', () => {
   test('原文 CHECK 闭环通过并采集精确增量 diff，规范形式 diff 为 null', { timeout: 120_000 }, async () => {
     if (!(await getMssqlAdminUrl())) return;
     const shadow = await createTestMssqlDb('ver_readback');

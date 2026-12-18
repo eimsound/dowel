@@ -16,7 +16,7 @@ export interface ChainVersion {
   /** 发布时的完整模型（基准模型）：执行与漂移检查叠加当前引擎完整版本的差异（effectiveModel）后与之比对 */
   model: Model;
   /**
-   * 各数据库完整版本号相对基准模型的增量读回差异（ADR 09，`engineVersion → VersionEngineDiff`）。
+   * 各数据库完整版本号相对基准模型的增量读回差异（ADR 07 第 7 节，`engineVersion → VersionEngineDiff`）。
    * 未收录的目标库完整版本号回退直接与基准模型比较。
    */
   engineDiffs?: Readonly<Record<string, VersionEngineDiff>>;

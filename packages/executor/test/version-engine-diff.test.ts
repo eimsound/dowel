@@ -11,7 +11,7 @@ import {
   type VersionEngineDiff,
 } from '@dowel/core';
 import { getEngine, type HistoryVersionRow, openSqliteDb, stepsChecksum } from '@dowel/engines';
-import { describe, expect, test } from 'vitest';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import { PG_URL, useTestDb } from '../../../test/pg.ts';
 import {
@@ -84,7 +84,11 @@ const makeState = (versions: HistoryVersionRow[]): TargetState => ({
   readbackFailure: null,
 });
 
-describe('多环境接手合并与 version_diff 聚合（ADR 09 决定 6）', () => {
+describe('多环境接手合并与 version_diff 聚合（ADR 02 第 2 节 / ADR 07 第 7 节）', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   test('多环境基准 model 严格一致但各自 engine_version / version_diff 不同时无冲突合并并聚合全部差异', () => {
     const base = basePgModel('qty > 0');
     const diff18: VersionEngineDiff = { patch: { 'k-qty': { set: { expr: '(qty > 0)' } } } };
@@ -124,6 +128,47 @@ describe('多环境接手合并与 version_diff 聚合（ADR 09 决定 6）', ()
     ).toThrowError(ExecutorError);
   });
 
+  test('两环境在同一 (versionId, engineVersion) 上报告冲突的 version_diff 时记警告并丢弃该条历史差异', () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const base = basePgModel('qty > 0');
+    const diffA: VersionEngineDiff = { patch: { 'k-qty': { set: { expr: '(qty > 0)' } } } };
+    const diffB: VersionEngineDiff = { patch: { 'k-qty': { set: { expr: '((qty > 0))' } } } };
+    const diff17: VersionEngineDiff = { patch: { 'k-qty': { set: { expr: '(qty > 0)::bool' } } } };
+
+    // 1. 两个非空 diff 冲突
+    const merged1 = mergeHistories([
+      {
+        name: 'env-a',
+        state: makeState([makeHistoryRow('v1', 1, base, { engineVersion: '18.0', versionDiff: diffA })]),
+      },
+      {
+        name: 'env-b',
+        state: makeState([makeHistoryRow('v1', 1, base, { engineVersion: '18.0', versionDiff: diffB })]),
+      },
+      {
+        name: 'env-c',
+        state: makeState([makeHistoryRow('v1', 1, base, { engineVersion: '17.2', versionDiff: diff17 })]),
+      },
+    ]);
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('冲突的读回差异'));
+    expect(merged1.engineDiffs).toEqual({ v1: { '17.2': diff17 } });
+
+    // 2. 非空 diff 与零差异 (null) 冲突，同样丢弃
+    warnSpy.mockClear();
+    const merged2 = mergeHistories([
+      {
+        name: 'env-a',
+        state: makeState([makeHistoryRow('v1', 1, base, { engineVersion: '18.0', versionDiff: diffA })]),
+      },
+      {
+        name: 'env-b',
+        state: makeState([makeHistoryRow('v1', 1, base, { engineVersion: '18.0', versionDiff: null })]),
+      },
+    ]);
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('冲突的读回差异'));
+    expect(merged2.engineDiffs).toEqual({});
+  });
+
   test('versionModelForEngine 命中引擎差异时返回 effectiveModel，未命中时回退基准模型', () => {
     const base = basePgModel('qty > 0');
     const diff18: VersionEngineDiff = { patch: { 'k-qty': { set: { expr: '(qty > 0)' } } } };
@@ -142,7 +187,7 @@ describe('多环境接手合并与 version_diff 聚合（ADR 09 决定 6）', ()
 });
 
 describe.skipIf(!PG_URL)(
-  'PG：execute / drift / mark 使用 effectiveModel 与原地升级回退提示（ADR 09 决定 4 / 5 / 6）',
+  'PG：execute / drift / mark 使用 effectiveModel 与原地升级回退提示（ADR 07 第 7 节 / ADR 02 第 2 节）',
   () => {
     const conn = useTestDb('exec_vdiff');
 

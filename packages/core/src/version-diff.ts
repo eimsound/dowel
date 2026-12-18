@@ -1,4 +1,4 @@
-// 按数据库完整版本号记录的增量读回差异（ADR 09 / Issue #201）：
+// 按数据库完整版本号记录的增量读回差异（ADR 07 第 7 节 / Issue #201）：
 // 相对版本冻结的基准模型（v.model）按稳定对象 ID 记录全部发生变化的字段值及对象级增删，
 // 不设“可差异字段白名单”；平台库 `version_engine_diffs` 与目标库 `dowel.versions.version_diff` 共用同一结构。
 import { z } from 'zod';

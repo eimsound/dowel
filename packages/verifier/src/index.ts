@@ -123,15 +123,15 @@ export interface VerifyResult {
    * 取自升级后读回的快照；验证记录按它逐条记录
    */
   engineVersion?: string | null;
-  /** 本次验证的方言（供 verifyPassed 区分外部影子库方言与 SQLite 门禁，ADR 09） */
+  /** 本次验证的方言（供 verifyPassed 区分外部影子库方言与 SQLite 门禁，ADR 07 第 7 节） */
   dialect?: Dialect;
   /**
-   * 读回核对（ADR 07 / ADR 09）：升级后读回的结构 对 目标版本模型（`up`）、回滚后读回的结构 对 原版本模型（`down`），
+   * 读回核对（ADR 07 第 7 节）：升级后读回的结构 对 目标版本模型（`up`）、回滚后读回的结构 对 原版本模型（`down`），
    * 用的是执行读回校验的同一个比较（executor `diffAgainst`）。SQLite 保持严格零差异门禁；外部影子库方言改为记录 `versionDiffs`。
    */
   readback?: { up: ReadbackDiff; down: ReadbackDiff };
   /**
-   * 外部影子库方言在闭环一致性通过后采集的增量读回差异（ADR 09）：
+   * 外部影子库方言在闭环一致性通过后采集的增量读回差异（ADR 07 第 7 节）：
    * `up` 相对目标版本基准模型 `to`，`down` 相对父版本基准模型 `from`；无差异或 SQLite 时为 `null`。
    */
   versionDiffs?: { up: VersionEngineDiff | null; down: VersionEngineDiff | null };
@@ -309,7 +309,7 @@ export const verifyScripts = async (
 };
 
 /**
- * 闭环验证是否通过（ADR 09）：
+ * 闭环验证是否通过（ADR 07 第 7 节）：
  * - 外部影子库方言（PG / MySQL / SQL Server）：两方向影子库闭环快照均一致即通过（读回差异如实记录为增量差异）；
  * - SQLite（内置单内存引擎）或未指定方言：同时要求读回核对两个方向均无差异。
  */

@@ -56,6 +56,7 @@ import {
   type TrackedEphemeralShadow,
 } from '../shadows.ts';
 import {
+  collectExistingVersionDiffs,
   insertRestoredVersions,
   mergeCollectedEngineDiffs,
   type PreparedShadow,
@@ -70,7 +71,7 @@ import {
   dropSameInstanceShadow,
   inspectTargetOn,
 } from '../targets.ts';
-import { saveCollectedVersionDiffs } from '../version-diffs.ts';
+import { saveExistingVersionCollectedDiffs } from '../version-diffs.ts';
 import { type AppContext, access, body, CodedHTTPException, connectionLimit, type Env } from './context.ts';
 
 /** 在已有目标库连接上读取历史并同步到平台库缓存（在目标库项目锁里做，拿不到锁就只读不同步） */
@@ -123,7 +124,7 @@ const attachCandidatePriority = (s: ShadowSource): number => {
 };
 
 /**
- * 按参与环境的**数据库完整版本号**分组挑选可用影子库并按实际外部连接数扣减连库限速（ADR 09 决定 7）：
+ * 按参与环境的**数据库完整版本号**分组挑选可用影子库并按实际外部连接数扣减连库限速（ADR 02 第 5 节 / ADR 07 第 7 节）：
  * - SQLite（不需要外部影子库）：直接用 1 个内存影子库（0 个连接）；
  * - 外部方言：每个不同完整版本号按 `显式 shadowUrl > 非生产 > 允许同实例生产` 挑出 1 个代表影子库，按数值版本升序；
  *   - 显式 shadowUrl：prepareShadow 不建连，verifyVersionChain 内建 1 个连接 → 扣 1；
@@ -334,7 +335,7 @@ export const registerClaims = (app: Hono<Env>, ctx: AppContext) => {
     //    1) 按 parentId 追溯父模型用影子库对全部缺失版本做闭环验证；缺影子库或任一版本失败 → 422 拒绝
     //    2) 若产生了新的活跃链头，检查当前工作副本是否有未发布修改；有且未确认 → 409 working_dirty_confirm，已确认但 seq 变了 → 409 working_changed
     let verifiedReports = new Map<string, StoredVerifyReport>();
-    let verifiedEngineDiffs: Record<string, Record<string, VersionEngineDiff>> = {};
+    let verifiedEngineDiffs: Record<string, Record<string, VersionEngineDiff | null>> = {};
     let trackedShadows: TrackedEphemeralShadow[] = [];
     let createdShadows: {
       targetUrl: string;
@@ -554,7 +555,7 @@ export const registerClaims = (app: Hono<Env>, ctx: AppContext) => {
               throw new HTTPException(409, {
                 message: `本实例里已经有同一个版本（${clash[0]!.id}），不能重复接入`,
               });
-            const historyDiffs = ins.hasHistory ? ins.engineDiffs : {};
+            const historyDiffs = ins.hasHistory ? (ins.engineDiffs ?? {}) : {};
             const mergedEngineDiffs = mergeCollectedEngineDiffs(historyDiffs, verifiedEngineDiffs);
             await insertRestoredVersions(tx, {
               pid: a.pid,
@@ -565,18 +566,17 @@ export const registerClaims = (app: Hono<Env>, ctx: AppContext) => {
               retiredIds: retiredAheadSet,
             });
           }
-          // 若目标库历史里携带了已有平台版本在某引擎版本上的读回差异，惰性补充（不覆盖平台已有记录）
-          if (ins.hasHistory && Object.keys(ins.engineDiffs).length > 0) {
-            const existingIds = new Set(chain.map((v) => v.id));
-            const existingHistoryDiffs: Record<string, Record<string, VersionEngineDiff>> = {};
-            for (const [vid, byEngine] of Object.entries(ins.engineDiffs)) {
-              if (existingIds.has(vid)) existingHistoryDiffs[vid] = byEngine;
-            }
-            if (Object.keys(existingHistoryDiffs).length > 0) {
-              await saveCollectedVersionDiffs(tx, existingHistoryDiffs, new Date().toISOString(), {
-                onlyIfAbsent: true,
-              });
-            }
+          // 若目标库历史或回滚验证采集到了已有平台版本在某引擎版本上的读回差异，按双向采集规则惰性补充
+          // （影子库实测结果优先于历史差异；不覆盖已有差异行或已验证零差异，也绝不标记既有版本为已验证）
+          const historyDiffs = ins.hasHistory ? (ins.engineDiffs ?? {}) : {};
+          const existingIds = new Set(chain.map((v) => v.id));
+          const existingCollected = collectExistingVersionDiffs(
+            existingIds,
+            historyDiffs,
+            verifiedEngineDiffs,
+          );
+          if (Object.keys(existingCollected).length > 0) {
+            await saveExistingVersionCollectedDiffs(tx, existingCollected, new Date().toISOString());
           }
           const [dup] = await tx.query<{ id: string }>(
             'select id from environments where project_id = $1 and name = $2',

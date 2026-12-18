@@ -1350,7 +1350,7 @@ export const MIGRATIONS: MigrationStep[] = [
         await tx.exec('alter table room_commits add column op_summary text;');
     },
   },
-  // ADR 09：按数据库完整版本号记录版本读回增量差异（稀疏存储：与基准模型一致时不存行；不改写 versions.model / verify_report）
+  // ADR 07 第 7 节：按数据库完整版本号记录版本读回增量差异（稀疏存储：与基准模型一致时不存行；不改写 versions.model / verify_report）
   (d) => {
     const { ts, now, json } = types(d);
     return `create table if not exists version_engine_diffs (

@@ -6,7 +6,7 @@
 // - 同一父版本下的不同子版本允许共存（对应已作废的岔路）；仅多个根或同号不同 versionId 判 history_fork；
 // - 从根到全局最大编号的唯一路径自动识别为活跃主链，其余岔路自动识别为已作废。
 // 纯函数，不读任何库：输入是各环境读出来的 TargetState。
-import { isVersionEngineDiffEmpty, stableJson, type VersionEngineDiff } from '@dowel/core';
+import { deepEqual, isVersionEngineDiffEmpty, stableJson, type VersionEngineDiff } from '@dowel/core';
 import { activePath, type HistoryVersionRow, indexTree, routeBetween, verifyChain } from '@dowel/engines';
 
 import { ExecutorError } from './errors.ts';
@@ -28,8 +28,9 @@ export interface MergedHistory {
   /** 每个来源环境：它的当前版本、是否停在已作废岔路上、距离活跃链头还差几个升级步骤 */
   envs: { name: string; current: string | null; behind: number; onRetired: boolean }[];
   /**
-   * 按版本 ID 与数据库完整版本号汇总的目标库增量差异（ADR 09）：
-   * 各环境 `dowel.versions` 里记录的 `(engineVersion, versionDiff)` 互不冲突地汇聚到这里，供接手写入平台库 `version_engine_diffs`。
+   * 按版本 ID 与数据库完整版本号汇总的目标库增量差异（ADR 02 第 2 节 / ADR 07 第 7 节）：
+   * 各环境 `dowel.versions` 里记录的 `(engineVersion, versionDiff)` 互不冲突地汇聚到这里，供接手写入平台库 `version_engine_diffs`；
+   * 若两个环境在同一 `(versionId, engineVersion)` 上记录了冲突的差异，则记警告并丢弃该条历史差异，交由影子库实测或重新验证确定。
    */
   engineDiffs: Record<string, Record<string, VersionEngineDiff>>;
 }
@@ -66,23 +67,39 @@ export const mergeHistories = (sources: MergeSource[]): MergedHistory => {
         `环境“${s.name}”的历史里当前版本 ${s.state.current} 不在它自己的版本记录里`,
       );
   }
-  // 2. 按版本 ID 合并，内容必须一致（仅严格校验基准模型 / checksum / scope 等，各环境的 engineVersion / versionDiff 按版本汇聚不冲突）
+  // 2. 按版本 ID 合并，内容必须一致（仅严格校验基准模型 / checksum / scope 等，各环境的 engineVersion / versionDiff 按版本汇聚；同引擎版本冲突时告警并丢弃）
   const byId = new Map<string, { row: HistoryVersionRow; env: string }>();
   const engineDiffs: Record<string, Record<string, VersionEngineDiff>> = {};
-  const collectDiff = (row: HistoryVersionRow) => {
-    if (!row.engineVersion || !row.versionDiff || isVersionEngineDiffEmpty(row.versionDiff)) return;
-    let perVer = engineDiffs[row.versionId];
-    if (!perVer) {
-      perVer = {};
-      engineDiffs[row.versionId] = perVer;
+  const seenDiffs = new Map<string, { env: string; diff: VersionEngineDiff | null; conflicted: boolean }>();
+  const collectDiff = (envName: string, row: HistoryVersionRow) => {
+    if (!row.engineVersion) return;
+    const normalized = row.versionDiff && !isVersionEngineDiffEmpty(row.versionDiff) ? row.versionDiff : null;
+    const key = `${row.versionId}\0${row.engineVersion}`;
+    const prev = seenDiffs.get(key);
+    if (!prev) {
+      seenDiffs.set(key, { env: envName, diff: normalized, conflicted: false });
+      if (normalized) {
+        engineDiffs[row.versionId] ??= {};
+        engineDiffs[row.versionId]![row.engineVersion] = normalized;
+      }
+      return;
     }
-    if (!Object.hasOwn(perVer, row.engineVersion)) {
-      perVer[row.engineVersion] = row.versionDiff;
+    if (prev.conflicted) return;
+    if (!deepEqual(prev.diff, normalized)) {
+      prev.conflicted = true;
+      console.warn(
+        `版本 ${label(row)} 在环境“${prev.env}”和“${envName}”的同引擎版本 ${row.engineVersion} 上记录了冲突的读回差异，已忽略历史差异，交由影子库实测或重新验证确定`,
+      );
+      const perVer = engineDiffs[row.versionId];
+      if (perVer) {
+        delete perVer[row.engineVersion];
+        if (Object.keys(perVer).length === 0) delete engineDiffs[row.versionId];
+      }
     }
   };
   for (const s of sources)
     for (const row of s.state.versions) {
-      collectDiff(row);
+      collectDiff(s.name, row);
       const seen = byId.get(row.versionId);
       if (!seen) {
         byId.set(row.versionId, { row, env: s.name });

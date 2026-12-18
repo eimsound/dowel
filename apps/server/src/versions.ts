@@ -13,6 +13,7 @@ import type {
 } from '@dowel/api';
 import {
   createAll,
+  deepEqual,
   type Dialect,
   engineFullVersion,
   formatScript,
@@ -25,6 +26,7 @@ import {
   type Step,
   validate,
   verifiedForEngine,
+  type VersionEngineDiff,
 } from '@dowel/core';
 import {
   type Db,
@@ -411,7 +413,44 @@ const isReadbackOnly = (r: VerifyReport) =>
   !r.ok && !r.error && !r.upDiff.length && !r.downDiff.length && (r.readbackTotal ?? 0) > 0;
 
 /**
- * 闭环验证冻结脚本，发布、重新验证共用（ADR 0017 决定 1 / 4 / 5）：
+ * 过滤出在 `from → to` 中新增或修改的对象对应的读回差异，用于发布期的同版本规范化自检警告：
+ * 原地升级后未触碰的历史对象仍保留旧版本规范写法，读回出现 diff 属于预期行为，不应误报规范化缺陷。
+ */
+const filterChangedObjectDiff = (
+  from: Model,
+  to: Model,
+  up: VersionEngineDiff,
+  down: VersionEngineDiff | null,
+): VersionEngineDiff | null => {
+  const changedInTransition = (id: string): boolean =>
+    !Object.hasOwn(from.objects, id) || !deepEqual(from.objects[id], to.objects[id]);
+
+  const patch: NonNullable<VersionEngineDiff['patch']> = {};
+  if (up.patch) {
+    for (const [id, entry] of Object.entries(up.patch)) {
+      if (changedInTransition(id)) patch[id] = entry;
+    }
+  }
+  const removed = (up.removed ?? []).filter(changedInTransition);
+  const added: NonNullable<VersionEngineDiff['added']> = {};
+  if (up.added) {
+    for (const [id, obj] of Object.entries(up.added)) {
+      if (Object.hasOwn(to.objects, id)) {
+        if (changedInTransition(id)) added[id] = obj;
+      } else if (!(down?.added && Object.hasOwn(down.added, id))) {
+        added[id] = obj;
+      }
+    }
+  }
+  const out: VersionEngineDiff = {};
+  if (Object.keys(patch).length > 0) out.patch = patch;
+  if (Object.keys(added).length > 0) out.added = added;
+  if (removed.length > 0) out.removed = removed;
+  return isVersionEngineDiffEmpty(out) ? null : out;
+};
+
+/**
+ * 闭环验证冻结脚本，发布、重新验证共用（ADR 07 第 6 / 7 / 8 节）：
  * - 按项目环境的**数据库完整版本号**分组选影子库（Shadows.forProjectEngineVersions），逐个验证（含读回核对），
  *   风险分析只在第一个可用的影子库上做一次；每个影子库按它实际读到的完整版本号记一条验证记录，与 previous 合并；
  * - 任何一个可用影子库验证失败 → failed（发布拒绝；重新验证如实记下）；
@@ -437,6 +476,8 @@ export const verifyOnShadows = async (
     previous?: readonly VerifyRecord[];
     /** 指定选影结果（迁移预览验证指定了环境时只用它的影子库）；缺省按完整版本号分组选影 */
     selection?: ProjectEngineShadows;
+    /** 仅在发布新版本时启用同版本规范化自检警告（历史版本重新验证不触发，且只针对本次新增或修改的对象） */
+    checkNormalizationSelfTest?: boolean;
   },
 ): Promise<ShadowVerifyOutcome> => {
   const selection = o.selection ?? (await shadows.forProjectEngineVersions(pid));
@@ -523,14 +564,17 @@ export const verifyOnShadows = async (
           ? report.capturedDiffs.down
           : null;
       capturedDiffs.set(engineVersion, { up, down });
-      // 同版本自检告警（ADR 09 决定 1）：验证影子库完整版本号与规范化首选影子库一致时仍出现非空 diff，
-      // 记录服务端警告日志便于排查写入层/规范化缺陷，但不阻塞发布
-      if (up && selection.normalizationEngineVersion === engineVersion) {
-        const sample = inspectVersionEngineDiff(o.to, up, 10).items;
-        console.warn(
-          `同版本读回自检发现非空差异（项目 ${pid}，引擎版本 ${engineVersion}，共 ${sample.length}+ 处）：规范化或写入层可能存在缺陷`,
-          JSON.stringify(sample),
-        );
+      // 同版本自检告警（ADR 07 第 6 节）：仅发布新版本时检查本次新增/修改的对象在规范化首选影子库同版本上是否仍有非空 diff，
+      // 原地升级后未触碰的历史对象或历史版本重新验证不告警；告警不阻塞发布
+      if (o.checkNormalizationSelfTest && up && selection.normalizationEngineVersion === engineVersion) {
+        const changedDiff = filterChangedObjectDiff(o.from, o.to, up, down);
+        if (changedDiff) {
+          const sample = inspectVersionEngineDiff(o.to, changedDiff, 10).items;
+          console.warn(
+            `同版本读回自检发现非空差异（项目 ${pid}，引擎版本 ${engineVersion}，共 ${sample.length}+ 处）：规范化或写入层可能存在缺陷`,
+            JSON.stringify(sample),
+          );
+        }
       }
     }
     passed.push({ label: entry.label, engineVersion });

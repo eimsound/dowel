@@ -126,7 +126,7 @@ export type AttachInspection =
       retiredAheadIds: string[];
       /** 合并后产生了新的活跃链头时对应的版本行；仅补齐已作废岔路时为 null */
       newActiveHead: HistoryVersionRow | null;
-      /** 目标库历史自带的增量读回差异（ADR 09，`versionId → engineVersion → VersionEngineDiff`） */
+      /** 目标库历史自带的增量读回差异（ADR 02 第 2 节 / ADR 07 第 7 节，`versionId → engineVersion → VersionEngineDiff`） */
       engineDiffs: Record<string, Record<string, VersionEngineDiff>>;
       claim: ReturnType<typeof claimOf>;
     };

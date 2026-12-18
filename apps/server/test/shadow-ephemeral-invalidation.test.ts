@@ -45,6 +45,7 @@ vi.mock('@dowel/executor', async (importOriginal) => {
         aheadVersions: versions,
         retiredAheadIds: [],
         newActiveHead: head,
+        engineDiffs: {},
         claim: {
           mine: true,
           instanceId: executorHook.instanceId,

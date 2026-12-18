@@ -118,7 +118,7 @@ export const versionModelForEngine = (
 };
 
 /**
- * 漂移 / 标记不一致时是否应提示“目标库可能刚升级过版本、请先在版本详情页重新验证”（ADR 09）：
+ * 漂移 / 标记不一致时是否应提示“目标库可能刚升级过版本、请先在版本详情页重新验证”（ADR 07 第 7 节）：
  * 仅对需要外部影子库的方言、已知目标库完整版本号、该版本号下尚无差异记录且版本尚未在该完整版本号上验证通过时为 true。
  */
 export const needsReverifyForEngine = (
@@ -192,7 +192,7 @@ const buildCapturedDiff = (
 };
 
 /**
- * 采集目标/影子库实测快照相对基准模型 `base` 的增量差异（ADR 09）：
+ * 采集目标/影子库实测快照相对基准模型 `base` 的增量差异（ADR 07 第 7 节）：
  * - 若严格规划比对 `planDiff(live, base)` 本身已为 0（零结构差异），直接返回 `null`（零存储膨胀）；
  * - 否则剥离画布编辑元数据后计算增量差异，并保证 `planDiff(live, effectiveModel(base, diff))` 恒为 0。
  */
@@ -291,7 +291,7 @@ export const readbackDiff = (snapshot: TargetSnapshot | Snapshot, model: Model):
 
 export type FirstRunKind = 'baseline' | 'empty' | 'drift';
 
-/** 第一次执行到某个库：判断它是基线、空库还是漂移（比较目标库完整版本的有效模型，ADR 09） */
+/** 第一次执行到某个库：判断它是基线、空库还是漂移（比较目标库完整版本的有效模型，ADR 07 第 7 节） */
 export const classifyFirstRun = (
   snapshot: TargetSnapshot | Snapshot,
   first: ChainVersion,

@@ -44,7 +44,7 @@ const baseModel = (): Model => {
   return m;
 };
 
-describe('VersionEngineDiff & effectiveModel（ADR 09）', () => {
+describe('VersionEngineDiff & effectiveModel（ADR 07 第 7 节）', () => {
   it('相同模型返回 null，isVersionEngineDiffEmpty 判定准确', () => {
     const base = baseModel();
     expect(computeVersionEngineDiff(base, structuredClone(base))).toBeNull();

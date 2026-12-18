@@ -1380,7 +1380,11 @@ describe('从上一个迁移升级到最新：room_commits.op_summary（ADR 0015
       url = join(dir, 'dowel.db');
     }
 
-    const targetMigration = MIGRATIONS.length;
+    const opSummaryIdx = MIGRATIONS.findIndex(
+      (m) => typeof m === 'object' && m.run?.toString().includes('op_summary'),
+    );
+    expect(opSummaryIdx).toBeGreaterThanOrEqual(0);
+    const targetMigration = opSummaryIdx + 1;
     const base = await openPlatformDb(url);
     try {
       await base.query("insert into groups (id, slug, name) values ('g1', 'g1', '组')");

@@ -261,6 +261,7 @@ export const registerVersions = (app: Hono<Env>, ctx: AppContext) => {
         checkDown: true,
         planOpts,
         scope: a.schemas?.length ? a.schemas : null,
+        checkNormalizationSelfTest: true,
       });
     } catch (e) {
       if (!(e instanceof ShadowError) || e instanceof ShadowConfigChangedError) throw e;
@@ -350,7 +351,7 @@ export const registerVersions = (app: Hono<Env>, ctx: AppContext) => {
             a.schemas?.length ? JSON.stringify(a.schemas) : null,
           ],
         );
-        // ADR 09：双向记录各外部数据库完整版本的增量读回差异（稀疏存储，不修改 versions.model / verify_report）
+        // ADR 07 第 7 节：双向记录各外部数据库完整版本的增量读回差异（稀疏存储，不修改 versions.model / verify_report）
         if (outcome.capturedDiffs.size > 0) {
           await saveBidirectionalVersionDiffs(tx, {
             versionId: id,
