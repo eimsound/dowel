@@ -14,8 +14,14 @@ import { chainFrom } from './chain.ts';
 import { syncEnvCache } from './envs.ts';
 import { classifyError } from './executions.ts';
 import { SecretError, scrubSecrets } from './secrets.ts';
-import { type Shadow, ShadowError, storedReport } from './shadow.ts';
-import { prepareShadow, type ShadowSource } from './shadows.ts';
+import {
+  type Shadow,
+  ShadowConfigChangedError,
+  ShadowError,
+  ShadowShuttingDownError,
+  storedReport,
+} from './shadow.ts';
+import { prepareShadow, type Shadows, type ShadowSource, type TrackedEphemeralShadow } from './shadows.ts';
 import {
   CHECK_CONNECT_TIMEOUT,
   ConnectError,
@@ -77,18 +83,28 @@ export const unionScopes = (
   return set.size ? [...set] : fallback?.length ? [...fallback] : null;
 };
 
+export interface PickedShadow extends PreparedShadow {
+  tracked?: TrackedEphemeralShadow;
+}
+
 /**
  * 从候选环境中挑选第一个可用的影子库：优先使用配置了独立 shadowUrl 的环境，其余按原顺序尝试。
- * 找不到可用影子库时抛 TakeoverRejected('shadow_unavailable', …)；白名单拒绝 / 密钥错误等非 ShadowError 原样抛出。
+ * 传入 `shadows` 时把构造出的临时私有句柄纳入 Shadows 生命周期失效跟踪（响应 forgetAll / close / 步骤间 guard 复查，不入缓存）。
+ * 找不到可用影子库时抛 TakeoverRejected('shadow_unavailable', …)；白名单拒绝 / 密钥错误 / 配置已变更 / 服务停机等原样抛出。
  */
 export const pickShadow = async (
   sources: ShadowSource[],
   schemas: string[] | null,
   guard?: ConnectionGuard,
   dialect: Dialect = 'pg',
-): Promise<PreparedShadow> => {
+  shadows?: Shadows,
+): Promise<PickedShadow> => {
   if (!getDialect(dialect).capabilities.requiresExternalShadow) {
-    return prepareShadow(null, schemas, guard, dialect);
+    const token = shadows?.ephemeralToken();
+    const prepared = await prepareShadow(null, schemas, guard, dialect);
+    if (!shadows) return prepared;
+    const tracked = await shadows.trackEphemeral(prepared.shadow, { token });
+    return { ...prepared, shadow: tracked.shadow, tracked };
   }
   if (!sources.length)
     throw new TakeoverRejected(
@@ -98,10 +114,15 @@ export const pickShadow = async (
   const ordered = [...sources.filter((s) => !!s.shadowUrl), ...sources.filter((s) => !s.shadowUrl)];
   const reasons: string[] = [];
   for (const env of ordered) {
+    const token = shadows?.ephemeralToken();
     try {
-      return await prepareShadow(env, schemas, guard, dialect);
+      const prepared = await prepareShadow(env, schemas, guard, dialect);
+      if (!shadows) return prepared;
+      const urls = env.shadowUrl ? [env.url, env.shadowUrl] : [env.url];
+      const tracked = await shadows.trackEphemeral(prepared.shadow, { urls, token });
+      return { ...prepared, shadow: tracked.shadow, tracked };
     } catch (e) {
-      if (!(e instanceof ShadowError)) throw e;
+      if (!(e instanceof ShadowError) || e instanceof ShadowConfigChangedError) throw e;
       reasons.push(scrubSecrets(e.message));
     }
   }
@@ -139,6 +160,8 @@ export const verifyVersionChain = async (o: {
   shadowLabel: string;
   versions: HistoryVersionRow[];
   existingModels?: ReadonlyMap<string, Model>;
+  /** 每个版本执行 verifyScripts 之前调用（用于复核临时影子库句柄配置 / 白名单 / 停机状态，Issue #182） */
+  beforeVersion?: (v: HistoryVersionRow, index: number, total: number) => Promise<void> | void;
   onVersion?: (v: HistoryVersionRow, index: number, total: number) => Promise<void> | void;
 }): Promise<Map<string, StoredVerifyReport>> => {
   const reports = new Map<string, StoredVerifyReport>();
@@ -147,6 +170,7 @@ export const verifyVersionChain = async (o: {
   for (let i = 0; i < ordered.length; i++) {
     const v = ordered[i]!;
     await o.onVersion?.(v, i, ordered.length);
+    await o.beforeVersion?.(v, i, ordered.length);
     const parentModel = v.parentId ? modelById.get(v.parentId) : undefined;
     if (v.parentId && !parentModel)
       throw new TakeoverRejected(
@@ -163,6 +187,7 @@ export const verifyVersionChain = async (o: {
         scope: v.scope?.length ? v.scope : null,
       });
     } catch (e) {
+      if (e instanceof ShadowConfigChangedError || e instanceof ShadowShuttingDownError) throw e;
       if (e instanceof ShadowError)
         throw new TakeoverRejected(
           'shadow_unavailable',

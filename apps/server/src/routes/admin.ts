@@ -52,6 +52,16 @@ const RESET_HOURS = 24;
 
 const DAY_MS = 86400_000;
 
+/** 归一化连接白名单集合：忽略空白、大小写、重复项与顺序（与 isAllowedHost 生效语义一致） */
+const normalizeAllowlist = (items: string[]): string[] =>
+  [...new Set(parseAllowlist(items).map((item) => item.toLowerCase()))].sort();
+
+const sameAllowlist = (a: string[], b: string[]): boolean => {
+  const na = normalizeAllowlist(a);
+  const nb = normalizeAllowlist(b);
+  return na.length === nb.length && na.every((item, i) => item === nb[i]);
+};
+
 export const registerAdmin = (app: Hono<Env>, ctx: AppContext) => {
   const { db } = ctx;
   const actorId = (c: Context<Env>) => c.get('user').id;
@@ -87,7 +97,17 @@ export const registerAdmin = (app: Hono<Env>, ctx: AppContext) => {
       throw new HTTPException(422, {
         message: '还没有配置任何 OIDC 登录方式，不能关闭密码登录',
       });
+    const prevAllowlist =
+      b.connectionAllowlist !== undefined ? (await readSettings(db)).connectionAllowlist : undefined;
     const next = await writeSettings(db, b);
+    // 仅在 SSRF 连接白名单实际变更时才失效全部缓存与临时影子库句柄，避免保存其他实例设置时误杀在途请求（Issue #182）
+    if (
+      prevAllowlist !== undefined &&
+      (!sameAllowlist(prevAllowlist, b.connectionAllowlist!) ||
+        !sameAllowlist(prevAllowlist, next.connectionAllowlist))
+    ) {
+      await ctx.shadows.forgetAll();
+    }
     await audit(
       db,
       c,
