@@ -17,7 +17,13 @@ import {
   RefresherStoppedError,
 } from '../src/derive.ts';
 import type { Rooms } from '../src/rooms.ts';
-import { type Shadow, ShadowConfigChangedError, ShadowError, ShadowUnavailableError } from '../src/shadow.ts';
+import {
+  type Shadow,
+  ShadowConfigChangedError,
+  ShadowError,
+  ShadowShuttingDownError,
+  ShadowUnavailableError,
+} from '../src/shadow.ts';
 import { editModel, makeUser, PASSWORD } from './support.ts';
 
 const base = () => {
@@ -780,8 +786,14 @@ describe('活分支平台库错误契约（Issue #192：flush store_failed）', 
         skippedReason: 'forgotten',
         seq: 2,
       });
-      // RefresherStoppedError → stopped，无告警
+      // RefresherStoppedError / ShadowShuttingDownError → stopped，无告警
       errToThrow = new RefresherStoppedError();
+      await expect(r.flush('b')).resolves.toMatchObject({
+        kind: 'skipped',
+        skippedReason: 'stopped',
+        seq: 2,
+      });
+      errToThrow = new ShadowShuttingDownError();
       await expect(r.flush('b')).resolves.toMatchObject({
         kind: 'skipped',
         skippedReason: 'stopped',
@@ -868,6 +880,15 @@ describe('活分支平台库错误契约（Issue #192：flush store_failed）', 
         };
         const out3 = await created.refresher.flush(branchId);
         expect(out3).toMatchObject({ kind: 'skipped', skippedReason: 'shadow_unavailable' });
+        expect(warn).not.toHaveBeenCalled();
+
+        // 4. shadows.forProjectTarget 抛 ShadowShuttingDownError → skipped(stopped)，不打告警也不误归类为 store_failed
+        warn.mockClear();
+        created.shadows.forProjectTarget = async () => {
+          throw new ShadowShuttingDownError();
+        };
+        const out4 = await created.refresher.flush(branchId);
+        expect(out4).toMatchObject({ kind: 'skipped', skippedReason: 'stopped' });
         expect(warn).not.toHaveBeenCalled();
       } finally {
         db.query = origQuery;

@@ -470,6 +470,22 @@ export const versionStates = (
   return out;
 };
 
+/**
+ * 版本能否执行到指定数据库完整版本的环境（Issue #200 / #207）：与执行前检查（executor preflight）同一条规则。
+ * - 先要 verified（通过过闭环验证、脚本没被人工改过）；
+ * - 需要外部影子库的方言（PostgreSQL / MySQL / SQL Server）：目标库完整版本号必须在 verifiedOn 里，读不到（null）一律 false；
+ * - SQLite 影子库与目标库是同一个内置库，视为恒等：等于 verified（preflight 不给 SQLite 版本 verifiedOn，不比对）。
+ */
+export const isVerifiedHere = (
+  dialect: Dialect,
+  verified: boolean,
+  verifiedOn: readonly string[],
+  engineVersion: string | null,
+): boolean =>
+  verified &&
+  (!getDialect(dialect).capabilities.requiresExternalShadow ||
+    verifiedForEngine(dialect, verifiedOn, engineVersion));
+
 /** 环境状态里的一个版本：相对环境当前版本是已执行 / 当前 / 待执行 / 已作废 */
 export const toEnvVersion = (
   m: VersionMeta,
@@ -493,6 +509,7 @@ export const toEnvVersion = (
       : versionStates([m], null).get(m.id)!);
   const risks = m.verifyReport?.risks ?? [];
   const analysed = risks.filter((r) => !r.note);
+  const verified = m.verifiedAt !== null && m.verifiedAt !== undefined;
   return {
     id: m.id,
     number: m.number,
@@ -500,12 +517,11 @@ export const toEnvVersion = (
     state,
     parentId: m.parentId,
     retired: m.retired,
-    verified: m.verifiedAt !== null && m.verifiedAt !== undefined,
+    verified,
     verifiedHere:
-      m.verifiedAt !== null &&
-      m.verifiedAt !== undefined &&
-      (envEngineVersion === undefined ||
-        verifiedForEngine(dialect, verifiedOnOf(m.verifyReport), envEngineVersion)),
+      envEngineVersion === undefined
+        ? verified
+        : isVerifiedHere(dialect, verified, verifiedOnOf(m.verifyReport), envEngineVersion),
     edited: m.edited,
     upSteps: m.upSteps.length,
     downSteps: m.downSteps.length,

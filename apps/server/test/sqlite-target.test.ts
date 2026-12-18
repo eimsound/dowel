@@ -754,4 +754,50 @@ describe('SQLite 目标库全栈', () => {
     ).json()) as DriftCheckResponse;
     expect(mkDrift.status).toBe('ok');
   });
+
+  test('Issue #207：SQLite 环境的 Web 状态接口对 verified_at 非空且 verify_report 为空的版本返回 verifiedHere = true', async () => {
+    const targetFile = path.join(allowedDir, 'issue-207.sqlite');
+    const init = openSqliteDb(targetFile);
+    init.close();
+
+    const pRes = await req('POST', '/api/projects', {
+      name: 'SQLite VerifiedHere',
+      groupId,
+      dialect: 'sqlite',
+    });
+    expect(pRes.status).toBe(201);
+    const { id: pid } = (await pRes.json()) as ProjectCreated;
+    const { branch } = (await (await req('GET', `/api/projects/${pid}`)).json()) as ProjectInfo;
+    await editModel(rooms, pdb, pid, (m) => {
+      const schema = all(m, 'schema')[0]!.id;
+      const t = createTable(m, schema, 'items');
+      addColumn(m, t, { name: 'id', type: 'INTEGER', notNull: true });
+    });
+    const pub = await req('POST', `/api/projects/${pid}/versions`, { name: 'v1' });
+    expect(pub.status).toBe(201);
+    const { id: vid } = (await pub.json()) as VersionCreated;
+
+    // 清空 verify_report 的 records（保留 verified_at 非空），模拟无 records 记录的已验证 SQLite 版本
+    await pdb.query('update versions set verify_report = null where id = $1 and branch_id = $2', [
+      vid,
+      branch,
+    ]);
+
+    const envRes = await req('POST', `/api/projects/${pid}/environments`, {
+      name: 'local',
+      url: `sqlite://${targetFile}`,
+      production: false,
+    });
+    expect(envRes.status).toBe(201);
+    const { id: eid } = (await envRes.json()) as { id: string };
+
+    const statusRes = await req('GET', `/api/projects/${pid}/environments/${eid}/status`);
+    expect(statusRes.status).toBe(200);
+    const status = (await statusRes.json()) as {
+      versions: { id: string; verified: boolean; verifiedHere: boolean }[];
+    };
+    expect(status.versions).toEqual([
+      expect.objectContaining({ id: vid, verified: true, verifiedHere: true }),
+    ]);
+  });
 });
