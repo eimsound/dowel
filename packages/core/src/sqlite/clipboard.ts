@@ -14,7 +14,7 @@ import {
 } from '../clipboard-dialect.ts';
 import type { Column, ColumnExt, Model, TableExt } from '../ir.ts';
 import type { ModelIndex } from '../model.ts';
-import { sqliteChooseName, sqliteJoinNames } from './naming.ts';
+import { sqliteJoinNames, sqliteMakeObjectName } from './naming.ts';
 import { SQLITE_STRICT_TYPES, sqliteNormalizeType } from './types.ts';
 
 /**
@@ -67,56 +67,77 @@ class SqliteClipboardNamespace extends ClipboardNamespace {
     addToSetMap(this.con, tableId, name.toLowerCase());
   }
 
+  private reserveSqliteDerived(
+    scope: readonly string[],
+    name1: string,
+    name2: string | null,
+    label: string,
+    isTaken: (n: string) => boolean,
+    reserve: (n: string) => void,
+  ): void {
+    const n2 = name2 || null;
+    this.reserveDerived(
+      scope,
+      label,
+      name1,
+      n2,
+      (pass) => sqliteMakeObjectName(name1, n2, pass === 0 ? label : `${label}${pass}`),
+      isTaken,
+      reserve,
+    );
+  }
+
   reserveDerivedName(input: DerivedNameInput): void {
     const { schemaId, tableId, tableName, obj } = input;
     switch (obj.kind) {
       case 'primaryKey':
-        this.addKey(
-          schemaId,
-          tableId,
-          'primaryKey',
-          sqliteChooseName(tableName, null, 'pkey', (n) =>
-            this.isKeyTaken(schemaId, tableId, 'primaryKey', n),
-          ),
+        this.reserveSqliteDerived(
+          ['con', tableId],
+          tableName,
+          null,
+          'pkey',
+          (n) => this.isKeyTaken(schemaId, tableId, 'primaryKey', n),
+          (n) => this.addKey(schemaId, tableId, 'primaryKey', n),
         );
         break;
       case 'unique':
-        this.addKey(
-          schemaId,
-          tableId,
-          'unique',
-          sqliteChooseName(tableName, sqliteJoinNames(input.columnNames(obj.columns)), 'key', (n) =>
-            this.isKeyTaken(schemaId, tableId, 'unique', n),
-          ),
+        this.reserveSqliteDerived(
+          ['con', tableId],
+          tableName,
+          sqliteJoinNames(input.columnNames(obj.columns)),
+          'key',
+          (n) => this.isKeyTaken(schemaId, tableId, 'unique', n),
+          (n) => this.addKey(schemaId, tableId, 'unique', n),
         );
         break;
       case 'foreignKey':
-        this.addKey(
-          schemaId,
-          tableId,
-          'foreignKey',
-          sqliteChooseName(tableName, sqliteJoinNames(input.columnNames(obj.columns)), 'fkey', (n) =>
-            this.isKeyTaken(schemaId, tableId, 'foreignKey', n),
-          ),
+        this.reserveSqliteDerived(
+          ['con', tableId],
+          tableName,
+          sqliteJoinNames(input.columnNames(obj.columns)),
+          'fkey',
+          (n) => this.isKeyTaken(schemaId, tableId, 'foreignKey', n),
+          (n) => this.addKey(schemaId, tableId, 'foreignKey', n),
         );
         break;
       case 'check':
-        this.addKey(
-          schemaId,
-          tableId,
+        this.reserveSqliteDerived(
+          ['con', tableId],
+          tableName,
+          input.singleCheckRef(obj.expr),
           'check',
-          sqliteChooseName(tableName, input.singleCheckRef(obj.expr), 'check', (n) =>
-            this.isKeyTaken(schemaId, tableId, 'check', n),
-          ),
+          (n) => this.isKeyTaken(schemaId, tableId, 'check', n),
+          (n) => this.addKey(schemaId, tableId, 'check', n),
         );
         break;
       case 'index':
-        this.addIndex(
-          schemaId,
-          tableId,
-          sqliteChooseName(tableName, sqliteJoinNames(input.indexElementNames(obj)), 'idx', (n) =>
-            this.isIndexTaken(schemaId, tableId, n),
-          ),
+        this.reserveSqliteDerived(
+          ['rel'],
+          tableName,
+          sqliteJoinNames(input.indexElementNames(obj)),
+          'idx',
+          (n) => this.isIndexTaken(schemaId, tableId, n),
+          (n) => this.addIndex(schemaId, tableId, n),
         );
         break;
     }

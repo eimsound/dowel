@@ -13,7 +13,7 @@ import {
 } from '../clipboard-dialect.ts';
 import type { Column, Index, Model } from '../ir.ts';
 import type { ModelIndex } from '../model.ts';
-import { mysqlChooseName, mysqlJoinNames } from './naming.ts';
+import { mysqlJoinNames, mysqlMakeObjectName } from './naming.ts';
 import { mysqlExprReferences } from './quote.ts';
 import { isMysqlAutoIncrementType, splitMysqlTypeModifiers } from './types.ts';
 
@@ -90,48 +90,69 @@ class MysqlClipboardNamespace extends ClipboardNamespace {
     }
   }
 
+  private reserveMysqlDerived(
+    scope: readonly string[],
+    name1: string,
+    name2: string | null,
+    label: string,
+    isTaken: (n: string) => boolean,
+    reserve: (n: string) => void,
+  ): void {
+    const n2 = name2 || null;
+    this.reserveDerived(
+      scope,
+      label,
+      name1,
+      n2,
+      (pass) => mysqlMakeObjectName(name1, n2, pass === 0 ? label : `${label}${pass}`),
+      isTaken,
+      reserve,
+    );
+  }
+
   reserveDerivedName(input: DerivedNameInput): void {
     const { schemaId, tableId, tableName, obj } = input;
     switch (obj.kind) {
       case 'primaryKey':
         break;
       case 'unique':
-        this.addKey(
-          schemaId,
-          tableId,
-          'unique',
-          mysqlChooseName(tableName, mysqlJoinNames(input.columnNames(obj.columns)), 'key', (n) =>
-            this.isKeyTaken(schemaId, tableId, 'unique', n),
-          ),
+        this.reserveMysqlDerived(
+          ['idx', tableId],
+          tableName,
+          mysqlJoinNames(input.columnNames(obj.columns)),
+          'key',
+          (n) => this.isKeyTaken(schemaId, tableId, 'unique', n),
+          (n) => this.addKey(schemaId, tableId, 'unique', n),
         );
         break;
       case 'foreignKey':
-        this.addKey(
-          schemaId,
-          tableId,
-          'foreignKey',
-          mysqlChooseName(tableName, mysqlJoinNames(input.columnNames(obj.columns)), 'fkey', (n) =>
-            this.isKeyTaken(schemaId, tableId, 'foreignKey', n),
-          ),
+        this.reserveMysqlDerived(
+          ['conIdx', tableId],
+          tableName,
+          mysqlJoinNames(input.columnNames(obj.columns)),
+          'fkey',
+          (n) => this.isKeyTaken(schemaId, tableId, 'foreignKey', n),
+          (n) => this.addKey(schemaId, tableId, 'foreignKey', n),
         );
         break;
       case 'check':
-        this.addKey(
-          schemaId,
-          tableId,
+        this.reserveMysqlDerived(
+          ['schemaCon'],
+          tableName,
+          input.singleCheckRef(obj.expr),
           'check',
-          mysqlChooseName(tableName, input.singleCheckRef(obj.expr), 'check', (n) =>
-            this.isKeyTaken(schemaId, tableId, 'check', n),
-          ),
+          (n) => this.isKeyTaken(schemaId, tableId, 'check', n),
+          (n) => this.addKey(schemaId, tableId, 'check', n),
         );
         break;
       case 'index':
-        this.addIndex(
-          schemaId,
-          tableId,
-          mysqlChooseName(tableName, mysqlJoinNames(input.indexElementNames(obj)), 'idx', (n) =>
-            this.isIndexTaken(schemaId, tableId, n),
-          ),
+        this.reserveMysqlDerived(
+          ['idx', tableId],
+          tableName,
+          mysqlJoinNames(input.indexElementNames(obj)),
+          'idx',
+          (n) => this.isIndexTaken(schemaId, tableId, n),
+          (n) => this.addIndex(schemaId, tableId, n),
         );
         break;
     }
