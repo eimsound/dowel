@@ -1,6 +1,9 @@
 // 重新导入时沿用已有对象的 ID（04-ir-design.md 3.4）：按名字（限定名）把新对象匹配到旧对象。
 // 方言无关，适用于 PG / SQLite / MySQL / MSSQL。
-import type { Model, Obj } from '@dowel/core';
+import { canonicalPgRoutineName, type Model, type Obj } from '@dowel/core';
+
+const isPgRoutine = (m: Model, o: Extract<Obj, { kind: 'opaque' }>): boolean =>
+  m.dialect === 'pg' && (o.objType === 'function' || o.objType === 'procedure' || o.objType === 'aggregate');
 
 const keysOf = (m: Model): Map<string, string> => {
   const memo = new Map<string, string | null>();
@@ -16,7 +19,7 @@ const keysOf = (m: Model): Map<string, string> => {
           o.kind === 'schema' || o.kind === 'extension'
             ? `${o.kind}:${o.name}`
             : o.kind === 'opaque'
-              ? `opaque:${o.objType}:${p}/${o.name}`
+              ? `opaque:${o.objType}:${p}/${isPgRoutine(m, o) ? canonicalPgRoutineName(o.name) : o.name}`
               : `${o.kind}:${p}/${o.name}`;
     }
     memo.set(id, k);
