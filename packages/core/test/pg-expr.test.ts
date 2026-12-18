@@ -113,7 +113,7 @@ describe('PG 表达式词法分析：SQL 注释（-- 与嵌套 /* ... */）', ()
     ].join('\n');
 
     expect(refPairs(expr)).toEqual(['public.mood']);
-    expect(columnRefs(expr).map((t) => t.text)).toEqual(['col', 'and', 'is', 'not', 'null']);
+    expect(columnRefs(expr).map((t) => t.text)).toEqual(['col']);
 
     const renamedCol = renameInExpr(expr, 'col_in_line', 'x');
     expect(renamedCol).toBe(expr);
@@ -162,7 +162,7 @@ describe('PG 表达式词法分析：限定名 `.` 两侧的空白与注释', ()
   test('空白与注释围绕 `.` 时，qualifiedRefs / renameQualifiedInExpr / remapQualifiedInExpr / columnRefs 一致处理', () => {
     const spaced = "('ok'::public . mood IS NOT NULL)";
     expect(refPairs(spaced)).toEqual(['public.mood']);
-    expect(columnRefs(spaced).map((t) => t.text)).toEqual(['is', 'not', 'null']);
+    expect(columnRefs(spaced)).toEqual([]);
     expect(renameQualifiedInExpr(spaced, 'public', 'mood', { schema: 'public', name: 'tone' })).toBe(
       "('ok'::public . tone IS NOT NULL)",
     );
@@ -869,5 +869,52 @@ describe('PG 不透明对象类型位置枚举改写 remapOpaqueEnumTypeRefs', (
       'CREATE TYPE public.ct AS (a public.b, b public.a[])',
     );
     expect(remapOpaqueEnumTypeRefs('DROP TYPE public.a', swap)).toBe('DROP TYPE public.a');
+  });
+});
+
+describe('PG 表达式列引用提取：保留字、EXTRACT、AT TIME ZONE 与多词类型强转（B1）', () => {
+  test('跳过 EXTRACT 字段、AT TIME ZONE、多词 :: / CAST 类型名与未加引号保留字，但保留真实列引用与带引号同名列', () => {
+    expect(columnRefs('extract(year from d)').map((t) => t.text)).toEqual(['d']);
+    expect(columnRefs("((ts at time zone 'UTC'))::time").map((t) => t.text)).toEqual(['ts']);
+    expect(columnRefs("((ts AT TIME ZONE 'UTC'::text))::time without time zone").map((t) => t.text)).toEqual([
+      'ts',
+    ]);
+    expect(
+      columnRefs('a::double precision + b::character varying(20) + c::bit varying').map((t) => t.text),
+    ).toEqual(['a', 'b', 'c']);
+    expect(
+      columnRefs(
+        'CAST(a AS double precision) + CAST(b AS timestamp(6) with time zone) + CAST(c AS national character varying(10))',
+      ).map((t) => t.text),
+    ).toEqual(['a', 'b', 'c']);
+    expect(
+      columnRefs("d + INTERVAL '1 day' + INTERVAL '1' DAY + DATE '2020-01-01'").map((t) => t.text),
+    ).toEqual(['d']);
+    expect(columnRefs('CASE WHEN a > 0 THEN 1 ELSE 0 END').map((t) => t.text)).toEqual(['a']);
+    expect(columnRefs('CASE WHEN a > 0 THEN "end" ELSE 0 END').map((t) => t.text)).toEqual(['a', 'end']);
+    expect(columnRefs('a COLLATE "C" = b COLLATE pg_catalog."default"').map((t) => t.text)).toEqual([
+      'a',
+      'b',
+    ]);
+
+    // 正向：非保留词作为真实列引用仍必须被识别
+    expect(columnRefs('year + 1').map((t) => t.text)).toEqual(['year']);
+    expect(columnRefs('precision + time + zone').map((t) => t.text)).toEqual(['precision', 'time', 'zone']);
+    expect(columnRefs('extract(year from year)').map((t) => t.text)).toEqual(['year']);
+    expect(columnRefs('a BETWEEN 1 AND 10').map((t) => t.text)).toEqual(['a']);
+    expect(columnRefs('between + 1').map((t) => t.text)).toEqual(['between']);
+
+    // renameInExpr 不破坏关键字/日期单位/多词类型，同时准确改写同名真实列
+    expect(renameInExpr('extract(year from d) + year', 'year', 'yr')).toBe('extract(year from d) + yr');
+    expect(renameInExpr('extract(year from year)', 'year', 'dt')).toBe('extract(year from dt)');
+    expect(renameInExpr('((ts at time zone \'UTC\')::time) + "time"', 'time', 'tm')).toBe(
+      "((ts at time zone 'UTC')::time) + tm",
+    );
+    expect(renameInExpr('a::double precision + precision', 'precision', 'prec')).toBe(
+      'a::double precision + prec',
+    );
+    expect(renameInExpr('CASE WHEN a > 0 THEN "end" ELSE 0 END', 'end', 'end_at')).toBe(
+      'CASE WHEN a > 0 THEN end_at ELSE 0 END',
+    );
   });
 });

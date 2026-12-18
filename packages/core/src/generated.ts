@@ -546,15 +546,5 @@ export const validateModelGeneratedColumns = (m: Model): string[] => {
     if (err) errs.push(`外键 ${fk.name}：${err}`);
   }
 
-  if (m.dialect === 'pg') {
-    for (const seq of all(m, 'sequence')) {
-      if (!seq.ownedBy) continue;
-      const col = find(m, seq.ownedBy);
-      if (col?.kind === 'column' && col.generated !== null) {
-        errs.push(`sequence ${seq.name}：序列不能归属于生成列 ${col.name}`);
-      }
-    }
-  }
-
   return errs;
 };

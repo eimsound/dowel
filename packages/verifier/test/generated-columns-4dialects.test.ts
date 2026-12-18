@@ -16,6 +16,7 @@ import {
   dropColumn,
   dropTable,
   emptyModel,
+  pgMajorOf,
   pgSerialOf,
   runMacro,
   setDefault,
@@ -25,13 +26,18 @@ import {
   setSequenceOwnedBy,
   validate,
 } from '@dowel/core';
-import { openSqliteDb } from '@dowel/engines';
+import { type Db, getEngine, openSqliteDb } from '@dowel/engines';
 import { beforeAll, describe, expect, test } from 'vitest';
 
 import { createTestMssqlDb, getMssqlAdminUrl, MSSQL_VERSION } from '../../../test/mssql.ts';
 import { useMysqlTestDb } from '../../../test/mysql.ts';
 import { PG_URL, useTestDb } from '../../../test/pg.ts';
 import { resetShadow, runSteps, verify } from '../src/index.ts';
+
+const readTestPgMajor = async (db: Db): Promise<number> => {
+  const vNum = await getEngine('pg').readVersionNum?.(db);
+  return vNum !== null && vNum !== undefined ? (pgMajorOf(vNum) ?? 0) : 0;
+};
 
 describe('四方言真实引擎生成列闭环验证（#189）', () => {
   test('SQLite（node:sqlite）：普通列 ↔ STORED/VIRTUAL 生成列与链式生成列闭环', async () => {
@@ -74,10 +80,31 @@ describe('四方言真实引擎生成列闭环验证（#189）', () => {
     }
   });
 
-  describe.skipIf(!PG_URL)('PostgreSQL 18 真实容器', () => {
+  test('SQLite（node:sqlite）：raw DDL → readSnapshot → importSnapshot → validate()（CASE ... END 与 "end" 列）', async () => {
+    const conn = openSqliteDb(':memory:');
+    try {
+      await conn.db.exec(`
+        CREATE TABLE items (
+          id INTEGER PRIMARY KEY,
+          a INTEGER NOT NULL,
+          "end" INTEGER GENERATED ALWAYS AS (CASE WHEN a > 0 THEN 1 ELSE 0 END) STORED,
+          precision REAL GENERATED ALWAYS AS (CAST(a AS double precision)) VIRTUAL
+        );
+      `);
+      const eng = getEngine('sqlite');
+      const snap = await eng.readSnapshot(conn.db);
+      const model = eng.importSnapshot(snap);
+      expect(validate(model)).toEqual([]);
+    } finally {
+      conn.close();
+    }
+  });
+
+  describe.skipIf(!PG_URL)('PostgreSQL 真实容器', () => {
     const db = useTestDb('ver_gen_pg');
 
     test('普通列 ↔ STORED / VIRTUAL 生成列、约束/FK 与已解绑序列闭环', async () => {
+      const pgMajor = await readTestPgMajor(db());
       const m0 = emptyModel('pg');
       const s = createSchema(m0, 'public');
       const p = createTable(m0, s, 'parents');
@@ -95,10 +122,10 @@ describe('四方言真实引擎生成列闭环验证（#189）', () => {
       addCheck(m0, t, '(v > 0)');
       addForeignKey(m0, t, [b], p, [pid], { onDelete: 'cascade', onUpdate: 'noAction' });
 
-      // 普通列 → STORED（带 PK/UNIQUE/INDEX/FK）与 VIRTUAL（带 CHECK）
+      // 普通列 → STORED（带 PK/UNIQUE/INDEX/FK）与 VIRTUAL（PG 18+）或 STORED（PG < 18）
       const m1 = structuredClone(m0);
       setGenerated(m1, b, { expr: '(a + 1)', stored: true });
-      setGenerated(m1, v, { expr: '(a * 2)', stored: false });
+      setGenerated(m1, v, { expr: '(a * 2)', stored: pgMajor < 18 });
       expect(validate(m1)).toEqual([]);
 
       const r1 = await verify(db(), m0, m1);
@@ -117,7 +144,8 @@ describe('四方言真实引擎生成列闭环验证（#189）', () => {
       expect(a).toBe('c_a');
     }, 60_000);
 
-    test('单步 serial → 生成列（含 alterColumn 与真实数据升降级）、删列/删表保留序列与 PG 18 原地 SET EXPRESSION AS 闭环', async () => {
+    test('单步 serial → 生成列（含 alterColumn 与真实数据升降级）、删列/删表保留序列与 PG 17+ 原地 SET EXPRESSION AS 闭环', async () => {
+      const pgMajor = await readTestPgMajor(db());
       const m0 = emptyModel('pg');
       const s = createSchema(m0, 'public');
       const t = createTable(m0, s, 'orders');
@@ -182,7 +210,7 @@ describe('四方言真实引擎生成列闭环验证（#189）', () => {
       // 序列已恢复自增：原有 2 行与新增第 3 行都由 nextval 生成互异正整数
       expect(new Set(downRows.map((r) => r.id)).size).toBe(3);
 
-      // 3. PG 18 原地 SET EXPRESSION AS（不删列），以及 setDefault(null) + setGenerated 转 VIRTUAL
+      // 3. PG 17+ 原地 SET EXPRESSION AS（不删列），以及 PG 18+ setDefault(null) + setGenerated 转 VIRTUAL
       const m2 = structuredClone(m1);
       runMacro(m2, 'alterColumn', {
         id,
@@ -192,21 +220,25 @@ describe('四方言真实引擎生成列闭环验证（#189）', () => {
       const r2 = await verify(db(), m1, m2);
       expect(r2.upDiff).toEqual([]);
       expect(r2.downDiff).toEqual([]);
-      expect(r2.up.some((st) => st.kind === 'setGeneratedExpression' && st.target === id)).toBe(true);
-      expect(r2.up.some((st) => st.kind === 'dropColumn' && st.target === id)).toBe(false);
+      if (pgMajor >= 17) {
+        expect(r2.up.some((st) => st.kind === 'setGeneratedExpression' && st.target === id)).toBe(true);
+        expect(r2.up.some((st) => st.kind === 'dropColumn' && st.target === id)).toBe(false);
+      }
 
-      const mSerBase = emptyModel('pg');
-      const sv = createSchema(mSerBase, 'public');
-      const tv = createTable(mSerBase, sv, 'virt_orders');
-      addColumn(mSerBase, tv, { id: 'cv_a', name: 'a', type: 'integer', notNull: true });
-      const cvId = addColumn(mSerBase, tv, { id: 'cv_id', name: 'v', type: 'serial' });
-      const mVirt = structuredClone(mSerBase);
-      setDefault(mVirt, cvId, null);
-      setGenerated(mVirt, cvId, { expr: '(a + 2)', stored: false });
-      expect(validate(mVirt)).toEqual([]);
-      const rVirt = await verify(db(), mSerBase, mVirt);
-      expect(rVirt.upDiff).toEqual([]);
-      expect(rVirt.downDiff).toEqual([]);
+      if (pgMajor >= 18) {
+        const mSerBase = emptyModel('pg');
+        const sv = createSchema(mSerBase, 'public');
+        const tv = createTable(mSerBase, sv, 'virt_orders');
+        addColumn(mSerBase, tv, { id: 'cv_a', name: 'a', type: 'integer', notNull: true });
+        const cvId = addColumn(mSerBase, tv, { id: 'cv_id', name: 'v', type: 'serial' });
+        const mVirt = structuredClone(mSerBase);
+        setDefault(mVirt, cvId, null);
+        setGenerated(mVirt, cvId, { expr: '(a + 2)', stored: false });
+        expect(validate(mVirt)).toEqual([]);
+        const rVirt = await verify(db(), mSerBase, mVirt);
+        expect(rVirt.upDiff).toEqual([]);
+        expect(rVirt.downDiff).toEqual([]);
+      }
 
       // 4. 删列保留解绑序列 & 删表保留改绑序列的真实容器闭环
       const mDropCol = structuredClone(m0);
@@ -228,6 +260,42 @@ describe('四方言真实引擎生成列闭环验证（#189）', () => {
       expect(rDropTbl.upDiff).toEqual([]);
       expect(rDropTbl.downDiff).toEqual([]);
       expect(a).toBe('c_a');
+    }, 60_000);
+
+    test('raw DDL → readSnapshot → importSnapshot → validate()（EXTRACT / AT TIME ZONE / VIRTUAL+索引 / OWNED BY 生成列）', async () => {
+      const conn = db();
+      const pgMajor = await readTestPgMajor(conn);
+      await resetShadow(conn, 'pg');
+      await conn.exec(`
+        CREATE SCHEMA public;
+        CREATE TABLE public.t_expr (
+          id integer PRIMARY KEY,
+          d date NOT NULL,
+          ts timestamp with time zone NOT NULL,
+          a integer NOT NULL,
+          year integer GENERATED ALWAYS AS (extract(year from d)) STORED,
+          "time" time GENERATED ALWAYS AS ((ts at time zone 'UTC')::time) STORED,
+          y2 integer GENERATED ALWAYS AS (extract(year from d)) STORED,
+          precision double precision GENERATED ALWAYS AS (a::double precision) STORED,
+          "end" integer GENERATED ALWAYS AS (CASE WHEN a > 0 THEN 1 ELSE 0 END) STORED
+        );
+        CREATE SEQUENCE public.s_gen_owned OWNED BY public.t_expr.y2;
+      `);
+      if (pgMajor >= 18) {
+        await conn.exec(`
+          CREATE TABLE public.t_virt_expr (
+            id integer PRIMARY KEY,
+            d date NOT NULL,
+            year integer GENERATED ALWAYS AS (date_part('year', d)) VIRTUAL,
+            y2 integer GENERATED ALWAYS AS (extract(year from d)) STORED
+          );
+          CREATE INDEX idx_t_virt_expr_year ON public.t_virt_expr ((extract(year from d)));
+        `);
+      }
+      const eng = getEngine('pg');
+      const snap = await eng.readSnapshot(conn);
+      const model = eng.importSnapshot(snap);
+      expect(validate(model)).toEqual([]);
     }, 60_000);
   });
 
@@ -282,6 +350,34 @@ describe('四方言真实引擎生成列闭环验证（#189）', () => {
       expect(r2.downDiff).toEqual([]);
       expect(a).toBe('c_a');
     }, 60_000);
+
+    test('raw DDL → readSnapshot → importSnapshot → validate()（EXTRACT / TIMESTAMPDIFF / INTERVAL / CASE END）', async () => {
+      const handle = getMysql();
+      if (!handle) return;
+      await resetShadow(handle.db, 'mysql');
+      await handle.db.exec(`
+        CREATE TABLE t_expr (
+          id int PRIMARY KEY,
+          d date NOT NULL,
+          a datetime NOT NULL,
+          b datetime NOT NULL,
+          \`year\` int GENERATED ALWAYS AS (extract(year from d)) STORED,
+          \`day\` int GENERATED ALWAYS AS (timestampdiff(day, a, b)) STORED,
+          \`end\` int GENERATED ALWAYS AS (CASE WHEN id > 0 THEN 1 ELSE 0 END) STORED
+        );
+      `);
+      await handle.db.exec(`
+        CREATE TABLE t_interval (
+          id int PRIMARY KEY,
+          d date NOT NULL,
+          \`day\` date GENERATED ALWAYS AS (d + interval 1 day) STORED
+        );
+      `);
+      const eng = getEngine('mysql');
+      const snap = await eng.readSnapshot(handle.db);
+      const model = eng.importSnapshot(snap);
+      expect(validate(model)).toEqual([]);
+    }, 60_000);
   });
 
   describe(`SQL Server (${MSSQL_VERSION}) 真实容器（Finding 4）`, () => {
@@ -334,6 +430,51 @@ describe('四方言真实引擎生成列闭环验证（#189）', () => {
         const r2 = await verify(shadow.db, mPkInf, mPkEdited);
         expect(r2.upDiff).toEqual([]);
         expect(r2.downDiff).toEqual([]);
+
+        // 3. 普通列（含显式 COLLATE）→ 计算列：自动清掉残余 collation，真实引擎闭环零漂移
+        const mCol0 = emptyModel('mssql');
+        const sCol = createSchema(mCol0, 'dbo');
+        const tCol = createTable(mCol0, sCol, 'collated');
+        addColumn(mCol0, tCol, { id: 'cc_id', name: 'id', type: 'int', notNull: true });
+        addColumn(mCol0, tCol, { id: 'cc_a', name: 'a', type: 'nvarchar(50)', notNull: true });
+        const ccVal = addColumn(mCol0, tCol, {
+          id: 'cc_val',
+          name: 'val',
+          type: 'nvarchar(50)',
+          collation: 'Latin1_General_CS_AS',
+        });
+        addPrimaryKey(mCol0, tCol, ['cc_id']);
+        const mCol1 = structuredClone(mCol0);
+        setGenerated(mCol1, ccVal, { expr: "([a]+N'_x')", stored: true });
+        expect((mCol1.objects[ccVal] as Column).collation).toBeNull();
+        expect(validate(mCol1)).toEqual([]);
+        const rCol = await verify(shadow.db, mCol0, mCol1);
+        expect(rCol.upDiff).toEqual([]);
+        expect(rCol.downDiff).toEqual([]);
+      } finally {
+        await shadow.close();
+      }
+    }, 90_000);
+
+    test('raw DDL → readSnapshot → importSnapshot → validate()（AT TIME ZONE / DATEDIFF / CASE END）', async () => {
+      if (!adminUrl) return;
+      const shadow = await createTestMssqlDb('ver_gen_mssql_raw');
+      try {
+        await shadow.db.exec(`
+          CREATE TABLE [dbo].[t_expr] (
+            [id] int NOT NULL PRIMARY KEY,
+            [ts] datetime2 NOT NULL,
+            [a] date NOT NULL,
+            [b] date NOT NULL,
+            [time] AS ([ts] AT TIME ZONE 'UTC'),
+            [day] AS (DATEDIFF(day, [a], [b])) PERSISTED,
+            [end] AS (CASE WHEN [id] > 0 THEN 1 ELSE 0 END) PERSISTED
+          );
+        `);
+        const eng = getEngine('mssql');
+        const snap = await eng.readSnapshot(shadow.db);
+        const model = eng.importSnapshot(snap);
+        expect(validate(model)).toEqual([]);
       } finally {
         await shadow.close();
       }

@@ -284,6 +284,9 @@ const findRootTableId = (m: Model, tableId: string): string => {
   return cur;
 };
 
+const sortByPos = (cols: Column[]): Column[] =>
+  cols.sort((a, b) => (a.pos < b.pos ? -1 : a.pos > b.pos ? 1 : 0));
+
 const tableColumns = (m: Model, tableId: string): Column[] => {
   const root = findRootTableId(m, tableId);
   const idx = getActiveModelIndex(m);
@@ -291,14 +294,16 @@ const tableColumns = (m: Model, tableId: string): Column[] => {
     const rootCols = idx.childrenOf(root, 'column');
     if (root !== tableId && rootCols.length > 0) return rootCols;
     if (root === tableId) return rootCols;
-    return [...rootCols, ...idx.childrenRef(tableId, 'column')];
+    return sortByPos([...rootCols, ...idx.childrenRef(tableId, 'column')]);
   }
-  const rootCols = Object.values(m.objects).filter(
-    (o): o is Column => o.kind === 'column' && o.parent === root,
+  const rootCols = sortByPos(
+    Object.values(m.objects).filter((o): o is Column => o.kind === 'column' && o.parent === root),
   );
   if (root !== tableId && rootCols.length > 0) return rootCols;
-  return Object.values(m.objects).filter(
-    (o): o is Column => o.kind === 'column' && (o.parent === root || o.parent === tableId),
+  return sortByPos(
+    Object.values(m.objects).filter(
+      (o): o is Column => o.kind === 'column' && (o.parent === root || o.parent === tableId),
+    ),
   );
 };
 
@@ -549,10 +554,10 @@ const formatRawPartitionBy = (m: Model, table: Pick<Table, 'partitionBy'>): stri
 };
 
 /**
- * 建立 from 根表列 ID 到 to 根表列 ID 的映射，供跨版本分区键变更检查复用：
+ * 建立 from 根表列 ID 到 to 根表列 ID 的映射，由 `detectPublishedPartitionChange` 与 `pg/plan.ts`（`detaching`）共享：
  * - 同根表：保留仍在 to 中存活的列 ID；
  * - 子分区脱离（toRoot 在 from 中是子分区，现在成为独立根表）：优先按 detachPartition 的确定性 UUID
- *   `derivedUuid(`${toRoot}:col:${rc.id}`)` 匹配，再按未使用同名列兜底（与 pg/plan.ts 一致）；
+ *   `derivedUuid(`${toRoot}:col:${rc.id}`)` 匹配，再按未使用同名列兜底；
  * - 挂载/换绑：按未使用同名列匹配。
  */
 export const mapPartitionColumnsAcrossRoots = (

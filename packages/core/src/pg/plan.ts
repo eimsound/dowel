@@ -55,7 +55,7 @@ import {
   tokenize,
 } from './expr.ts';
 import { chooseName, joinNames } from './naming.ts';
-import { derivedUuid, partitionKeyColumns } from './partition.ts';
+import { derivedUuid, mapPartitionColumnsAcrossRoots, partitionKeyColumns } from './partition.ts';
 import { ident, literal, qualified } from './quote.ts';
 import { isPgDescSeq, parsePgSeqBigInt, PG_SEQ_TYPE_RANK, pgSeqEffectiveBounds } from './sequence.ts';
 
@@ -561,23 +561,14 @@ const planWithIndexes = (
   const willDetach = new Set([...detaching, ...rebinding]);
   const willAttach = new Set([...attaching, ...rebinding]);
 
-  // 脱离为独立表的子分区：把 to 中新物化的列匹配回 from 根父表的列
+  // 脱离为独立表的子分区：把 to 中新物化的列匹配回 from 根父表的列（复用 partition.ts 单一真源）
   const detachToRootCol = new Map<string, Column>(); // toColId → fromRootCol
   const detachRootToNewCol = new Map<string, Map<string, string>>(); // tableId → (fromRootColId → toColId)
   for (const tId of detaching) {
-    const oldRootCols = columnsOf(from, rootTableId(from, tId));
-    const toCols = columnsOf(to, tId);
-    const used = new Set<string>();
-    const map = new Map<string, string>();
-    for (const rc of oldRootCols) {
-      const detCandidate = derivedUuid(`${tId}:col:${rc.id}`);
-      const byDet = toCols.find((x) => x.id === detCandidate && !used.has(x.id));
-      const matched = byDet ?? toCols.find((x) => x.name === rc.name && !used.has(x.id));
-      if (matched) {
-        used.add(matched.id);
-        detachToRootCol.set(matched.id, rc);
-        map.set(rc.id, matched.id);
-      }
+    const map = mapPartitionColumnsAcrossRoots(from, to, tId);
+    for (const [rcId, toColId] of map) {
+      const rc = from.objects[rcId];
+      if (rc?.kind === 'column') detachToRootCol.set(toColId, rc);
     }
     detachRootToNewCol.set(tId, map);
   }

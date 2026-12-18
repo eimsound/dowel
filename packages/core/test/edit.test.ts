@@ -289,10 +289,10 @@ describe('setGenerated（生成列 / 计算列原地编辑，#189）', () => {
     expect(E.get(m2, id, 'column').generated).toEqual({ expr: 'a + 1', stored: true });
     expect(E.validate(m2)).toEqual([]);
 
-    // 3. 禁止 setSequenceOwnedBy 指向生成列，且 raw IR 强行写入时 validate() 报错
+    // 3. 编辑侧仍禁止 setSequenceOwnedBy 指向生成列，但 PG 真实引擎允许导入 CREATE SEQUENCE ... OWNED BY 生成列，validate() 不应误拒
     expect(() => E.setSequenceOwnedBy(m1, seq.id, id)).toThrow(/生成列/);
     (m1.objects[seq.id] as E.Sequence).ownedBy = id;
-    expect(E.validate(m1).some((err) => err.includes('不能归属于生成列'))).toBe(true);
+    expect(E.validate(m1)).toEqual([]);
   });
 
   test('四方言拒绝循环生成列引用，且损坏 IR 上的 dropColumn 带环保护不栈溢出（Finding 3）', () => {
@@ -503,6 +503,281 @@ describe('setGenerated（生成列 / 计算列原地编辑，#189）', () => {
       E.addCheck(m, t, '[gp] > 0');
       E.addForeignKey(m, t, [gp], p, [pid], { onUpdate: 'noAction', onDelete: 'cascade' });
       expect(() => E.setGenerated(m, gp, { expr: '[a] + 2', stored: false })).toThrow(/非 PERSISTED/);
+      expect(E.validate(m)).toEqual([]);
+    }
+  });
+
+  test('SQL Server 普通列转为计算列时自动清空残余 collation（含 setGenerated 与 alterColumn）', () => {
+    const m = E.emptyModel('mssql');
+    const s = E.createSchema(m, 'dbo');
+    const t = E.createTable(m, s, 'docs');
+    E.addColumn(m, t, { id: 'c_a', name: 'a', type: 'nvarchar(50)', notNull: true });
+    const c1 = E.addColumn(m, t, {
+      id: 'c_1',
+      name: 'label1',
+      type: 'nvarchar(50)',
+      collation: 'Latin1_General_CS_AS',
+    });
+    const c2 = E.addColumn(m, t, {
+      id: 'c_2',
+      name: 'label2',
+      type: 'nvarchar(50)',
+      collation: 'Latin1_General_CS_AS',
+    });
+    const c3 = E.addColumn(m, t, {
+      id: 'c_3',
+      name: 'label3',
+      type: 'nvarchar(50)',
+      collation: 'Latin1_General_CS_AS',
+      generated: { expr: "([a] + N'_3')", stored: true },
+    });
+    expect(E.get(m, c3, 'column').collation).toBeNull();
+
+    E.setGenerated(m, c1, { expr: "([a] + N'_1')", stored: true });
+    expect(E.get(m, c1, 'column').collation).toBeNull();
+
+    E.runMacro(m, 'alterColumn', { id: c2, generated: { expr: "([a] + N'_2')", stored: false } });
+    expect(E.get(m, c2, 'column').collation).toBeNull();
+    expect(E.validate(m)).toEqual([]);
+  });
+
+  test('四方言表达式列引用提取、validate() 与 renameColumn() 防误报回归（B1）', () => {
+    // 1. PostgreSQL
+    {
+      const m = E.emptyModel('pg');
+      const s = E.createSchema(m, 'public');
+      const t = E.createTable(m, s, 'events');
+      E.addColumn(m, t, { id: 'c_d', name: 'd', type: 'date', notNull: true });
+      E.addColumn(m, t, { id: 'c_ts', name: 'ts', type: 'timestamp with time zone', notNull: true });
+      E.addColumn(m, t, { id: 'c_a', name: 'a', type: 'integer', notNull: true });
+      const cYear = E.addColumn(m, t, {
+        id: 'c_year',
+        name: 'year',
+        type: 'integer',
+        generated: { expr: 'extract(year from d)', stored: true },
+      });
+      E.addColumn(m, t, {
+        id: 'c_y2',
+        name: 'y2',
+        type: 'integer',
+        generated: { expr: 'extract(year from d)', stored: true },
+      });
+      E.addColumn(m, t, {
+        id: 'c_time',
+        name: 'time',
+        type: 'time without time zone',
+        generated: { expr: "((ts at time zone 'UTC')::time)", stored: true },
+      });
+      E.addColumn(m, t, {
+        id: 'c_prec',
+        name: 'precision',
+        type: 'double precision',
+        generated: { expr: 'a::double precision', stored: true },
+      });
+      const cEnd = E.addColumn(m, t, {
+        id: 'c_end',
+        name: 'end',
+        type: 'integer',
+        generated: { expr: 'CASE WHEN a > 0 THEN 1 ELSE 0 END', stored: true },
+      });
+      expect(E.validate(m)).toEqual([]);
+
+      // VIRTUAL 列 year + 表达式索引 ((extract(year from d))) 不得误报引用虚拟列
+      E.setGenerated(m, cYear, { expr: "date_part('year', d)", stored: false });
+      E.addIndex(m, t, [{ expr: '(extract(year from d))' }]);
+      expect(E.validate(m)).toEqual([]);
+
+      // 重命名 year -> yr 不得破坏 extract(year from d)，但会改写真实列引用 year + 1
+      const t2 = E.createTable(m, s, 'metrics');
+      const mYear = E.addColumn(m, t2, { id: 'm_year', name: 'year', type: 'integer', notNull: true });
+      E.addColumn(m, t2, { id: 'm_d', name: 'd', type: 'date', notNull: true });
+      const mG = E.addColumn(m, t2, {
+        id: 'm_g',
+        name: 'g',
+        type: 'integer',
+        generated: { expr: 'extract(year from d) + year + 1', stored: true },
+      });
+      expect(() => E.setGenerated(m, mYear, { expr: 'year + 1', stored: true })).toThrow(/引用自身/);
+      E.renameColumn(m, mYear, 'yr');
+      expect(E.get(m, mG, 'column').generated?.expr).toBe('extract(year from d) + yr + 1');
+
+      // 带引号列名 "end" 仍可被检测和改名，同时不碰 CASE ... END
+      E.addCheck(m, t, 'CASE WHEN "end" > 0 THEN "end" ELSE 0 END >= 0');
+      E.renameColumn(m, cEnd, 'end_val');
+      const ck = E.all(m, 'check').find((x) => x.parent === t)!;
+      expect(ck.expr).toBe('CASE WHEN end_val > 0 THEN end_val ELSE 0 END >= 0');
+      expect(E.validate(m)).toEqual([]);
+    }
+
+    // 2. MySQL
+    {
+      const m = E.emptyModel('mysql');
+      const s = E.createSchema(m, 'default');
+      const t = E.createTable(m, s, 'events');
+      E.addColumn(m, t, { id: 'c_d', name: 'd', type: 'date', notNull: true });
+      E.addColumn(m, t, { id: 'c_a', name: 'a', type: 'datetime', notNull: true });
+      E.addColumn(m, t, { id: 'c_b', name: 'b', type: 'datetime', notNull: true });
+      const cCol = E.addColumn(m, t, { id: 'c_col', name: 'col', type: 'int', notNull: true });
+      E.addColumn(m, t, {
+        id: 'c_year',
+        name: 'year',
+        type: 'int',
+        generated: { expr: 'extract(year from `d`)', stored: true },
+      });
+      E.addColumn(m, t, {
+        id: 'c_day',
+        name: 'day',
+        type: 'int',
+        generated: { expr: 'timestampdiff(day, `a`, `b`)', stored: true },
+      });
+      const cIntv = E.addColumn(m, t, {
+        id: 'c_intv',
+        name: 'next_date',
+        type: 'date',
+        generated: { expr: '(`d` + interval col day)', stored: true },
+      });
+      E.addColumn(m, t, {
+        id: 'c_end',
+        name: 'end',
+        type: 'int',
+        generated: { expr: 'CASE WHEN `col` > 0 THEN 1 ELSE 0 END', stored: true },
+      });
+      expect(E.validate(m)).toEqual([]);
+
+      // INTERVAL col day 中的 col 必须被识别并在改名时改写，而单位 day 保持不变
+      expect(
+        E.getDialect('mysql')
+          .columnRefs('(`d` + interval 1 day)')
+          .map((x) => x.text),
+      ).toEqual(['d']);
+      expect(
+        E.getDialect('mysql')
+          .columnRefs('(`d` + interval col day)')
+          .map((x) => x.text),
+      ).toEqual(['d', 'col']);
+      expect(
+        E.getDialect('mysql')
+          .columnRefs('(`d` + interval (col + 1) day)')
+          .map((x) => x.text),
+      ).toEqual(['d', 'col']);
+      expect(
+        E.getDialect('mysql')
+          .columnRefs('(`d` + interval day day)')
+          .map((x) => x.text),
+      ).toEqual(['d', 'day']);
+      expect(
+        E.getDialect('mysql')
+          .columnRefs('CAST(`a` AS UNSIGNED INTEGER) + CONVERT(`b`, DOUBLE PRECISION)')
+          .map((x) => x.text),
+      ).toEqual(['a', 'b']);
+      E.renameColumn(m, cCol, 'offset_days');
+      expect(E.get(m, cIntv, 'column').generated?.expr).toBe('(`d` + interval `offset_days` day)');
+
+      // 正向：真实列 year + 1 仍会被检测为自引用 / 正常重命名
+      const t2 = E.createTable(m, s, 'nums');
+      const nYear = E.addColumn(m, t2, { id: 'n_year', name: 'year', type: 'int', notNull: true });
+      const nG = E.addColumn(m, t2, {
+        id: 'n_g',
+        name: 'g',
+        type: 'int',
+        generated: { expr: 'year + 1', stored: true },
+      });
+      expect(() => E.setGenerated(m, nYear, { expr: 'year + 1', stored: true })).toThrow(/引用自身/);
+      E.renameColumn(m, nYear, 'yr');
+      expect(E.get(m, nG, 'column').generated?.expr).toBe('`yr` + 1');
+    }
+
+    // 3. SQL Server
+    {
+      const m = E.emptyModel('mssql');
+      const s = E.createSchema(m, 'dbo');
+      const t = E.createTable(m, s, 'events');
+      E.addColumn(m, t, { id: 'c_ts', name: 'ts', type: 'datetime2', notNull: true });
+      E.addColumn(m, t, { id: 'c_a', name: 'a', type: 'date', notNull: true });
+      E.addColumn(m, t, { id: 'c_b', name: 'b', type: 'date', notNull: true });
+      E.addColumn(m, t, {
+        id: 'c_time',
+        name: 'time',
+        type: 'datetimeoffset',
+        generated: { expr: "([ts] AT TIME ZONE 'UTC')", stored: false },
+      });
+      E.addColumn(m, t, {
+        id: 'c_day',
+        name: 'day',
+        type: 'int',
+        generated: { expr: 'DATEDIFF(day, [a], [b])', stored: true },
+      });
+      E.addColumn(m, t, {
+        id: 'c_year',
+        name: 'year',
+        type: 'int',
+        generated: { expr: 'DATEPART(year, [a])', stored: true },
+      });
+      const cEnd = E.addColumn(m, t, {
+        id: 'c_end',
+        name: 'end',
+        type: 'int',
+        generated: { expr: 'CASE WHEN [a] IS NOT NULL THEN 1 ELSE 0 END', stored: true },
+      });
+      expect(E.validate(m)).toEqual([]);
+
+      // 正向：真实列 day + 1 / [end] 仍被识别与改写
+      expect(
+        E.getDialect('mssql')
+          .columnRefs('day + 1')
+          .map((x) => x.text),
+      ).toEqual(['day']);
+      expect(
+        E.getDialect('mssql')
+          .columnRefs('CASE WHEN [end] > 0 THEN [end] ELSE 0 END')
+          .map((x) => x.text),
+      ).toEqual(['end', 'end']);
+      E.addCheck(m, t, 'CASE WHEN [end] > 0 THEN [end] ELSE 0 END >= 0');
+      E.renameColumn(m, cEnd, 'end_val');
+      expect(E.all(m, 'check').find((x) => x.parent === t)!.expr).toBe(
+        'CASE WHEN [end_val] > 0 THEN [end_val] ELSE 0 END >= 0',
+      );
+      expect(E.validate(m)).toEqual([]);
+    }
+
+    // 4. SQLite
+    {
+      const m = E.emptyModel('sqlite');
+      const s = E.createSchema(m, 'main');
+      const t = E.createTable(m, s, 'items');
+      E.addColumn(m, t, { id: 'c_a', name: 'a', type: 'INTEGER', notNull: true });
+      const cEnd = E.addColumn(m, t, {
+        id: 'c_end',
+        name: 'end',
+        type: 'INTEGER',
+        generated: { expr: 'CASE WHEN a > 0 THEN 1 ELSE 0 END', stored: true },
+      });
+      const cPrec = E.addColumn(m, t, {
+        id: 'c_prec',
+        name: 'precision',
+        type: 'REAL',
+        generated: { expr: 'CAST(a AS double precision)', stored: true },
+      });
+      expect(E.validate(m)).toEqual([]);
+
+      // 正向：真实列 precision + 1 / "end" 仍被识别与改写
+      expect(
+        E.getDialect('sqlite')
+          .columnRefs('precision + 1')
+          .map((x) => x.text),
+      ).toEqual(['precision']);
+      expect(
+        E.getDialect('sqlite')
+          .columnRefs('CASE WHEN "end" > 0 THEN "end" ELSE 0 END')
+          .map((x) => x.text),
+      ).toEqual(['end', 'end']);
+      E.addCheck(m, t, 'CASE WHEN "end" > 0 THEN "end" ELSE 0 END >= 0');
+      E.renameColumn(m, cEnd, 'end_val');
+      expect(E.all(m, 'check').find((x) => x.parent === t)!.expr).toBe(
+        'CASE WHEN end_val > 0 THEN end_val ELSE 0 END >= 0',
+      );
+      E.renameColumn(m, cPrec, 'prec_val');
+      expect(E.get(m, cPrec, 'column').generated?.expr).toBe('CAST(a AS double precision)');
       expect(E.validate(m)).toEqual([]);
     }
   });

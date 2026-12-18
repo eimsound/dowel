@@ -1351,7 +1351,7 @@ export const addColumn = (m: Model, table: string, spec: ColumnSpec): string => 
         }
       : null,
     generated: spec.generated ?? null,
-    collation: canonicalCollation(m, spec.collation ?? null),
+    collation: m.dialect === 'mssql' && spec.generated ? null : canonicalCollation(m, spec.collation ?? null),
     comment: null,
     ...(cleanedExt ? { ext: cleanedExt as ColumnExt } : {}),
   };
@@ -1765,14 +1765,18 @@ export const setGenerated = (m: Model, id: string, generated: { expr: string; st
 
   const changed = !deepEqual(c.generated, next);
   c.generated = next;
-  // PG：序列不能归属于生成列；转为生成列时自动解绑归属关系（保留序列，绝不静默删序列，遵循 P06）
+  // PG：serial/归属列转为生成列时自动解绑归属关系（保留序列，绝不静默删序列，遵循 P06）
   if (m.dialect === 'pg') {
     for (const s of all(m, 'sequence')) {
       if (s.ownedBy === id) s.ownedBy = null;
     }
   }
-  if (m.dialect === 'mssql' && (!next.stored || (changed && !(inPk && !c.notNull)))) {
-    setMssqlInferredNotNull(c, false);
+  if (m.dialect === 'mssql') {
+    // SQL Server 计算列声明不支持列级 COLLATE（排序规则由表达式决定），转为计算列时清空避免读回漂移
+    c.collation = null;
+    if (!next.stored || (changed && !(inPk && !c.notNull))) {
+      setMssqlInferredNotNull(c, false);
+    }
   }
 };
 

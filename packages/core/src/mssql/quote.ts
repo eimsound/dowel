@@ -203,6 +203,13 @@ export const mssqlTokenize = (s: string): Token[] => {
   return out;
 };
 
+/** T-SQL 中不能作为未加引号列名的严格保留关键字（不含 time/zone/year/day 等非保留词） */
+const MSSQL_EXPR_RESERVED_KEYWORDS: ReadonlySet<string> = new Set(
+  'add all alter and any as asc authorization backup begin between break browse bulk by cascade case check checkpoint close clustered coalesce collate column commit compute constraint contains containstable continue convert create cross current current_date current_time current_timestamp current_user cursor database dbcc deallocate declare default delete deny desc disk distinct distributed double drop dump else end errlvl escape except exec execute exists exit external fetch file fillfactor for foreign freetext freetexttable from full function goto grant group having holdlock identity identity_insert identitycol if in index inner insert intersect into is join key kill left like lineno load merge national nocheck nonclustered not null nullif of off offsets on open opendatasource openquery openrowset openxml option or order outer over percent pivot plan precision primary print proc procedure public raiserror read readtext reconfigure references replication restore restrict return revert revoke right rollback rowcount rowguidcol rule save schema securityaudit select semantickeyphrasetable semanticsimilaritydetailstable semanticsimilaritytable session_user set setuser shutdown some statistics system_user table tablesample textsize then to top tran transaction trigger truncate try_convert tsequal union unique unpivot update updatetext use user values varying view waitfor when where while with writetext'.split(
+    ' ',
+  ),
+);
+
 const DATEPART_FIRST_ARG_FNS = new Set([
   'datepart',
   'datediff',
@@ -210,47 +217,134 @@ const DATEPART_FIRST_ARG_FNS = new Set([
   'dateadd',
   'datename',
   'datetrunc',
+  'date_bucket',
 ]);
 
-/** 表达式中出现的列引用（跳过函数名、限定名前缀、CAST/TRY_CAST(... AS <type>)、CONVERT/TRY_CONVERT(<type>, ...)、DATEPART/DATEDIFF 等首个单位参数、COLLATE <name>） */
+const MSSQL_DATEPARTS = new Set([
+  'year',
+  'yy',
+  'yyyy',
+  'quarter',
+  'qq',
+  'q',
+  'month',
+  'mm',
+  'm',
+  'dayofyear',
+  'dy',
+  'y',
+  'day',
+  'dd',
+  'd',
+  'week',
+  'wk',
+  'ww',
+  'weekday',
+  'dw',
+  'w',
+  'hour',
+  'hh',
+  'minute',
+  'mi',
+  'n',
+  'second',
+  'ss',
+  's',
+  'millisecond',
+  'ms',
+  'microsecond',
+  'mcs',
+  'nanosecond',
+  'ns',
+  'tzoffset',
+  'tz',
+  'iso_week',
+  'isowk',
+  'isoww',
+]);
+
+/** 表达式中出现的列引用（跳过未加引号的严格保留关键字、函数名、限定名前缀、`AT TIME ZONE`、`NEXT VALUE FOR`、`CAST`/`TRY_CAST`/`PARSE`/`TRY_PARSE(... AS <type>)`、`CONVERT`/`TRY_CONVERT(<type>, ...)`、`DATEPART`/`DATEDIFF` 等首个单位参数、`COLLATE <name>`） */
 export const mssqlColumnRefs = (expr: string): Token[] => {
   const sig = mssqlTokenize(expr).filter(
     (x) => !/^\s+$/.test(x.text) && !x.text.startsWith('--') && !x.text.startsWith('/*'),
   );
   const out: Token[] = [];
-  let inCastAs = 0;
+  const castDepths: number[] = [];
+  const skipIndices = new Set<number>();
+  let parenDepth = 0;
+
   for (let i = 0; i < sig.length; i++) {
+    if (skipIndices.has(i)) continue;
     const x = sig[i]!;
-    if (x.kind === 'ident' && x.text === 'collate') {
+    if (x.kind === 'other' && x.text === '(') {
+      parenDepth++;
+      continue;
+    }
+    if (x.kind === 'other' && x.text === ')') {
+      if (castDepths.at(-1) === parenDepth) castDepths.pop();
+      parenDepth = Math.max(0, parenDepth - 1);
+      continue;
+    }
+    if (x.kind === 'ident' && x.text === 'collate' && sig[i - 1]?.text !== '.') {
       i++;
+      continue;
+    }
+    if (
+      x.kind === 'ident' &&
+      x.text === 'at' &&
+      sig[i - 1]?.text !== '.' &&
+      sig[i + 1]?.kind === 'ident' &&
+      sig[i + 1]!.text === 'time' &&
+      sig[i + 2]?.kind === 'ident' &&
+      sig[i + 2]!.text === 'zone'
+    ) {
+      i += 2;
+      continue;
+    }
+    if (
+      x.kind === 'ident' &&
+      x.text === 'next' &&
+      sig[i - 1]?.text !== '.' &&
+      sig[i + 1]?.kind === 'ident' &&
+      sig[i + 1]!.text === 'value' &&
+      sig[i + 2]?.kind === 'ident' &&
+      sig[i + 2]!.text === 'for'
+    ) {
+      i += 2;
       continue;
     }
     if (
       x.kind === 'ident' &&
       sig[i - 1]?.text !== '.' &&
       DATEPART_FIRST_ARG_FNS.has(x.text) &&
-      sig[i + 1]?.text === '('
+      sig[i + 1]?.text === '(' &&
+      sig[i + 2]?.kind === 'ident' &&
+      MSSQL_DATEPARTS.has(sig[i + 2]!.text) &&
+      sig[i + 3]?.text === ','
     ) {
-      i += 1; // 停在 '('，下一轮默认进入首参
-      if (sig[i + 1]?.kind === 'ident' && sig[i + 2]?.text === ',') {
-        i += 2; // 跳过 datepart 单位标识符并停在 ','，下一轮进入第二参
-      }
-      continue;
-    }
-    if (x.kind === 'ident' && (x.text === 'cast' || x.text === 'try_cast') && sig[i + 1]?.text === '(') {
-      inCastAs++;
+      skipIndices.add(i + 2);
       continue;
     }
     if (
       x.kind === 'ident' &&
+      sig[i - 1]?.text !== '.' &&
+      (x.text === 'cast' || x.text === 'try_cast' || x.text === 'parse' || x.text === 'try_parse') &&
+      sig[i + 1]?.text === '('
+    ) {
+      castDepths.push(parenDepth + 1);
+      continue;
+    }
+    if (
+      x.kind === 'ident' &&
+      sig[i - 1]?.text !== '.' &&
       (x.text === 'convert' || x.text === 'try_convert') &&
       sig[i + 1]?.text === '('
     ) {
       // 跳过 CONVERT(<type>[(...)], ...) 的第一个类型参数直到顶层逗号
-      i += 2; // 跳过 convert 与 '('
+      let j = i + 2;
       let depth = 0;
-      while (i < sig.length) {
-        const cur = sig[i]!;
+      while (j < sig.length) {
+        const cur = sig[j]!;
         if (cur.text === '(') depth++;
         else if (cur.text === ')') {
           if (depth === 0) break;
@@ -258,11 +352,13 @@ export const mssqlColumnRefs = (expr: string): Token[] => {
         } else if (cur.text === ',' && depth === 0) {
           break;
         }
-        i++;
+        j++;
       }
+      if (sig[j]?.text === ',') parenDepth++;
+      i = j;
       continue;
     }
-    if (inCastAs > 0 && x.kind === 'ident' && x.text === 'as') {
+    if (castDepths.at(-1) === parenDepth && x.kind === 'ident' && x.text === 'as') {
       let depth = 0;
       while (i + 1 < sig.length) {
         const nxt = sig[i + 1]!;
@@ -273,10 +369,10 @@ export const mssqlColumnRefs = (expr: string): Token[] => {
         }
         i++;
       }
-      inCastAs = Math.max(0, inCastAs - 1);
       continue;
     }
     if (x.kind === 'other') continue;
+    if (x.kind === 'ident' && MSSQL_EXPR_RESERVED_KEYWORDS.has(x.text)) continue;
     const prev = sig[i - 1]?.text;
     const next = sig[i + 1]?.text;
     // 跳过函数名、schema/table 限定前缀、以及被限定成员（如 NEXT VALUE FOR [s].[seq] 的后半段）
