@@ -46,7 +46,15 @@ import {
 } from './model.ts';
 import { effectiveNotNull, setMssqlInferredNotNull, stripMssqlInferredNotNull } from './mssql/nullability.ts';
 import { MYSQL_SAFE_IDENT_RE } from './mysql/naming.ts';
-import { exprReferences, renameInExpr, renameQualifiedInExpr, type Token, tokenize } from './pg/expr.ts';
+import {
+  exprReferences,
+  type QualifiedTypeRemap,
+  remapOpaqueObjectEnumRefs,
+  renameInExpr,
+  renameQualifiedInExpr,
+  type Token,
+  tokenize,
+} from './pg/expr.ts';
 import {
   derivedUuid,
   parsePartitionBound,
@@ -113,6 +121,19 @@ export const rewriteExprs = (m: Model, f: (expr: string) => string) => {
   for (const o of all(m, 'column')) {
     if (o.generated) o.generated.expr = f(o.generated.expr);
     if (o.default && 'expr' in o.default) o.default.expr = f(o.default.expr);
+  }
+};
+
+/** 仅同步改写不透明对象中处于类型位置的限定枚举引用（供 renameEnum / renameSchema 跟随 OID 语义，不误改列引用、表别名或同名函数名） */
+const rewriteOpaqueEnumRefs = (m: Model, types: QualifiedTypeRemap) => {
+  if (types.size === 0) return;
+  for (const o of all(m, 'opaque')) {
+    const moved = remapOpaqueObjectEnumRefs(o, types);
+    if (moved !== o) {
+      o.ddl = moved.ddl;
+      o.drop = moved.drop;
+      o.name = moved.name;
+    }
   }
 };
 
@@ -187,6 +208,15 @@ export const renameSchema = (m: Model, id: string, name: string) => {
   s.name = name;
   const d = getDialect(m.dialect);
   rewriteExprs(m, (e) => d.renameQualifiedInExpr(e, old, null, { schema: name, name: null }));
+  if (old !== name && d.capabilities.enums) {
+    const enums = childrenOf(m, id, 'enum');
+    if (enums.length > 0) {
+      rewriteOpaqueEnumRefs(
+        m,
+        new Map([[old, new Map(enums.map((e) => [e.name, { schema: name, name: e.name }]))]]),
+      );
+    }
+  }
 };
 
 export const dropSchema = (m: Model, id: string) => {
@@ -228,6 +258,9 @@ export const renameEnum = (m: Model, id: string, name: string) => {
   e.name = name;
   const d = getDialect(m.dialect);
   rewriteExprs(m, (x) => d.renameQualifiedInExpr(x, schema, old, { schema, name }));
+  if (old !== name) {
+    rewriteOpaqueEnumRefs(m, new Map([[schema, new Map([[old, { schema, name }]])]]));
+  }
 };
 
 /** 在第 index 个位置插入新值（PG 只支持新增，不支持删除或重排） */
