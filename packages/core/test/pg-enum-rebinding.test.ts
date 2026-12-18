@@ -121,16 +121,15 @@ describe('PG 规划器：枚举换绑定时重建引用它的表达式对象（#
         'ALTER TABLE public.t DROP CONSTRAINT t_check',
         'DROP INDEX public.t_id_idx',
         'DROP INDEX public.t_expr_idx',
-        'ALTER TABLE public.t DROP COLUMN g',
         'ALTER TABLE public.t ALTER COLUMN k DROP DEFAULT',
         `ALTER TABLE public.t ALTER COLUMN k SET DEFAULT ${D}`,
-        `ALTER TABLE public.t ADD COLUMN g boolean GENERATED ALWAYS AS (${G}) STORED`,
+        `ALTER TABLE public.t ALTER COLUMN g SET EXPRESSION AS (${G})`,
         `ALTER TABLE public.t ADD CONSTRAINT t_check CHECK (${K})`,
         `CREATE INDEX t_id_idx ON public.t USING btree (id) WHERE ${K}`,
         `CREATE INDEX t_expr_idx ON public.t USING btree ((${G}))`,
       ]),
     );
-    // 先拆掉、再改名、再按新名字重建
+    // PG 17+ 原地 SET EXPRESSION AS 重绑生成列，不删列；先拆其他依赖、再改名、再按新名字重建/重绑
     const renameAt = s.findIndex((x) => x.startsWith('ALTER TYPE'));
     const lastRename = s.findLastIndex((x) => x.startsWith('ALTER TYPE'));
     expect(renameAt).toBeGreaterThanOrEqual(0);
@@ -138,16 +137,22 @@ describe('PG 规划器：枚举换绑定时重建引用它的表达式对象（#
     expect(at(s, 'ALTER TABLE public.t DROP CONSTRAINT t_check')).toBeLessThan(renameAt);
     expect(at(s, 'DROP INDEX public.t_id_idx')).toBeLessThan(renameAt);
     expect(at(s, 'DROP INDEX public.t_expr_idx')).toBeLessThan(renameAt);
-    expect(at(s, 'ALTER TABLE public.t DROP COLUMN g')).toBeLessThan(renameAt);
+    expect(s).not.toContain('ALTER TABLE public.t DROP COLUMN g');
     expect(at(s, `ALTER TABLE public.t ALTER COLUMN k SET DEFAULT ${D}`)).toBeGreaterThan(lastRename);
-    expect(
-      at(s, `ALTER TABLE public.t ADD COLUMN g boolean GENERATED ALWAYS AS (${G}) STORED`),
-    ).toBeGreaterThan(lastRename);
+    expect(at(s, `ALTER TABLE public.t ALTER COLUMN g SET EXPRESSION AS (${G})`)).toBeGreaterThan(lastRename);
     expect(at(s, `ALTER TABLE public.t ADD CONSTRAINT t_check CHECK (${K})`)).toBeGreaterThan(lastRename);
     expect(at(s, `CREATE INDEX t_id_idx ON public.t USING btree (id) WHERE ${K}`)).toBeGreaterThan(
       lastRename,
     );
     expect(at(s, `CREATE INDEX t_expr_idx ON public.t USING btree ((${G}))`)).toBeGreaterThan(lastRename);
+    // PG 15/16 回退为 DROP COLUMN + ADD COLUMN
+    const s16 = plan(a, b, { pgMajor: 16 }).map((x) => x.sql);
+    const renameAt16 = s16.findIndex((x) => x.startsWith('ALTER TYPE'));
+    const lastRename16 = s16.findLastIndex((x) => x.startsWith('ALTER TYPE'));
+    expect(at(s16, 'ALTER TABLE public.t DROP COLUMN g')).toBeLessThan(renameAt16);
+    expect(
+      at(s16, `ALTER TABLE public.t ADD COLUMN g boolean GENERATED ALWAYS AS (${G}) STORED`),
+    ).toBeGreaterThan(lastRename16);
     // 反向迁移同样重建
     expect(sqls(b, a)).toEqual(
       expect.arrayContaining([`ALTER TABLE public.t ADD CONSTRAINT t_check CHECK (${K})`]),
@@ -212,18 +217,25 @@ describe('PG 规划器：枚举换绑定时重建引用它的表达式对象（#
     createEnum(b, 'pub', 'mood', ['ok', 'sad', 'new'], 'e9');
     const s = sqls(a, b);
     const dropType = at(s, 'DROP TYPE public._dowel_tmp_1');
+    const createType = at(s, `CREATE TYPE public.mood AS ENUM ('ok', 'sad', 'new')`);
     for (const x of [
       'ALTER TABLE public.t DROP CONSTRAINT t_check',
       'DROP INDEX public.t_id_idx',
       'DROP INDEX public.t_expr_idx',
-      'ALTER TABLE public.t DROP COLUMN g',
       'ALTER TABLE public.t ALTER COLUMN k DROP DEFAULT',
     ])
       expect(at(s, x), x).toBeLessThan(dropType);
-    expect(at(s, `CREATE TYPE public.mood AS ENUM ('ok', 'sad', 'new')`)).toBeLessThan(
-      at(s, `ALTER TABLE public.t ALTER COLUMN k SET DEFAULT ${D}`),
-    );
+    // PG 17+ 在新类型建好之后、删旧临时类型之前原地 SET EXPRESSION AS，解除对旧类型的依赖并重绑到新类型
+    const setExpr = at(s, `ALTER TABLE public.t ALTER COLUMN g SET EXPRESSION AS (${G})`);
+    expect(setExpr).toBeGreaterThan(createType);
+    expect(setExpr).toBeLessThan(dropType);
+    expect(createType).toBeLessThan(at(s, `ALTER TABLE public.t ALTER COLUMN k SET DEFAULT ${D}`));
     expect(s).toContain(`ALTER TABLE public.t ADD CONSTRAINT t_check CHECK (${K})`);
+    // PG 16 回退为删旧类型前先 DROP COLUMN g
+    const s16 = plan(a, b, { pgMajor: 16 }).map((x) => x.sql);
+    expect(at(s16, 'ALTER TABLE public.t DROP COLUMN g')).toBeLessThan(
+      at(s16, 'DROP TYPE public._dowel_tmp_1'),
+    );
   });
 
   test('枚举重建（删值）时，非枚举列上引用它的默认值与全部依赖表达式在删旧类型之前拆掉、之后按新类型重建', () => {

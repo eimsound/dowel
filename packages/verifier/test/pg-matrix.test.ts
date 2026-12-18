@@ -5,6 +5,7 @@ import {
   addColumn,
   addPrimaryKey,
   addUnique,
+  type Column,
   createEnum,
   createSchema,
   createTable,
@@ -22,6 +23,7 @@ import {
   renameTable,
   type Schema,
   setNotNull,
+  type Table,
 } from '@dowel/core';
 import {
   type Db,
@@ -1060,6 +1062,225 @@ describe.skipIf(!PG_URL)('PG 枚举换绑定时重建依赖对象（#160）', ()
       const r = await verify(db, a, b);
       expect(r.upDiff).toEqual([]);
       expect(r.downDiff).toEqual([]);
+    }
+  });
+});
+
+// #184：PG 17+ STORED 生成列原地 SET EXPRESSION AS，保留物理列位置 attnum、依赖对象与风险识别，并对不支持场景安全回退
+describe.skipIf(!PG_URL)('PG 17+ STORED 生成列原地 SET EXPRESSION AS（#184）', () => {
+  const colOrderOf = (snap: Awaited<ReturnType<typeof readSnapshot>>, tableKey: string): string[] =>
+    Object.entries(snap.tables[tableKey]!.columns)
+      .sort((a, b) => a[1].attnum - b[1].attnum)
+      .map(([name]) => name);
+
+  const attnumsOf = (
+    snap: Awaited<ReturnType<typeof readSnapshot>>,
+    tableKey: string,
+  ): Record<string, number> =>
+    Object.fromEntries(Object.entries(snap.tables[tableKey]!.columns).map(([name, c]) => [name, c.attnum]));
+
+  const loadDdl = async (db: Db, ddl: string): Promise<Model> => {
+    await resetShadow(db);
+    await db.exec('CREATE SCHEMA public');
+    await db.exec(ddl);
+    return importSnapshot(await readSnapshot(db));
+  };
+
+  test('PG 17+ 原地 SET EXPRESSION AS 保留 attnum、索引/约束/视图/注释、重算数据、识别高危表重写并双向 verify 零漂移；PG 16 冻结脚本回退同样零漂移', async () => {
+    const db = conn();
+    const major = (await readTestPgMajor(db))!;
+    const m1 = await loadDdl(
+      db,
+      `CREATE TABLE public.orders (
+         a integer NOT NULL,
+         g integer GENERATED ALWAYS AS (a * 2) STORED NOT NULL,
+         tail text
+       );
+       COMMENT ON COLUMN public.orders.g IS 'computed total';
+       ALTER TABLE public.orders ADD CONSTRAINT orders_g_chk CHECK (g > 0);
+       ALTER TABLE public.orders ADD CONSTRAINT orders_g_uq UNIQUE (g);
+       CREATE INDEX orders_g_idx ON public.orders (g);
+       CREATE VIEW public.v_orders AS SELECT a, g, tail FROM public.orders`,
+    );
+    const gCol = Object.values(m1.objects).find((o): o is Column => o.kind === 'column' && o.name === 'g')!;
+    const m2 = structuredClone(m1);
+    (m2.objects[gCol.id] as Column).generated = { expr: '(a * 3)', stored: true };
+
+    const r = await verify(db, m1, m2);
+    expect(r.upDiff).toEqual([]);
+    expect(r.downDiff).toEqual([]);
+
+    if (major >= 17) {
+      expect(r.up).toEqual([
+        {
+          kind: 'setGeneratedExpression',
+          target: gCol.id,
+          sql: 'ALTER TABLE public.orders ALTER COLUMN g SET EXPRESSION AS ((a * 3))',
+        },
+      ]);
+      expect(r.down).toEqual([
+        {
+          kind: 'setGeneratedExpression',
+          target: gCol.id,
+          sql: 'ALTER TABLE public.orders ALTER COLUMN g SET EXPRESSION AS ((a * 2))',
+        },
+      ]);
+
+      // 风险分析实测：SET EXPRESSION AS 会重写表，须报 high 风险且 rewrites 包含 orders
+      const risks = await analyze(db, m1, r.up);
+      expect(risks).toHaveLength(1);
+      expect(risks[0]!.level).toBe('high');
+      expect(risks[0]!.rewrites.some((name) => name === 'orders' || name === 'public.orders')).toBe(true);
+    } else {
+      expect(r.up.some((s) => s.kind === 'dropColumn')).toBe(true);
+      expect(r.up.some((s) => s.kind === 'setGeneratedExpression')).toBe(false);
+    }
+
+    // 带数据执行 up / down 并核验 attnum 物理列位置与视图读数
+    await build(db, m1);
+    await db.exec(`INSERT INTO public.orders (a, tail) VALUES (10, 'ok')`);
+    const beforeSnap = await readSnapshot(db);
+    expect(colOrderOf(beforeSnap, 'public.orders')).toEqual(['a', 'g', 'tail']);
+    const beforeAttnums = attnumsOf(beforeSnap, 'public.orders');
+
+    await runSteps(db, r.up);
+    const afterUpSnap = await readSnapshot(db);
+    expect(await db.query(`SELECT a, g, tail FROM public.v_orders`)).toEqual([{ a: 10, g: 30, tail: 'ok' }]);
+    if (major >= 17) {
+      expect(attnumsOf(afterUpSnap, 'public.orders')).toEqual(beforeAttnums);
+      expect(colOrderOf(afterUpSnap, 'public.orders')).toEqual(['a', 'g', 'tail']);
+    }
+
+    await runSteps(db, r.down);
+    const afterDownSnap = await readSnapshot(db);
+    expect(await db.query(`SELECT a, g, tail FROM public.v_orders`)).toEqual([{ a: 10, g: 20, tail: 'ok' }]);
+    if (major >= 17) {
+      expect(attnumsOf(afterDownSnap, 'public.orders')).toEqual(beforeAttnums);
+      expect(colOrderOf(afterDownSnap, 'public.orders')).toEqual(['a', 'g', 'tail']);
+    }
+
+    // PG 16 冻结脚本在 PG 15–19 容器上也能双向验证零漂移
+    const r16 = await verify(db, m1, m2, { pgMajor: 16 });
+    expect(r16.up.some((s) => s.kind === 'setGeneratedExpression')).toBe(false);
+    expect(r16.up.some((s) => s.kind === 'dropColumn')).toBe(true);
+    expect(r16.upDiff).toEqual([]);
+    expect(r16.downDiff).toEqual([]);
+  });
+
+  test('回退与组合场景实测：引用列改类型、引用列被删、新增 NOT NULL 配合 COALESCE、分区父表与子分区重挂均零漂移', async () => {
+    const db = conn();
+    const major = (await readTestPgMajor(db))!;
+
+    // 1) 引用列 a 改类型（int -> bigint）同时 g 改为不再引用 a（b * 2）：旧表达式仍依赖 a，须回退 DROP+ADD
+    const mRefType1 = await loadDdl(
+      db,
+      `CREATE TABLE public.t_reftype (
+         a integer,
+         b integer,
+         g integer GENERATED ALWAYS AS (a * 2) STORED
+       )`,
+    );
+    const mRefType2 = structuredClone(mRefType1);
+    const colA = Object.values(mRefType2.objects).find(
+      (o): o is Column => o.kind === 'column' && o.name === 'a',
+    )!;
+    const colG = Object.values(mRefType2.objects).find(
+      (o): o is Column => o.kind === 'column' && o.name === 'g',
+    )!;
+    colA.type = 'bigint';
+    colG.generated = { expr: '(b * 2)', stored: true };
+    const rRefType = await verify(db, mRefType1, mRefType2);
+    expect(rRefType.up.some((s) => s.kind === 'setGeneratedExpression')).toBe(false);
+    expect(rRefType.upDiff).toEqual([]);
+    expect(rRefType.downDiff).toEqual([]);
+
+    // 2) 引用列 a 被删除同时 g 改为 b * 2：须回退 P3 DROP COLUMN g 再 P5 DROP COLUMN a
+    const mRefDrop1 = await loadDdl(
+      db,
+      `CREATE TABLE public.t_refdrop (
+         a integer,
+         b integer,
+         g integer GENERATED ALWAYS AS (a + b) STORED
+       )`,
+    );
+    const mRefDrop2 = structuredClone(mRefDrop1);
+    const dropA = Object.values(mRefDrop2.objects).find(
+      (o): o is Column => o.kind === 'column' && o.name === 'a',
+    )!;
+    const dropG = Object.values(mRefDrop2.objects).find(
+      (o): o is Column => o.kind === 'column' && o.name === 'g',
+    )!;
+    delete mRefDrop2.objects[dropA.id];
+    dropG.generated = { expr: '(b * 2)', stored: true };
+    const rRefDrop = await verify(db, mRefDrop1, mRefDrop2);
+    expect(rRefDrop.up.some((s) => s.kind === 'setGeneratedExpression')).toBe(false);
+    expect(rRefDrop.upDiff).toEqual([]);
+    expect(rRefDrop.downDiff).toEqual([]);
+
+    // 3) 可空列 g 同时改表达式为 COALESCE(a, 0) 并新增 NOT NULL：须先 SET EXPRESSION 再 SET NOT NULL，已有 NULL 行安全通过
+    const mNn1 = await loadDdl(
+      db,
+      `CREATE TABLE public.t_nn (
+         a integer,
+         g integer GENERATED ALWAYS AS (a) STORED,
+         tail text
+       )`,
+    );
+    const mNn2 = structuredClone(mNn1);
+    const nnG = Object.values(mNn2.objects).find((o): o is Column => o.kind === 'column' && o.name === 'g')!;
+    nnG.generated = { expr: 'COALESCE(a, 0)', stored: true };
+    setNotNull(mNn2, nnG.id, true);
+    const rNn = await verify(db, mNn1, mNn2);
+    expect(rNn.upDiff).toEqual([]);
+    expect(rNn.downDiff).toEqual([]);
+    await build(db, mNn1);
+    await db.exec(`INSERT INTO public.t_nn (a, tail) VALUES (NULL, 'x')`);
+    await runSteps(db, rNn.up);
+    expect(await db.query(`SELECT a, g, tail FROM public.t_nn`)).toEqual([{ a: null, g: 0, tail: 'x' }]);
+    if (major >= 17) {
+      expect(colOrderOf(await readSnapshot(db), 'public.t_nn')).toEqual(['a', 'g', 'tail']);
+    }
+
+    // 4) 分区父表 + 已挂载子分区 + 重挂边界子分区（带本地索引）：PG 17+ 级联与重挂均原地 SET EXPRESSION 并保留 attnum
+    const mPart1 = await loadDdl(
+      db,
+      `CREATE TABLE public.ev (
+         k integer NOT NULL,
+         a integer NOT NULL,
+         g integer GENERATED ALWAYS AS (a * 2) STORED NOT NULL,
+         tail text
+       ) PARTITION BY RANGE (k);
+       CREATE TABLE public.ev_1 PARTITION OF public.ev FOR VALUES FROM (0) TO (10);
+       CREATE TABLE public.ev_2 PARTITION OF public.ev FOR VALUES FROM (10) TO (20);
+       CREATE INDEX ev_2_g_local_idx ON public.ev_2 (g)`,
+    );
+    const mPart2 = structuredClone(mPart1);
+    const partG = Object.values(mPart2.objects).find(
+      (o): o is Column => o.kind === 'column' && o.name === 'g',
+    )!;
+    partG.generated = { expr: '(a * 4)', stored: true };
+    const ev2 = Object.values(mPart2.objects).find(
+      (o): o is Table => o.kind === 'table' && o.name === 'ev_2',
+    )!;
+    ev2.partitionOf = { parent: ev2.partitionOf!.parent, bound: 'FOR VALUES FROM (10) TO (30)' };
+
+    const rPart = await verify(db, mPart1, mPart2);
+    expect(rPart.upDiff).toEqual([]);
+    expect(rPart.downDiff).toEqual([]);
+
+    await build(db, mPart1);
+    await db.exec(`INSERT INTO public.ev (k, a, tail) VALUES (1, 5, 'a'), (15, 6, 'b')`);
+    await runSteps(db, rPart.up);
+    expect(await db.query(`SELECT k, a, g, tail FROM public.ev ORDER BY k`)).toEqual([
+      { k: 1, a: 5, g: 20, tail: 'a' },
+      { k: 15, a: 6, g: 24, tail: 'b' },
+    ]);
+    if (major >= 17) {
+      expect(rPart.up.some((s) => s.kind === 'dropColumn')).toBe(false);
+      const partSnap = await readSnapshot(db);
+      expect(colOrderOf(partSnap, 'public.ev')).toEqual(['k', 'a', 'g', 'tail']);
+      expect(colOrderOf(partSnap, 'public.ev_1')).toEqual(['k', 'a', 'g', 'tail']);
+      expect(colOrderOf(partSnap, 'public.ev_2')).toEqual(['k', 'a', 'g', 'tail']);
     }
   });
 });

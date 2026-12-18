@@ -112,6 +112,7 @@ describe('PG version constants & helpers', () => {
       partitionedIdentity: false,
       partitionedExclusion: false,
       domainNotNullInConstraint: false,
+      setGeneratedExpression: false,
       virtualGenerated: false,
       namedNotNull: false,
       notNullNotValid: false,
@@ -126,6 +127,7 @@ describe('PG version constants & helpers', () => {
       partitionedIdentity: false,
       partitionedExclusion: false,
       domainNotNullInConstraint: false,
+      setGeneratedExpression: false,
       virtualGenerated: false,
       namedNotNull: false,
       notNullNotValid: false,
@@ -140,6 +142,7 @@ describe('PG version constants & helpers', () => {
       partitionedIdentity: true,
       partitionedExclusion: true,
       domainNotNullInConstraint: true,
+      setGeneratedExpression: true,
       virtualGenerated: false,
       namedNotNull: false,
       notNullNotValid: false,
@@ -154,6 +157,7 @@ describe('PG version constants & helpers', () => {
       partitionedIdentity: true,
       partitionedExclusion: true,
       domainNotNullInConstraint: true,
+      setGeneratedExpression: true,
       virtualGenerated: true,
       namedNotNull: true,
       notNullNotValid: true,
@@ -168,6 +172,7 @@ describe('PG version constants & helpers', () => {
       partitionedIdentity: true,
       partitionedExclusion: true,
       domainNotNullInConstraint: true,
+      setGeneratedExpression: true,
       virtualGenerated: true,
       namedNotNull: true,
       notNullNotValid: true,
@@ -763,5 +768,285 @@ describe('diagnoseModel（PG）', () => {
     expect(d18.target).toBe('PG 18');
     expect(d18.compatibility.errors.total).toBe(0);
     expect(d18.compatibility.warnings.total).toBe(0);
+  });
+});
+
+describe('PG 17+ SET EXPRESSION AS for STORED generated columns (#184)', () => {
+  const makeGeneratedModel = () => {
+    const m = baseModel();
+    const t = createTable(m, 's1', 'orders', 't1');
+    addColumn(m, t, { id: 'c_a', name: 'a', type: 'integer', notNull: true });
+    addColumn(m, t, {
+      id: 'c_g',
+      name: 'g',
+      type: 'integer',
+      generated: { expr: 'a * 2', stored: true },
+    });
+    (m.objects.c_g as Column).comment = 'computed total';
+    addColumn(m, t, { id: 'c_b', name: 'b', type: 'text' });
+    addCheck(m, t, 'g > 0', 'ck_g');
+    addIndex(m, t, [{ column: 'c_g' }], {}, 'ix_g');
+    addUnique(m, t, ['c_g'], false, 'uq_g');
+    m.objects.v1 = {
+      id: 'v1',
+      kind: 'opaque',
+      objType: 'view',
+      parent: 's1',
+      name: 'v_orders',
+      ddl: ['CREATE VIEW public.v_orders AS SELECT a, g FROM public.orders'],
+      drop: 'DROP VIEW public.v_orders',
+      deps: ['t1', 'c_a', 'c_g'],
+      order: 1,
+      comment: null,
+    };
+    return m;
+  };
+
+  test('PG 17/18/19 emits SET EXPRESSION AS in-place without dropping dependent index/check/unique/view or re-commenting; PG 15/16 falls back to DROP+ADD', () => {
+    const from = makeGeneratedModel();
+    const to = structuredClone(from);
+    (to.objects.c_g as Column).generated = { expr: 'a * 3', stored: true };
+
+    for (const major of [17, 18, 19]) {
+      const up = plan(from, to, { pgMajor: major });
+      expect(up).toEqual([
+        {
+          kind: 'setGeneratedExpression',
+          target: 'c_g',
+          sql: 'ALTER TABLE public.orders ALTER COLUMN g SET EXPRESSION AS (a * 3)',
+        },
+      ]);
+      const down = plan(to, from, { pgMajor: major });
+      expect(down).toEqual([
+        {
+          kind: 'setGeneratedExpression',
+          target: 'c_g',
+          sql: 'ALTER TABLE public.orders ALTER COLUMN g SET EXPRESSION AS (a * 2)',
+        },
+      ]);
+    }
+
+    for (const major of [15, 16]) {
+      const up = plan(from, to, { pgMajor: major });
+      expect(up.some((s) => s.kind === 'setGeneratedExpression')).toBe(false);
+      expect(up.map((s) => s.sql)).toContain('ALTER TABLE public.orders DROP COLUMN g');
+      expect(up.map((s) => s.sql)).toContain(
+        'ALTER TABLE public.orders ADD COLUMN g integer GENERATED ALWAYS AS (a * 3) STORED',
+      );
+      expect(up.map((s) => s.sql)).toContain('DROP VIEW public.v_orders');
+      expect(up.map((s) => s.sql)).toContain("COMMENT ON COLUMN public.orders.g IS 'computed total'");
+    }
+  });
+
+  test('ordering: RENAME COLUMN and DROP NOT NULL run before SET EXPRESSION AS; SET NOT NULL runs after', () => {
+    const from = baseModel();
+    const t = createTable(from, 's1', 't', 't1');
+    addColumn(from, t, { id: 'c_a', name: 'a', type: 'integer' });
+    addColumn(from, t, {
+      id: 'c_g1',
+      name: 'g1',
+      type: 'integer',
+      notNull: true,
+      generated: { expr: 'a + 1', stored: true },
+    });
+    addColumn(from, t, {
+      id: 'c_g2',
+      name: 'g2',
+      type: 'integer',
+      notNull: false,
+      generated: { expr: 'a', stored: true },
+    });
+
+    const to = structuredClone(from);
+    renameColumn(to, 'c_g1', 'g1_new');
+    setNotNull(to, 'c_g1', false);
+    (to.objects.c_g1 as Column).generated = { expr: 'nullif(a, 0)', stored: true };
+    setNotNull(to, 'c_g2', true);
+    (to.objects.c_g2 as Column).generated = { expr: 'coalesce(a, 0)', stored: true };
+
+    const steps18 = plan(from, to, { pgMajor: 18 });
+    const sqls = steps18.map((s) => s.sql);
+    const dropNnIdx = sqls.indexOf('ALTER TABLE public.t ALTER COLUMN g1 DROP NOT NULL');
+    const renameIdx = sqls.indexOf('ALTER TABLE public.t RENAME COLUMN g1 TO g1_new');
+    const setExpr1Idx = sqls.indexOf(
+      'ALTER TABLE public.t ALTER COLUMN g1_new SET EXPRESSION AS (nullif(a, 0))',
+    );
+    const setExpr2Idx = sqls.indexOf(
+      'ALTER TABLE public.t ALTER COLUMN g2 SET EXPRESSION AS (coalesce(a, 0))',
+    );
+    const setNnIdx = sqls.findIndex((s) => s.includes('NOT NULL g2'));
+
+    expect(dropNnIdx).toBeGreaterThanOrEqual(0);
+    expect(renameIdx).toBeGreaterThan(dropNnIdx);
+    expect(setExpr1Idx).toBeGreaterThan(renameIdx);
+    expect(setExpr2Idx).toBeGreaterThanOrEqual(0);
+    expect(setNnIdx).toBeGreaterThan(setExpr2Idx);
+  });
+
+  test('falls back to DROP+ADD on PG 17+ for type/collation change, STORED<->VIRTUAL, regular<->generated, ref col type change/drop, and P8b early opaque drop', () => {
+    const base = baseModel();
+    const t = createTable(base, 's1', 't', 't1');
+    addColumn(base, t, { id: 'c_a', name: 'a', type: 'integer' });
+    addColumn(base, t, { id: 'c_b', name: 'b', type: 'integer' });
+    addColumn(base, t, {
+      id: 'c_g',
+      name: 'g',
+      type: 'integer',
+      generated: { expr: 'a + b', stored: true },
+    });
+
+    const assertFallback = (from: Model, to: Model, major = 18) => {
+      const steps = plan(from, to, { pgMajor: major });
+      expect(steps.some((s) => s.kind === 'setGeneratedExpression')).toBe(false);
+      expect(steps.some((s) => s.kind === 'dropColumn' && s.target === 'c_g')).toBe(true);
+      expect(steps.some((s) => s.kind === 'addColumn' && s.target === 'c_g')).toBe(true);
+    };
+
+    // 1. Column type changed
+    const typeChg = structuredClone(base);
+    (typeChg.objects.c_g as Column).type = 'bigint';
+    (typeChg.objects.c_g as Column).generated = { expr: '(a + b)::bigint', stored: true };
+    assertFallback(base, typeChg);
+
+    // 2. Column collation changed
+    const textFrom = baseModel();
+    const tt = createTable(textFrom, 's1', 'tt', 't1');
+    addColumn(textFrom, tt, { id: 'c_s', name: 's', type: 'text' });
+    addColumn(textFrom, tt, {
+      id: 'c_g',
+      name: 'g',
+      type: 'text',
+      generated: { expr: 'lower(s)', stored: true },
+    });
+    const textTo = structuredClone(textFrom);
+    (textTo.objects.c_g as Column).collation = '"C"';
+    (textTo.objects.c_g as Column).generated = { expr: 'upper(s)', stored: true };
+    assertFallback(textFrom, textTo);
+
+    // 3. STORED -> VIRTUAL and VIRTUAL -> STORED and VIRTUAL -> VIRTUAL
+    const toVirt = structuredClone(base);
+    (toVirt.objects.c_g as Column).generated = { expr: 'a + b', stored: false };
+    assertFallback(base, toVirt);
+    assertFallback(toVirt, base);
+    const toVirt2 = structuredClone(toVirt);
+    (toVirt2.objects.c_g as Column).generated = { expr: 'a * 2', stored: false };
+    assertFallback(toVirt, toVirt2);
+
+    // 4. STORED generated -> regular and regular -> STORED generated
+    const toReg = structuredClone(base);
+    (toReg.objects.c_g as Column).generated = null;
+    assertFallback(base, toReg);
+    assertFallback(toReg, base);
+
+    // 5. Referenced column changes type (even if new expr stops referencing it!)
+    const refTypeBoth = structuredClone(base);
+    (refTypeBoth.objects.c_a as Column).type = 'bigint';
+    (refTypeBoth.objects.c_g as Column).generated = { expr: 'b * 2', stored: true };
+    assertFallback(base, refTypeBoth);
+
+    // 6. Referenced column in OLD expr is dropped while new expr stops referencing it
+    const refDrop = structuredClone(base);
+    delete refDrop.objects.c_a;
+    (refDrop.objects.c_g as Column).generated = { expr: 'b * 2', stored: true };
+    assertFallback(base, refDrop);
+
+    // 7. Early opaque function referenced in OLD expr is dropped & recreated in P8b (signature change)
+    const fnFrom = baseModel();
+    const ft = createTable(fnFrom, 's1', 'ft', 't1');
+    addColumn(fnFrom, ft, { id: 'c_a', name: 'a', type: 'integer' });
+    addColumn(fnFrom, ft, {
+      id: 'c_g',
+      name: 'g',
+      type: 'integer',
+      generated: { expr: 'public.f_imm(a)', stored: true },
+    });
+    fnFrom.objects.fn1 = {
+      id: 'fn1',
+      kind: 'opaque',
+      objType: 'function',
+      parent: 's1',
+      name: 'f_imm(integer)',
+      ddl: [
+        'CREATE FUNCTION public.f_imm(x integer) RETURNS integer LANGUAGE sql IMMUTABLE AS $$ SELECT x + 1 $$',
+      ],
+      drop: 'DROP FUNCTION public.f_imm(integer)',
+      deps: [],
+      order: 1,
+      comment: null,
+    };
+    const fnTo = structuredClone(fnFrom);
+    (fnTo.objects.fn1 as Opaque).ddl = [
+      'CREATE FUNCTION public.f_imm(y integer) RETURNS integer LANGUAGE sql IMMUTABLE AS $$ SELECT y + 2 $$',
+    ];
+    (fnTo.objects.c_g as Column).generated = { expr: 'public.f_imm(a) * 2', stored: true };
+    const fnSteps = plan(fnFrom, fnTo, { pgMajor: 18 });
+    expect(fnSteps.some((s) => s.kind === 'setGeneratedExpression')).toBe(false);
+    expect(fnSteps.findIndex((s) => s.kind === 'dropColumn' && s.target === 'c_g')).toBeLessThan(
+      fnSteps.findIndex((s) => s.kind === 'dropOpaque' && s.target === 'fn1'),
+    );
+  });
+
+  test('partitioned parent + rebinding child uses SET EXPRESSION AS on PG 17+ and falls back on PG 16', () => {
+    const from = baseModel();
+    from.objects.p = makeTable({
+      id: 'p',
+      parent: 's1',
+      name: 'events',
+      partitionBy: {
+        strategy: 'range',
+        keys: [{ column: 'c_k', expr: null, opclass: null, collation: null }],
+      },
+    });
+    from.objects.c_k = makeCol({ id: 'c_k', parent: 'p', name: 'k', pos: 'a0', notNull: true });
+    from.objects.c_a = makeCol({ id: 'c_a', parent: 'p', name: 'a', pos: 'a1' });
+    from.objects.c_g = makeCol({
+      id: 'c_g',
+      parent: 'p',
+      name: 'g',
+      pos: 'a2',
+      generated: { expr: 'a * 2', stored: true },
+    });
+    from.objects.p1 = makeTable({
+      id: 'p1',
+      parent: 's1',
+      name: 'events_1',
+      partitionOf: { parent: 'p', bound: 'FOR VALUES FROM (0) TO (10)' },
+    });
+    from.objects.p2 = makeTable({
+      id: 'p2',
+      parent: 's1',
+      name: 'events_2',
+      partitionOf: { parent: 'p', bound: 'FOR VALUES FROM (10) TO (20)' },
+    });
+    addIndex(from, 'p2', [{ column: 'c_g' }], {}, 'ix_p2_local');
+
+    // Simple parent expression update (attached children inherit via PG cascade)
+    const toSimple = structuredClone(from);
+    (toSimple.objects.c_g as Column).generated = { expr: 'a * 4', stored: true };
+    expect(plan(from, toSimple, { pgMajor: 17 })).toEqual([
+      {
+        kind: 'setGeneratedExpression',
+        target: 'c_g',
+        sql: 'ALTER TABLE public.events ALTER COLUMN g SET EXPRESSION AS (a * 4)',
+      },
+    ]);
+
+    // Rebinding p2 (bound changed) + parent generated expression changed
+    const toRebind = structuredClone(toSimple);
+    (toRebind.objects.p2 as TableType).partitionOf = { parent: 'p', bound: 'FOR VALUES FROM (10) TO (30)' };
+
+    const steps17 = plan(from, toRebind, { pgMajor: 17 });
+    expect(steps17.map((s) => s.sql)).toContain(
+      'ALTER TABLE public.events ALTER COLUMN g SET EXPRESSION AS (a * 4)',
+    );
+    expect(steps17.map((s) => s.sql)).toContain(
+      'ALTER TABLE public.events_2 ALTER COLUMN g SET EXPRESSION AS (a * 4)',
+    );
+    expect(steps17.some((s) => s.kind === 'dropColumn')).toBe(false);
+    expect(steps17.some((s) => s.kind === 'dropIndex' && s.target === 'ix_p2_local')).toBe(false);
+
+    const steps16 = plan(from, toRebind, { pgMajor: 16 });
+    expect(steps16.some((s) => s.kind === 'setGeneratedExpression')).toBe(false);
+    expect(steps16.some((s) => s.kind === 'dropColumn')).toBe(true);
   });
 });
