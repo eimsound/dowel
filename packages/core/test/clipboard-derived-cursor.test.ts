@@ -1,7 +1,7 @@
 // Issue #196：ClipboardNamespace.reserveDerivedName 游标化后的语义等价性与线性复杂度守门测试（四方言全覆盖）。
 import { describe, expect, test, vi } from 'vitest';
 
-import type { ClipboardNamespace, DerivedNameInput } from '../src/clipboard-dialect.ts';
+import { ClipboardNamespace, type DerivedNameInput } from '../src/clipboard-dialect.ts';
 import {
   addCheck,
   addColumn,
@@ -30,6 +30,16 @@ const SRC = { projectId: 'p1', projectName: '测试项目', origin: 'canvas' as 
 const DIALECTS: readonly Dialect[] = ['pg', 'sqlite', 'mysql', 'mssql'];
 
 const intTypeOf = (d: Dialect): string => (d === 'sqlite' ? 'INTEGER' : d === 'pg' ? 'integer' : 'int');
+
+const makePkObj = (id: string, tableId: string, colId: string) => ({
+  id,
+  kind: 'primaryKey' as const,
+  parent: tableId,
+  name: '',
+  nameMode: 'derived' as const,
+  columns: [colId],
+  comment: null,
+});
 
 const makeCheckObj = (id: string, tableId: string, expr: string) => ({
   id,
@@ -85,22 +95,102 @@ const makeFkObj = (id: string, tableId: string, colId: string) => ({
   comment: null,
 });
 
+type DerivedKind = 'primaryKey' | 'check' | 'index' | 'unique' | 'foreignKey';
+
+const derivedLabel = (dialect: Dialect, kind: DerivedKind): string => {
+  if (dialect === 'mssql') {
+    if (kind === 'primaryKey') return 'PK';
+    if (kind === 'check') return 'CK';
+    if (kind === 'index') return 'IX';
+    if (kind === 'unique') return 'UQ';
+    return 'FK';
+  }
+  if (kind === 'primaryKey') return 'pkey';
+  if (kind === 'check') return 'check';
+  if (kind === 'index') return 'idx';
+  if (kind === 'unique') return 'key';
+  return 'fkey';
+};
+
 const derivedCandidate = (
   dialect: Dialect,
-  kind: 'check' | 'index' | 'unique' | 'foreignKey',
+  kind: DerivedKind,
   tableName: string,
   colName: string | null,
   pass: number,
 ): string => {
+  const label = derivedLabel(dialect, kind);
   if (dialect === 'mssql') {
-    const prefix = kind === 'check' ? 'CK' : kind === 'index' ? 'IX' : kind === 'unique' ? 'UQ' : 'FK';
-    return mssqlMakeObjectName(prefix, tableName, colName, pass === 0 ? null : String(pass));
+    return mssqlMakeObjectName(label, tableName, colName, pass === 0 ? null : String(pass));
   }
-  const label = kind === 'check' ? 'check' : kind === 'index' ? 'idx' : kind === 'unique' ? 'key' : 'fkey';
   const mod = pass === 0 ? label : `${label}${pass}`;
   if (dialect === 'pg') return makeObjectName(tableName, colName, mod);
   if (dialect === 'sqlite') return sqliteMakeObjectName(tableName, colName, mod);
   return mysqlMakeObjectName(tableName, colName, mod);
+};
+
+type ReserveDerivedFn = (
+  this: ClipboardNamespace,
+  scope: readonly string[],
+  label: string,
+  name1: string,
+  name2: string | null,
+  cand: (pass: number) => string,
+  isTaken: (candidate: string) => boolean,
+  reserve: (chosen: string) => void,
+) => string;
+
+interface ReserveDerivedStats {
+  calls: number;
+  probes: number;
+  chosen: string[];
+}
+
+/**
+ * 统一拦截 ClipboardNamespace.reserveDerived，包裹其 isTaken 谓词以精确统计每类推导名的调用次数与探查次数。
+ * 这样可覆盖所有方言路径（包括 MSSQL FK/CHECK/DF 的私有 isDefaultTaken 与 PG not_null/seq 的私有 isConTaken/isRelTaken）。
+ */
+const spyReserveDerived = (
+  target: object,
+): {
+  stat: (label: string) => ReserveDerivedStats;
+  restore: () => void;
+} => {
+  const host = target as { reserveDerived: ReserveDerivedFn };
+  const orig = host.reserveDerived;
+  const byLabel = new Map<string, ReserveDerivedStats>();
+  const getStat = (label: string): ReserveDerivedStats => {
+    let s = byLabel.get(label);
+    if (!s) {
+      s = { calls: 0, probes: 0, chosen: [] };
+      byLabel.set(label, s);
+    }
+    return s;
+  };
+  const spy = vi.spyOn(host, 'reserveDerived').mockImplementation(function (
+    this: ClipboardNamespace,
+    scope,
+    label,
+    name1,
+    name2,
+    cand,
+    isTaken,
+    reserve,
+  ) {
+    const s = getStat(label);
+    s.calls++;
+    const countedIsTaken = (candidate: string): boolean => {
+      s.probes++;
+      return isTaken(candidate);
+    };
+    const chosen = orig.call(this, scope, label, name1, name2, cand, countedIsTaken, reserve);
+    s.chosen.push(chosen);
+    return chosen;
+  });
+  return {
+    stat: (label) => byLabel.get(label) ?? { calls: 0, probes: 0, chosen: [] },
+    restore: () => spy.mockRestore(),
+  };
 };
 
 const oracleChoose = (
@@ -356,40 +446,66 @@ describe('Issue #196: ClipboardNamespace.reserveDerivedName 游标等价性与�
       ).toBe(true);
     });
 
-    test(`${dialect}: 同序列批量预占 2,000 项为严格线性探查次数（均摊 O(1)）且 planPaste 毫秒级完成`, () => {
+    test(`${dialect}: 同序列批量预占全部推导类型为严格线性探查次数（均摊 O(1)）且 planPaste 确定性线性`, () => {
       const N = 2_000;
+      const K = 50;
 
-      // 1. 确定性探查计数守门：无碰撞时探查次数 === N，有 K 个预置碰撞时探查次数 === N + K
+      // 1. 确定性探查计数守门（不使用墙钟耗时断言，见 Issue #143）：
+      //    覆盖全部推导约束/索引类型（CHECK / FK / UNIQUE / INDEX，以及非 MySQL 的 PK），
+      //    有 K 个预置碰撞时每类调用次数 === N、isTaken 探查次数严格 === N + K。
       {
         const { schemaId, ns } = setupEmpty(dialect);
-        const indexSpy = vi.spyOn(ns, 'isIndexTaken');
-        const keySpy = vi.spyOn(ns, 'isKeyTaken');
+        const kinds: readonly DerivedKind[] =
+          dialect === 'mysql'
+            ? ['check', 'foreignKey', 'unique', 'index']
+            : ['primaryKey', 'check', 'foreignKey', 'unique', 'index'];
+        const colOf = (kind: DerivedKind): string | null =>
+          kind === 'check' || kind === 'primaryKey' ? null : 'ts';
 
-        // 预置 50 个分散碰撞（覆盖前段与中段）
-        const K = 50;
-        for (let k = 0; k < K; k++) {
-          const slot = k * 37;
-          ns.addIndex(schemaId, 't_perf', derivedCandidate(dialect, 'index', 'events', 'ts', slot));
-          ns.addKey(schemaId, 't_perf', 'unique', derivedCandidate(dialect, 'unique', 'events', 'ts', slot));
+        // 预置 K 个分散碰撞（覆盖前段与中段，均落在 [0, N + K - 1] 内）
+        for (const kind of kinds) {
+          const colName = colOf(kind);
+          for (let k = 0; k < K; k++) {
+            const slot = k * 37;
+            const name = derivedCandidate(dialect, kind, 'events', colName, slot);
+            if (kind === 'index') ns.addIndex(schemaId, 't_perf', name);
+            else ns.addKey(schemaId, 't_perf', kind, name);
+          }
         }
 
-        for (let i = 0; i < N; i++) {
-          ns.reserveDerivedName(
-            makeInput(schemaId, 't_perf', 'events', makeIndexObj(`ix_${i}`, 't_perf', 'c1'), 'ts'),
-          );
-          ns.reserveDerivedName(
-            makeInput(schemaId, 't_perf', 'events', makeUniqueObj(`uq_${i}`, 't_perf', 'c1'), 'ts'),
-          );
+        const spy = spyReserveDerived(ns);
+        try {
+          for (let i = 0; i < N; i++) {
+            for (const kind of kinds) {
+              const obj =
+                kind === 'primaryKey'
+                  ? makePkObj(`pk_${i}`, 't_perf', 'c1')
+                  : kind === 'check'
+                    ? makeCheckObj(`ck_${i}`, 't_perf', `a > ${i} AND b > 0`)
+                    : kind === 'foreignKey'
+                      ? makeFkObj(`fk_${i}`, 't_perf', 'c1')
+                      : kind === 'unique'
+                        ? makeUniqueObj(`uq_${i}`, 't_perf', 'c1')
+                        : makeIndexObj(`ix_${i}`, 't_perf', 'c1');
+              ns.reserveDerivedName(makeInput(schemaId, 't_perf', 'events', obj, colOf(kind)));
+            }
+          }
+        } finally {
+          spy.restore();
         }
 
-        expect(indexSpy).toHaveBeenCalledTimes(N + K);
-        expect(keySpy).toHaveBeenCalledTimes(N + K);
-        indexSpy.mockRestore();
-        keySpy.mockRestore();
+        for (const kind of kinds) {
+          const label = derivedLabel(dialect, kind);
+          const stat = spy.stat(label);
+          expect(stat.calls).toBe(N);
+          expect(stat.probes).toBe(N + K);
+          expect(stat.chosen[0]).toBe(derivedCandidate(dialect, kind, 'events', colOf(kind), 1));
+          expect(stat.chosen[N - 1]).toBe(derivedCandidate(dialect, kind, 'events', colOf(kind), N + K - 1));
+        }
       }
 
-      // 2. 端到端 planPaste 规模测试：单表 1,500 条同序列推导 CHECK + 1,500 条同序列推导 INDEX，
-      //    并在末尾各挂一条故意撞在第 1,499 号推导名上的显式 CHECK / INDEX，验证既快速又准确预占了全部 1,500 个槽位
+      // 2. 端到端 planPaste 规模测试：单表各 1,500 条同序列推导 CHECK / FK / UNIQUE / INDEX，
+      //    并在末尾各挂一条故意撞在第 1,499 号推导名上的显式对象，以确定性探查计数验证准确预占与线性复杂度
       const d = getDialect(dialect);
       const src = emptyModel(dialect);
       const s = createSchema(src, d.capabilities.defaultSchema);
@@ -427,11 +543,24 @@ describe('Issue #196: ClipboardNamespace.reserveDerivedName 游标等价性与�
           comment: null,
         };
       }
+      src.objects.pk_big = {
+        ...makePkObj('pk_big', t, c1),
+        name:
+          dialect === 'mysql' ? 'PRIMARY' : derivedCandidate(dialect, 'primaryKey', 'big_events', null, 0),
+      };
       const COUNT = 1_500;
       for (let i = 0; i < COUNT; i++) {
         src.objects[`ck_${i}`] = {
           ...makeCheckObj(`ck_${i}`, t, `a > ${i} AND b > 0`),
           name: derivedCandidate(dialect, 'check', 'big_events', null, i),
+        };
+        src.objects[`fk_${i}`] = {
+          ...makeFkObj(`fk_${i}`, t, c1),
+          name: derivedCandidate(dialect, 'foreignKey', 'big_events', 'a', i),
+        };
+        src.objects[`uq_${i}`] = {
+          ...makeUniqueObj(`uq_${i}`, t, c1),
+          name: derivedCandidate(dialect, 'unique', 'big_events', 'a', i),
         };
         src.objects[`ix_${i}`] = {
           ...makeIndexObj(`ix_${i}`, t, c1),
@@ -439,13 +568,27 @@ describe('Issue #196: ClipboardNamespace.reserveDerivedName 游标等价性与�
         };
       }
       const collidingCkName = derivedCandidate(dialect, 'check', 'big_events', null, COUNT - 1);
+      const collidingFkName = derivedCandidate(dialect, 'foreignKey', 'big_events', 'a', COUNT - 1);
+      const collidingUqName = derivedCandidate(dialect, 'unique', 'big_events', 'a', COUNT - 1);
       const collidingIxName = derivedCandidate(dialect, 'index', 'big_events', 'a', COUNT - 1);
       // 源表上为保持合法，把末尾显式对象设成“与第 COUNT-1 个推导名同名”（先让最后一条推导名避开以便源载荷合法）
       src.objects[`ck_${COUNT - 1}`]!.name = 'ck_src_noncolliding';
+      src.objects[`fk_${COUNT - 1}`]!.name = 'fk_src_noncolliding';
+      src.objects[`uq_${COUNT - 1}`]!.name = 'uq_src_noncolliding';
       src.objects[`ix_${COUNT - 1}`]!.name = 'ix_src_noncolliding';
       src.objects.ck_explicit_tail = {
         ...makeCheckObj('ck_explicit_tail', t, 'b >= 0'),
         name: collidingCkName,
+        nameMode: 'explicit',
+      };
+      src.objects.fk_explicit_tail = {
+        ...makeFkObj('fk_explicit_tail', t, c1),
+        name: collidingFkName,
+        nameMode: 'explicit',
+      };
+      src.objects.uq_explicit_tail = {
+        ...makeUniqueObj('uq_explicit_tail', t, c2),
+        name: collidingUqName,
         nameMode: 'explicit',
       };
       src.objects.ix_explicit_tail = {
@@ -458,19 +601,40 @@ describe('Issue #196: ClipboardNamespace.reserveDerivedName 游标等价性与�
       const target = emptyModel(dialect);
       createSchema(target, d.capabilities.defaultSchema);
 
-      const t0 = performance.now();
-      const plan = planPaste(target, payload);
-      const elapsedMs = performance.now() - t0;
+      const pasteSpy = spyReserveDerived(ClipboardNamespace.prototype);
+      let plan: ReturnType<typeof planPaste>;
+      try {
+        plan = planPaste(target, payload);
+      } finally {
+        pasteSpy.restore();
+      }
 
       expect(plan.newTables).toHaveLength(1);
-      expect(elapsedMs).toBeLessThan(1_000);
+      for (const kind of ['check', 'foreignKey', 'unique', 'index'] as const) {
+        const stat = pasteSpy.stat(derivedLabel(dialect, kind));
+        expect(stat.calls).toBe(COUNT);
+        expect(stat.probes).toBe(COUNT);
+      }
+      if (dialect !== 'mysql') {
+        const pkStat = pasteSpy.stat(derivedLabel(dialect, 'primaryKey'));
+        expect(pkStat.calls).toBe(1);
+        expect(pkStat.probes).toBe(1);
+      }
       expect(plan.report.renamed).toContainEqual(
         expect.objectContaining({ kind: 'check', from: collidingCkName }),
+      );
+      expect(plan.report.renamed).toContainEqual(
+        expect.objectContaining({ kind: 'foreignKey', from: collidingFkName }),
+      );
+      expect(plan.report.renamed).toContainEqual(
+        expect.objectContaining({ kind: 'unique', from: collidingUqName }),
       );
       expect(plan.report.renamed).toContainEqual(
         expect.objectContaining({ kind: 'index', from: collidingIxName }),
       );
       expect(plan.ops.filter((op) => op.name === 'addCheck')).toHaveLength(COUNT + 1);
+      expect(plan.ops.filter((op) => op.name === 'addForeignKey')).toHaveLength(COUNT + 1);
+      expect(plan.ops.filter((op) => op.name === 'addUnique')).toHaveLength(COUNT + 1);
       expect(plan.ops.filter((op) => op.name === 'addIndex')).toHaveLength(COUNT + 1);
     });
 
@@ -538,50 +702,112 @@ describe('Issue #196: ClipboardNamespace.reserveDerivedName 游标等价性与�
     });
   }
 
-  test('PG & MSSQL: prepareTableColumn 推导附属名（not_null / seq / DF）同样跳过既有占位并保持合法', () => {
-    // PG: 目标 schema 已有 orders_id_seq，粘贴带 identity + notNull 的列时预占 orders_id_seq1，且与后续显式序列不撞名
+  test('PG & MSSQL: prepareTableColumn 连续预占推导附属名（not_null / seq / DF）跳过既有空洞且探查次数严格线性', () => {
+    const N = 200;
+    const K = 10;
+    const holeSlots = new Set(Array.from({ length: K }, (_, k) => k * 13));
+
+    // PG: 目标命名空间已有分散的 orders_id_seq* / orders_id_not_null* 空洞占位，
+    //     连续预占 N 次（交替 identity 与 serial）时跳过全部空洞，且探查次数严格等于 N + K
     {
       const { m, schemaId, ns } = setupEmpty('pg');
       const t = createTable(m, schemaId, 'existing');
       addColumn(m, t, { name: 'x', type: 'integer' });
-      ns.addSequence(schemaId, 'orders_id_seq');
-      ns.prepareTableColumn(
-        {
-          schemaId,
-          tableId: 't_new',
-          tableName: 'orders',
-          columnName: 'id',
-          type: 'integer',
-          ext: undefined,
-          hasDefault: false,
-          notNull: true,
-          hasIdentity: true,
-        },
-        () => {},
-      );
-      expect(ns.isSequenceTaken(schemaId, 'orders_id_seq1')).toBe(true);
-      expect(ns.isKeyTaken(schemaId, 't_new', 'check', 'orders_id_not_null')).toBe(true);
+      const pgCand = (label: 'not_null' | 'seq', pass: number) =>
+        makeObjectName('orders', 'id', pass === 0 ? label : `${label}${pass}`);
+
+      for (const slot of holeSlots) {
+        ns.addSequence(schemaId, pgCand('seq', slot));
+        ns.addKey(schemaId, 't_new', 'check', pgCand('not_null', slot));
+      }
+
+      const spy = spyReserveDerived(ns);
+      try {
+        for (let i = 0; i < N; i++) {
+          const useSerial = i % 2 === 1;
+          ns.prepareTableColumn(
+            {
+              schemaId,
+              tableId: 't_new',
+              tableName: 'orders',
+              columnName: 'id',
+              type: useSerial ? 'serial' : 'integer',
+              ext: undefined,
+              hasDefault: false,
+              notNull: !useSerial,
+              hasIdentity: !useSerial,
+            },
+            () => {},
+          );
+        }
+      } finally {
+        spy.restore();
+      }
+
+      const expectedPasses: number[] = [];
+      for (let pass = 0; expectedPasses.length < N; pass++) {
+        if (!holeSlots.has(pass)) expectedPasses.push(pass);
+      }
+
+      const nnStat = spy.stat('not_null');
+      expect(nnStat.calls).toBe(N);
+      expect(nnStat.probes).toBe(N + K);
+      expect(nnStat.chosen).toEqual(expectedPasses.map((p) => pgCand('not_null', p)));
+      expect(ns.isKeyTaken(schemaId, 't_new', 'check', pgCand('not_null', 1))).toBe(true);
+      expect(ns.isKeyTaken(schemaId, 't_new', 'check', pgCand('not_null', N + K - 1))).toBe(true);
+
+      const seqStat = spy.stat('seq');
+      expect(seqStat.calls).toBe(N);
+      expect(seqStat.probes).toBe(N + K);
+      expect(seqStat.chosen).toEqual(expectedPasses.map((p) => pgCand('seq', p)));
+      expect(ns.isSequenceTaken(schemaId, pgCand('seq', 1))).toBe(true);
+      expect(ns.isSequenceTaken(schemaId, pgCand('seq', N + K - 1))).toBe(true);
     }
 
-    // MSSQL: 目标 schema 已有 DF_orders_qty，粘贴带推导默认值的列时预占 DF_orders_qty_1
+    // MSSQL: 目标 schema 已有分散的 DF_orders_qty* 空洞占位，
+    //        连续预占 N 次带推导默认值的列时跳过全部空洞，且探查次数严格等于 N + K
     {
       const { schemaId, ns } = setupEmpty('mssql');
-      ns.addKey(schemaId, 't_other', 'check', 'DF_orders_qty');
-      ns.prepareTableColumn(
-        {
-          schemaId,
-          tableId: 't_new',
-          tableName: 'orders',
-          columnName: 'qty',
-          type: 'int',
-          ext: undefined,
-          hasDefault: true,
-          notNull: false,
-          hasIdentity: false,
-        },
-        () => {},
-      );
-      expect(ns.isKeyTaken(schemaId, 't_new', 'check', 'DF_orders_qty_1')).toBe(true);
+      const dfCand = (pass: number) =>
+        mssqlMakeObjectName('DF', 'orders', 'qty', pass === 0 ? null : String(pass));
+
+      for (const slot of holeSlots) {
+        ns.addKey(schemaId, 't_other', 'check', dfCand(slot));
+      }
+
+      const spy = spyReserveDerived(ns);
+      try {
+        for (let i = 0; i < N; i++) {
+          ns.prepareTableColumn(
+            {
+              schemaId,
+              tableId: 't_new',
+              tableName: 'orders',
+              columnName: 'qty',
+              type: 'int',
+              ext: undefined,
+              hasDefault: true,
+              notNull: false,
+              hasIdentity: false,
+            },
+            () => {},
+          );
+        }
+      } finally {
+        spy.restore();
+      }
+
+      const expectedPasses: number[] = [];
+      for (let pass = 0; expectedPasses.length < N; pass++) {
+        if (!holeSlots.has(pass)) expectedPasses.push(pass);
+      }
+
+      const dfStat = spy.stat('DF');
+      expect(dfStat.calls).toBe(N);
+      expect(dfStat.probes).toBe(N + K);
+      expect(dfStat.chosen).toEqual(expectedPasses.map((p) => dfCand(p)));
+      expect(ns.isKeyTaken(schemaId, 't_new', 'check', dfCand(1))).toBe(true);
+      expect(ns.isKeyTaken(schemaId, 't_new', 'check', dfCand(N + K - 1))).toBe(true);
     }
   });
 });
