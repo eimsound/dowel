@@ -1283,4 +1283,130 @@ describe.skipIf(!PG_URL)('PG 17+ STORED 生成列原地 SET EXPRESSION AS（#184
       expect(colOrderOf(partSnap, 'public.ev_2')).toEqual(['k', 'a', 'g', 'tail']);
     }
   });
+
+  test('回退场景实测：生成列旧/新表达式引用普通↔生成互转列（两种列序及 P12h 子分区重挂）与混合大小写函数/域重建均零漂移', async () => {
+    const db = conn();
+
+    // 1) 覆盖 Case (a)（旧表达式引用普通→生成列）、Case (b)（新表达式引用生成→普通列，双向 verify 即覆盖！）与 Case (c)（P12h 重挂子分区）
+    //    在 g 在 x 之前 与 g 在 x 之后 两种物理列序下均执行零漂移
+    for (const gBeforeX of [true, false]) {
+      const colsDdl = gBeforeX
+        ? `a integer NOT NULL,
+           g integer GENERATED ALWAYS AS (x + 1) STORED,
+           x integer`
+        : `a integer NOT NULL,
+           x integer,
+           g integer GENERATED ALWAYS AS (x + 1) STORED`;
+
+      // 普通表：m1 -> m2 为 Case (a)，m2 -> m1 为 Case (b)
+      const m1 = await loadDdl(db, `CREATE TABLE public.t_regen_ref (${colsDdl})`);
+      const m2 = structuredClone(m1);
+      const xCol = Object.values(m2.objects).find((o): o is Column => o.kind === 'column' && o.name === 'x')!;
+      const gCol = Object.values(m2.objects).find((o): o is Column => o.kind === 'column' && o.name === 'g')!;
+      xCol.generated = { expr: '(a + 10)', stored: true };
+      gCol.generated = { expr: '(a * 2)', stored: true };
+
+      const rRegen = await verify(db, m1, m2);
+      expect(rRegen.up.some((s) => s.kind === 'setGeneratedExpression')).toBe(false);
+      expect(rRegen.down.some((s) => s.kind === 'setGeneratedExpression')).toBe(false);
+      expect(rRegen.upDiff).toEqual([]);
+      expect(rRegen.downDiff).toEqual([]);
+
+      await build(db, m1);
+      await db.exec(`INSERT INTO public.t_regen_ref (a, x) VALUES (5, 7)`);
+      await runSteps(db, rRegen.up);
+      expect(await db.query(`SELECT a, x, g FROM public.t_regen_ref`)).toEqual([{ a: 5, x: 15, g: 10 }]);
+      await runSteps(db, rRegen.down);
+      expect(await db.query(`SELECT a, x, g FROM public.t_regen_ref`)).toEqual([{ a: 5, x: null, g: null }]);
+
+      // 分区表 + 重挂子分区：Case (c) 双向 verify 同时覆盖子分区普通→生成与生成→普通
+      const mp1 = await loadDdl(
+        db,
+        `CREATE TABLE public.ev_regen (
+           k integer NOT NULL,
+           ${colsDdl}
+         ) PARTITION BY RANGE (k);
+         CREATE TABLE public.ev_regen_1 PARTITION OF public.ev_regen FOR VALUES FROM (0) TO (10)`,
+      );
+      const mp2 = structuredClone(mp1);
+      const pxCol = Object.values(mp2.objects).find(
+        (o): o is Column => o.kind === 'column' && o.name === 'x',
+      )!;
+      const pgCol = Object.values(mp2.objects).find(
+        (o): o is Column => o.kind === 'column' && o.name === 'g',
+      )!;
+      const part1 = Object.values(mp2.objects).find(
+        (o): o is Table => o.kind === 'table' && o.name === 'ev_regen_1',
+      )!;
+      pxCol.generated = { expr: '(a + 10)', stored: true };
+      pgCol.generated = { expr: '(a * 2)', stored: true };
+      part1.partitionOf = { parent: part1.partitionOf!.parent, bound: 'FOR VALUES FROM (0) TO (20)' };
+
+      const rPartRegen = await verify(db, mp1, mp2);
+      expect(rPartRegen.up.some((s) => s.kind === 'setGeneratedExpression')).toBe(false);
+      expect(rPartRegen.down.some((s) => s.kind === 'setGeneratedExpression')).toBe(false);
+      expect(rPartRegen.upDiff).toEqual([]);
+      expect(rPartRegen.downDiff).toEqual([]);
+    }
+
+    // 2) 混合大小写双引号函数 "CalcTax" 参数改名（P8b 先删后建）+ 存储生成列改表达式
+    const mFn1 = await loadDdl(
+      db,
+      `CREATE FUNCTION public."CalcTax"(x integer) RETURNS integer LANGUAGE sql IMMUTABLE AS $$ SELECT x + 1 $$;
+       CREATE TABLE public.t_mixed_fn (
+         a integer NOT NULL,
+         g integer GENERATED ALWAYS AS (public."CalcTax"(a)) STORED
+       )`,
+    );
+    const mFn2 = reconcileIds(
+      mFn1,
+      await loadDdl(
+        db,
+        `CREATE FUNCTION public."CalcTax"(y integer) RETURNS integer LANGUAGE sql IMMUTABLE AS $$ SELECT y + 2 $$;
+         CREATE TABLE public.t_mixed_fn (
+           a integer NOT NULL,
+           g integer GENERATED ALWAYS AS (public."CalcTax"(a) * 2) STORED
+         )`,
+      ),
+    );
+    const rFn = await verify(db, mFn1, mFn2);
+    expect(rFn.up.some((s) => s.kind === 'setGeneratedExpression')).toBe(false);
+    expect(rFn.down.some((s) => s.kind === 'setGeneratedExpression')).toBe(false);
+    expect(rFn.upDiff).toEqual([]);
+    expect(rFn.downDiff).toEqual([]);
+    await build(db, mFn1);
+    await db.exec(`INSERT INTO public.t_mixed_fn (a) VALUES (5)`);
+    await runSteps(db, rFn.up);
+    expect(await db.query(`SELECT a, g FROM public.t_mixed_fn`)).toEqual([{ a: 5, g: 14 }]);
+
+    // 3) 混合大小写双引号域 "Dom" 重建（P8b 先删后建）+ 存储生成列改表达式
+    const mDom1 = await loadDdl(
+      db,
+      `CREATE DOMAIN public."Dom" AS integer CHECK (VALUE >= 0);
+       CREATE TABLE public.t_mixed_dom (
+         a integer NOT NULL,
+         g integer GENERATED ALWAYS AS ((a)::public."Dom") STORED
+       )`,
+    );
+    const mDom2 = reconcileIds(
+      mDom1,
+      await loadDdl(
+        db,
+        `CREATE DOMAIN public."Dom" AS integer CHECK (VALUE > 0);
+         CREATE TABLE public.t_mixed_dom (
+           a integer NOT NULL,
+           g integer GENERATED ALWAYS AS (((a + 1))::public."Dom") STORED
+         )`,
+      ),
+    );
+    const rDom = await verify(db, mDom1, mDom2);
+    expect(rDom.up.some((s) => s.kind === 'setGeneratedExpression')).toBe(false);
+    expect(rDom.down.some((s) => s.kind === 'setGeneratedExpression')).toBe(false);
+    expect(rDom.upDiff).toEqual([]);
+    expect(rDom.downDiff).toEqual([]);
+    await build(db, mDom1);
+    await db.exec(`INSERT INTO public.t_mixed_dom (a) VALUES (5)`);
+    await runSteps(db, rDom.up);
+    expect(await db.query(`SELECT a, g FROM public.t_mixed_dom`)).toEqual([{ a: 5, g: 6 }]);
+  });
 });

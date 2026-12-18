@@ -1049,4 +1049,173 @@ describe('PG 17+ SET EXPRESSION AS for STORED generated columns (#184)', () => {
     expect(steps16.some((s) => s.kind === 'setGeneratedExpression')).toBe(false);
     expect(steps16.some((s) => s.kind === 'dropColumn')).toBe(true);
   });
+
+  test('falls back and orders drops/adds safely when old or new expr references a regen column (both g-before-x and g-after-x, plus P12h child rebind)', () => {
+    for (const order of ['g-before-x', 'g-after-x'] as const) {
+      // Case (a): old expr of g references x while x converts regular -> generated
+      const mA1 = baseModel();
+      const tA = createTable(mA1, 's1', 't_a', 't1');
+      addColumn(mA1, tA, { id: 'c_a', name: 'a', type: 'integer' });
+      if (order === 'g-before-x') {
+        addColumn(mA1, tA, {
+          id: 'c_g',
+          name: 'g',
+          type: 'integer',
+          generated: { expr: 'x + 1', stored: true },
+        });
+        addColumn(mA1, tA, { id: 'c_x', name: 'x', type: 'integer' });
+      } else {
+        addColumn(mA1, tA, { id: 'c_x', name: 'x', type: 'integer' });
+        addColumn(mA1, tA, {
+          id: 'c_g',
+          name: 'g',
+          type: 'integer',
+          generated: { expr: 'x + 1', stored: true },
+        });
+      }
+      const mA2 = structuredClone(mA1);
+      (mA2.objects.c_x as Column).generated = { expr: 'a + 10', stored: true };
+      (mA2.objects.c_g as Column).generated = { expr: 'a * 2', stored: true };
+
+      const stepsA = plan(mA1, mA2, { pgMajor: 18 });
+      expect(stepsA.some((s) => s.kind === 'setGeneratedExpression')).toBe(false);
+      const dropGIdxA = stepsA.findIndex((s) => s.kind === 'dropColumn' && s.target === 'c_g');
+      const dropXIdxA = stepsA.findIndex((s) => s.kind === 'dropColumn' && s.target === 'c_x');
+      expect(dropGIdxA).toBeGreaterThanOrEqual(0);
+      expect(dropXIdxA).toBeGreaterThan(dropGIdxA);
+
+      // Case (b): new expr of g references x while x converts generated -> regular (reverse of Case a!)
+      const stepsB = plan(mA2, mA1, { pgMajor: 18 });
+      expect(stepsB.some((s) => s.kind === 'setGeneratedExpression')).toBe(false);
+      const addXIdxB = stepsB.findIndex((s) => s.kind === 'addColumn' && s.target === 'c_x');
+      const addGIdxB = stepsB.findIndex((s) => s.kind === 'addColumn' && s.target === 'c_g');
+      expect(addXIdxB).toBeGreaterThanOrEqual(0);
+      expect(addGIdxB).toBeGreaterThan(addXIdxB);
+
+      // Case (c): P12h rebinding child partition with parent regular<->generated + g expr change
+      const mC1 = baseModel();
+      mC1.objects.p = makeTable({
+        id: 'p',
+        parent: 's1',
+        name: 'ev',
+        partitionBy: {
+          strategy: 'range',
+          keys: [{ column: 'c_k', expr: null, opclass: null, collation: null }],
+        },
+      });
+      mC1.objects.c_k = makeCol({ id: 'c_k', parent: 'p', name: 'k', pos: 'a0', notNull: true });
+      mC1.objects.c_a = makeCol({ id: 'c_a', parent: 'p', name: 'a', pos: 'a1' });
+      if (order === 'g-before-x') {
+        mC1.objects.c_g = makeCol({
+          id: 'c_g',
+          parent: 'p',
+          name: 'g',
+          pos: 'a2',
+          generated: { expr: 'x + 1', stored: true },
+        });
+        mC1.objects.c_x = makeCol({ id: 'c_x', parent: 'p', name: 'x', pos: 'a3' });
+      } else {
+        mC1.objects.c_x = makeCol({ id: 'c_x', parent: 'p', name: 'x', pos: 'a2' });
+        mC1.objects.c_g = makeCol({
+          id: 'c_g',
+          parent: 'p',
+          name: 'g',
+          pos: 'a3',
+          generated: { expr: 'x + 1', stored: true },
+        });
+      }
+      mC1.objects.p1 = makeTable({
+        id: 'p1',
+        parent: 's1',
+        name: 'ev_1',
+        partitionOf: { parent: 'p', bound: 'FOR VALUES FROM (0) TO (10)' },
+      });
+      const mC2 = structuredClone(mC1);
+      (mC2.objects.c_x as Column).generated = { expr: 'a + 10', stored: true };
+      (mC2.objects.c_g as Column).generated = { expr: 'a * 2', stored: true };
+      (mC2.objects.p1 as TableType).partitionOf = { parent: 'p', bound: 'FOR VALUES FROM (0) TO (20)' };
+
+      const upC = plan(mC1, mC2, { pgMajor: 18 }).map((s) => s.sql);
+      expect(upC.some((s) => s.includes('SET EXPRESSION AS'))).toBe(false);
+      expect(upC.indexOf('ALTER TABLE public.ev_1 DROP COLUMN g')).toBeGreaterThanOrEqual(0);
+      expect(upC.indexOf('ALTER TABLE public.ev_1 DROP COLUMN g')).toBeLessThan(
+        upC.indexOf('ALTER TABLE public.ev_1 DROP COLUMN x'),
+      );
+
+      const downC = plan(mC2, mC1, { pgMajor: 18 }).map((s) => s.sql);
+      expect(downC.some((s) => s.includes('SET EXPRESSION AS'))).toBe(false);
+      expect(downC.indexOf('ALTER TABLE public.ev_1 ADD COLUMN x integer')).toBeGreaterThanOrEqual(0);
+      expect(downC.indexOf('ALTER TABLE public.ev_1 ADD COLUMN x integer')).toBeLessThan(
+        downC.indexOf('ALTER TABLE public.ev_1 ADD COLUMN g integer GENERATED ALWAYS AS (x + 1) STORED'),
+      );
+    }
+  });
+
+  test('falls back to DROP+ADD when old expr references mixed-case / quoted early opaque function or domain dropped in P8b', () => {
+    // 1. Mixed-case function CalcTax(integer) parameter rename + g expr change
+    const fnFrom = baseModel();
+    const ft = createTable(fnFrom, 's1', 'ft', 't1');
+    addColumn(fnFrom, ft, { id: 'c_a', name: 'a', type: 'integer' });
+    addColumn(fnFrom, ft, {
+      id: 'c_g',
+      name: 'g',
+      type: 'integer',
+      generated: { expr: 'public."CalcTax"(a)', stored: true },
+    });
+    fnFrom.objects.fn1 = {
+      id: 'fn1',
+      kind: 'opaque',
+      objType: 'function',
+      parent: 's1',
+      name: 'CalcTax(integer)',
+      ddl: [
+        'CREATE FUNCTION public."CalcTax"(x integer) RETURNS integer LANGUAGE sql IMMUTABLE AS $$ SELECT x + 1 $$',
+      ],
+      drop: 'DROP FUNCTION public."CalcTax"(integer)',
+      deps: [],
+      order: 1,
+      comment: null,
+    };
+    const fnTo = structuredClone(fnFrom);
+    (fnTo.objects.fn1 as Opaque).ddl = [
+      'CREATE FUNCTION public."CalcTax"(y integer) RETURNS integer LANGUAGE sql IMMUTABLE AS $$ SELECT y + 2 $$',
+    ];
+    (fnTo.objects.c_g as Column).generated = { expr: 'public."CalcTax"(a) * 2', stored: true };
+    const fnSteps = plan(fnFrom, fnTo, { pgMajor: 18 });
+    expect(fnSteps.some((s) => s.kind === 'setGeneratedExpression')).toBe(false);
+    expect(fnSteps.findIndex((s) => s.kind === 'dropColumn' && s.target === 'c_g')).toBeLessThan(
+      fnSteps.findIndex((s) => s.kind === 'dropOpaque' && s.target === 'fn1'),
+    );
+
+    // 2. Mixed-case domain Dom rebuild + g expr change
+    const domFrom = baseModel();
+    const dt = createTable(domFrom, 's1', 'dt', 't1');
+    addColumn(domFrom, dt, { id: 'c_a', name: 'a', type: 'integer' });
+    addColumn(domFrom, dt, {
+      id: 'c_g',
+      name: 'g',
+      type: 'integer',
+      generated: { expr: '(a)::public."Dom"', stored: true },
+    });
+    domFrom.objects.dom1 = {
+      id: 'dom1',
+      kind: 'opaque',
+      objType: 'domain',
+      parent: 's1',
+      name: 'Dom',
+      ddl: ['CREATE DOMAIN public."Dom" AS integer CHECK (VALUE >= 0)'],
+      drop: 'DROP DOMAIN public."Dom"',
+      deps: [],
+      order: 1,
+      comment: null,
+    };
+    const domTo = structuredClone(domFrom);
+    (domTo.objects.dom1 as Opaque).ddl = ['CREATE DOMAIN public."Dom" AS integer CHECK (VALUE > 0)'];
+    (domTo.objects.c_g as Column).generated = { expr: '((a + 1))::public."Dom"', stored: true };
+    const domSteps = plan(domFrom, domTo, { pgMajor: 18 });
+    expect(domSteps.some((s) => s.kind === 'setGeneratedExpression')).toBe(false);
+    expect(domSteps.findIndex((s) => s.kind === 'dropColumn' && s.target === 'c_g')).toBeLessThan(
+      domSteps.findIndex((s) => s.kind === 'dropOpaque' && s.target === 'dom1'),
+    );
+  });
 });

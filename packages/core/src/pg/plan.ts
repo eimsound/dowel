@@ -50,6 +50,7 @@ import {
   qualifiedRefs,
   remapOpaqueObjectEnumRefs,
   remapQualifiedInExpr,
+  splitRoutineName,
   type Token,
   tokenize,
 } from './expr.ts';
@@ -1060,13 +1061,13 @@ const planWithIndexes = (
       earlyReplacedInPlace.add(matched.id);
     }
   }
-  const opaqueBaseName = (name: string): string => {
-    const raw = name.split('(')[0]!.trim();
+  const opaqueBaseName = (o: Opaque): string => {
+    const raw = (isRoutineOpaque(o) ? (splitRoutineName(o.name)?.[0] ?? o.name) : o.name).trim();
     if (raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2)
       return raw.slice(1, -1).replaceAll('""', '"');
-    return raw.toLowerCase();
+    return raw;
   };
-  const earlyRedefDropNames = new Set(earlyRedefDrops.map((w) => opaqueBaseName(w.name)));
+  const earlyRedefDropNames = new Set(earlyRedefDrops.map(opaqueBaseName));
   const mentionsEarlyRedefDrop = (expr: string | null | undefined): boolean => {
     if (!expr || earlyRedefDropNames.size === 0) return false;
     const ids = identsIn(expr);
@@ -1157,6 +1158,26 @@ const planWithIndexes = (
     const mrc = { ...clone(rc), parent: tc.parent };
     if (mrc.generated) mrc.generated.expr = migrateExpr(mrc.generated.expr, tc.parent);
     classifyGeneratedCol(tc, rc, mrc.generated, rc.id);
+  }
+  if (setGeneratedExpr.size > 0 && regen.size > 0) {
+    let changed = true;
+    while (changed && setGeneratedExpr.size > 0) {
+      changed = false;
+      for (const id of [...setGeneratedExpr]) {
+        const c = get(to, id, 'column');
+        const w = inFrom(id) ? was(c) : detachToRootCol.get(id);
+        const tableRegen = colsOfTable(c.parent, regen);
+        if (
+          tableRegen.length > 0 &&
+          ((c.generated !== null && exprTouches(c.generated.expr, tableRegen)) ||
+            (w?.generated && exprTouches(w.generated.expr, tableRegen)))
+        ) {
+          setGeneratedExpr.delete(id);
+          regen.add(id);
+          changed = true;
+        }
+      }
+    }
   }
   for (const id of regen) typeChanged.delete(id);
 
@@ -1994,12 +2015,14 @@ const planWithIndexes = (
       }
     }
   };
-  // ───── P3 删需要重建的生成列 ─────
-  for (const id of regen) {
-    const c = get(cur, id, 'column');
-    emit('dropColumn', id, `ALTER TABLE ${T(c.parent)} DROP COLUMN ${ident(c.name)}`);
-    dropWithColumn(id);
-    delete cur.objects[id];
+  // ───── P3 删需要重建的生成列（先删当前仍为生成列的列，避免普通列→生成列互转时被依赖它的生成列挡住） ─────
+  const regenColsToDrop = [...regen]
+    .map((id) => get(cur, id, 'column'))
+    .sort((x, y) => (x.generated ? 0 : 1) - (y.generated ? 0 : 1));
+  for (const c of regenColsToDrop) {
+    emit('dropColumn', c.id, `ALTER TABLE ${T(c.parent)} DROP COLUMN ${ident(c.name)}`);
+    dropWithColumn(c.id);
+    delete cur.objects[c.id];
   }
   // ───── P4 删表（按分区深度降序，深层子分区先于父表） ─────
   const hasReferencingFkOnAncestor = (tableId: string) => {
@@ -2905,8 +2928,10 @@ const planWithIndexes = (
     addColumn(c);
   }
   const lateGenerated = () => {
-    for (const c of [...added, ...[...regen].map((id) => to.objects[id]!)]) {
-      if (c.kind !== 'column' || Object.hasOwn(cur.objects, c.id)) continue;
+    const todo = [...added, ...[...regen].map((id) => to.objects[id]!)]
+      .filter((c): c is Column => c.kind === 'column' && !Object.hasOwn(cur.objects, c.id))
+      .sort((x, y) => (x.generated ? 1 : 0) - (y.generated ? 1 : 0));
+    for (const c of todo) {
       addColumn(c);
     }
   };
@@ -3098,16 +3123,21 @@ const planWithIndexes = (
     const droppedChildNames = new Set<string>();
     for (const cc of childCols) {
       const rc = rootByName.get(cc.name);
-      if (!rc) droppedChildNames.add(cc.name);
+      if (!rc || !cc.generated !== !rc.generated) droppedChildNames.add(cc.name);
       else if (!sameColType(cc, rc)) typeChangingNames.add(cc.name);
     }
     const childCanSetExpr = (cc: Column, rc: Column): boolean => {
       if (!cap.setGeneratedExpression || !cc.generated?.stored || !rc.generated?.stored) return false;
       if (typeChangingNames.has(cc.name)) return false;
       if (typeChangingNames.size > 0 || droppedChildNames.size > 0) {
-        const refs = exprRefs(cc.generated.expr);
-        for (const n of typeChangingNames) if (refsHaveName('pg', refs, n)) return false;
-        for (const n of droppedChildNames) if (refsHaveName('pg', refs, n)) return false;
+        const oldRefs = exprRefs(cc.generated.expr);
+        const newRefs = exprRefs(rc.generated.expr);
+        for (const n of typeChangingNames) {
+          if (refsHaveName('pg', oldRefs, n) || refsHaveName('pg', newRefs, n)) return false;
+        }
+        for (const n of droppedChildNames) {
+          if (refsHaveName('pg', oldRefs, n) || refsHaveName('pg', newRefs, n)) return false;
+        }
       }
       return true;
     };
@@ -3116,9 +3146,10 @@ const planWithIndexes = (
         const rc = rootByName.get(cc.name);
         if (!rc) return true;
         if (cc.generated && typeChangingNames.has(cc.name)) return true;
-        if (cc.generated && typeChangingNames.size > 0) {
+        if (cc.generated && (typeChangingNames.size > 0 || droppedChildNames.size > 0)) {
           const refs = exprRefs(cc.generated.expr);
           for (const n of typeChangingNames) if (refsHaveName('pg', refs, n)) return true;
+          for (const n of droppedChildNames) if (refsHaveName('pg', refs, n)) return true;
         }
         if (!sameGenerated(cc.generated, rc.generated)) return !childCanSetExpr(cc, rc);
         return false;
