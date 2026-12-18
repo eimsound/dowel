@@ -1,6 +1,7 @@
 // PG 表达式词法分析与列/限定名引用改写。
 import type { Token } from '../plan-types.ts';
 import { ident, literal } from './quote.ts';
+import { normalizeType } from './types.ts';
 
 export type { Token };
 
@@ -352,4 +353,226 @@ export const renameInExpr = (expr: string, from: string, to: string): string => 
   for (const x of columnRefs(expr).reverse())
     if (x.text === from) out = out.slice(0, x.start) + ident(to) + out.slice(x.end);
   return out;
+};
+
+/**
+ * 将 PG 函数/过程/聚合的签名名拆成 `[对象名, "(参数列表)"]`（从末尾 `)` 反向匹配成对括号，正确跳过引号内字符）。
+ */
+export const splitRoutineName = (name: string): [string, string] | null => {
+  if (!name.endsWith(')')) return null;
+  let depth = 0;
+  let quote: '"' | "'" | null = null;
+  for (let i = name.length - 1; i >= 0; i--) {
+    const ch = name[i]!;
+    if (quote !== null) {
+      if (ch === quote) {
+        if (i > 0 && name[i - 1] === quote) {
+          i--;
+        } else {
+          quote = null;
+        }
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === ')') {
+      depth++;
+    } else if (ch === '(') {
+      depth--;
+      if (depth === 0) return [name.slice(0, i), name.slice(i)];
+    }
+  }
+  return null;
+};
+
+const INTERVAL_FIELDS = new Set(['year', 'month', 'day', 'hour', 'minute', 'second']);
+const ROUTINE_ARG_MODES = new Set(['in', 'out', 'inout', 'variadic']);
+
+const startsMultiWordPgType = (ts: readonly Token[]): boolean => {
+  if (ts[0]?.kind !== 'ident') return false;
+  const t0 = ts[0].text;
+  const t1 = ts[1]?.kind === 'ident' ? ts[1].text : '';
+  const t2 = ts[2]?.kind === 'ident' ? ts[2].text : '';
+  const t3 = ts[3]?.kind === 'ident' ? ts[3].text : '';
+  if (t0 === 'double' && t1 === 'precision') return true;
+  if ((t0 === 'character' || t0 === 'char' || t0 === 'nchar' || t0 === 'bit') && t1 === 'varying')
+    return true;
+  if (t0 === 'national' && (t1 === 'character' || t1 === 'char')) return true;
+  if (
+    (t0 === 'time' || t0 === 'timestamp') &&
+    (t1 === 'with' || t1 === 'without') &&
+    t2 === 'time' &&
+    t3 === 'zone'
+  )
+    return true;
+  if (t0 === 'interval' && INTERVAL_FIELDS.has(t1)) return true;
+  if (t0 === 'setof') return true;
+  return false;
+};
+
+const formatPgTypeTokens = (ts: readonly Token[]): string => {
+  let out = '';
+  for (let i = 0; i < ts.length; i++) {
+    const cur = ts[i]!;
+    const prev = ts[i - 1];
+    const piece = cur.kind === 'qident' ? (cur.text === 'char' ? '"char"' : ident(cur.text)) : cur.text;
+    if (prev) {
+      const noSpaceBefore =
+        cur.kind === 'other' &&
+        (cur.text === '.' ||
+          cur.text === '(' ||
+          cur.text === ')' ||
+          cur.text === '[' ||
+          cur.text === ']' ||
+          cur.text === ',');
+      const noSpaceAfter =
+        prev.kind === 'other' && (prev.text === '.' || prev.text === '(' || prev.text === '[');
+      const adjacentOther =
+        prev.kind === 'other' && cur.kind === 'other' && prev.text !== ')' && prev.text !== ',';
+      if (!noSpaceBefore && !noSpaceAfter && !adjacentOther) out += ' ';
+    }
+    out += piece;
+  }
+  return out;
+};
+
+const normalizeRoutineArgType = (rawTokens: readonly Token[]): string => {
+  // 折叠尾部 SQL 标准 `ARRAY` / `ARRAY[n]` 为 `[]`
+  let ts = rawTokens;
+  let arraySuffix = '';
+  while (ts.length >= 2) {
+    // 尾部 `ARRAY[digits]`
+    if (ts.at(-1)?.kind === 'other' && ts.at(-1)!.text === ']') {
+      let open = ts.length - 2;
+      while (open >= 0 && !(ts[open]!.kind === 'other' && ts[open]!.text === '[')) open--;
+      if (open > 0 && ts[open - 1]!.kind === 'ident' && ts[open - 1]!.text === 'array') {
+        ts = ts.slice(0, open - 1);
+        arraySuffix = '[]';
+        continue;
+      }
+    }
+    if (ts.at(-1)!.kind === 'ident' && ts.at(-1)!.text === 'array') {
+      ts = ts.slice(0, -1);
+      arraySuffix = '[]';
+      continue;
+    }
+    break;
+  }
+  const formatted = formatPgTypeTokens(ts) + arraySuffix;
+  let norm = normalizeType(formatted);
+  // PG pg_proc.proargtypes 不保留纯数字类型修饰符（如 varchar(20) / numeric(10,2) / character(1) / bit(1) / timestamp(6)）
+  norm = norm.replace(/\(\d+(?:,\d+)*\)/g, '');
+  // PG 数组类型 OID 不区分维度（integer[][] 与 integer[] 为同一 OID）
+  norm = norm.replace(/(?:\[\]){2,}$/, '[]');
+  if (norm === 'bpchar' || norm === 'bpchar[]') norm = norm.replace('bpchar', 'character');
+  if (norm.startsWith('national character varying'))
+    norm = norm.replace('national character varying', 'character varying');
+  else if (norm.startsWith('national char varying'))
+    norm = norm.replace('national char varying', 'character varying');
+  else if (norm.startsWith('national character')) norm = norm.replace('national character', 'character');
+  else if (norm.startsWith('national char')) norm = norm.replace('national char', 'character');
+  else if (norm.startsWith('nchar varying')) norm = norm.replace('nchar varying', 'character varying');
+  else if (norm === 'nchar' || norm === 'nchar[]') norm = norm.replace('nchar', 'character');
+  return norm;
+};
+
+/**
+ * 计算 PG 函数 / 存储过程 / 聚合的规范类型身份签名（对应 pg_proc 唯一键 `(proname, proargtypes)`）：
+ * 忽略参数名、参数默认值、OUT 参数及 IN / INOUT / VARIADIC 模式关键字，保留输入参数类型顺序。
+ */
+export const canonicalPgRoutineName = (name: string): string => {
+  const split = splitRoutineName(name);
+  if (!split) return name;
+  const [prefix, argsWithParens] = split;
+  const inner = argsWithParens.slice(1, -1).trim();
+  if (!inner || inner === '*') return `${prefix}()`;
+  const toks = tokenize(inner).filter((t) => !isTrivia(t));
+  if (toks.length === 0) return `${prefix}()`;
+
+  // 按顶层逗号切分参数
+  const params: Token[][] = [];
+  let cur: Token[] = [];
+  let paren = 0;
+  let bracket = 0;
+  for (const t of toks) {
+    if (t.kind === 'other' && t.text === '(') paren++;
+    else if (t.kind === 'other' && t.text === ')') paren = Math.max(0, paren - 1);
+    else if (t.kind === 'other' && t.text === '[') bracket++;
+    else if (t.kind === 'other' && t.text === ']') bracket = Math.max(0, bracket - 1);
+    else if (t.kind === 'other' && t.text === ',' && paren === 0 && bracket === 0) {
+      params.push(cur);
+      cur = [];
+      continue;
+    }
+    cur.push(t);
+  }
+  if (cur.length > 0) params.push(cur);
+
+  const argTypes: string[] = [];
+  for (const rawParam of params) {
+    // 截断 DEFAULT / = 默认值子句
+    let end = rawParam.length;
+    let p = 0;
+    let b = 0;
+    for (let i = 0; i < rawParam.length; i++) {
+      const t = rawParam[i]!;
+      if (t.kind === 'other' && t.text === '(') p++;
+      else if (t.kind === 'other' && t.text === ')') p = Math.max(0, p - 1);
+      else if (t.kind === 'other' && t.text === '[') b++;
+      else if (t.kind === 'other' && t.text === ']') b = Math.max(0, b - 1);
+      else if (
+        p === 0 &&
+        b === 0 &&
+        ((t.kind === 'ident' && t.text === 'default') || (t.kind === 'other' && t.text === '='))
+      ) {
+        end = i;
+        break;
+      }
+    }
+    let ts = rawParam.slice(0, end);
+    if (ts.length === 0) continue;
+
+    let strippedName = false;
+    // 1) 前置参数模式：IN / OUT / INOUT / IN OUT / VARIADIC
+    if (ts[0]!.kind === 'ident' && ROUTINE_ARG_MODES.has(ts[0]!.text)) {
+      if (ts[0]!.text === 'out') continue;
+      if (ts[0]!.text === 'in' && ts[1]?.kind === 'ident' && ts[1].text === 'out') {
+        ts = ts.slice(2);
+      } else {
+        ts = ts.slice(1);
+      }
+    } else if (
+      ts.length >= 3 &&
+      (ts[0]!.kind === 'ident' || ts[0]!.kind === 'qident') &&
+      ts[1]!.kind === 'ident' &&
+      ROUTINE_ARG_MODES.has(ts[1]!.text)
+    ) {
+      // 2) `argname argmode argtype` 写法
+      if (ts[1]!.text === 'out') continue;
+      if (ts[1]!.text === 'in' && ts[2]?.kind === 'ident' && ts[2].text === 'out') {
+        ts = ts.slice(3);
+      } else {
+        ts = ts.slice(2);
+      }
+      strippedName = true;
+    }
+
+    if (ts.length === 0) continue;
+    // 3) 剥离可选的单个参数名 token（不误伤限定类型 schema.type、带修饰符类型、数组与多词内置 SQL 类型）
+    if (!strippedName && ts.length >= 2 && (ts[0]!.kind === 'ident' || ts[0]!.kind === 'qident')) {
+      const next = ts[1]!;
+      const isTypeContinuation =
+        (next.kind === 'other' && (next.text === '.' || next.text === '(' || next.text === '[')) ||
+        (next.kind === 'ident' && next.text === 'array') ||
+        startsMultiWordPgType(ts);
+      if (!isTypeContinuation) {
+        ts = ts.slice(1);
+      }
+    }
+    if (ts.length === 0) continue;
+    argTypes.push(normalizeRoutineArgType(ts));
+  }
+
+  return `${prefix}(${argTypes.join(', ')})`;
 };

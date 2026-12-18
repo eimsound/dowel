@@ -26,12 +26,14 @@ import {
   type Schema,
 } from '../src/index.ts';
 import {
+  canonicalPgRoutineName,
   columnRefs,
   qualifiedRefs,
   type QualifiedRemap,
   remapQualifiedInExpr,
   renameInExpr,
   renameQualifiedInExpr,
+  splitRoutineName,
   tokenize,
 } from '../src/pg/expr.ts';
 
@@ -690,5 +692,56 @@ describe('PG 表达式词法分析：`OPERATOR(schema.op)` 限定运算符', () 
     expect(s).toContain(
       `CREATE INDEX items_name_idx ON public.items USING btree (name) WHERE name OPERATOR(ext . <->) 'xyz'::text`,
     );
+  });
+});
+
+describe('PG 例程规范身份签名 canonicalPgRoutineName（#191）', () => {
+  test('剥离参数名、默认值与 OUT 参数，保留输入参数类型顺序与重载区分度', () => {
+    expect(canonicalPgRoutineName('f(a integer)')).toBe('f(integer)');
+    expect(canonicalPgRoutineName('f(b integer)')).toBe('f(integer)');
+    expect(canonicalPgRoutineName('f(integer)')).toBe('f(integer)');
+    expect(canonicalPgRoutineName("f(a integer DEFAULT 5, b text = 'x, y)')")).toBe('f(integer, text)');
+    expect(canonicalPgRoutineName('f(IN a int, INOUT b text, OUT c boolean, VARIADIC d int[])')).toBe(
+      'f(integer, text, integer[])',
+    );
+    expect(canonicalPgRoutineName('p(IN a integer, OUT b text, INOUT c numeric)')).toBe(
+      'p(integer, numeric)',
+    );
+    expect(canonicalPgRoutineName('f(a IN integer, b OUT text, c INOUT numeric)')).toBe(
+      'f(integer, numeric)',
+    );
+    expect(canonicalPgRoutineName('f(OUT a integer, OUT b text)')).toBe('f()');
+    expect(canonicalPgRoutineName('f()')).toBe('f()');
+    expect(canonicalPgRoutineName('my_agg(*)')).toBe('my_agg()');
+    // 重载函数保持独立签名
+    expect(
+      new Set([
+        canonicalPgRoutineName('f(a integer)'),
+        canonicalPgRoutineName('f(a text)'),
+        canonicalPgRoutineName('f(a integer, b text)'),
+      ]).size,
+    ).toBe(3);
+  });
+
+  test('正确区分多词 SQL 类型、带引号参数名/类型名、类型别名、数组与修饰符', () => {
+    expect(
+      canonicalPgRoutineName(
+        'f(double precision, timestamp with time zone, character varying, public.mood[])',
+      ),
+    ).toBe('f(double precision, timestamp with time zone, character varying, public.mood[])');
+    expect(
+      canonicalPgRoutineName('f("select" double precision, "My Param" timestamp with time zone[])'),
+    ).toBe('f(double precision, timestamp with time zone[])');
+    expect(
+      canonicalPgRoutineName('f(time integer, double bigint, character text, bit boolean, interval text)'),
+    ).toBe('f(integer, bigint, text, boolean, text)');
+    expect(
+      canonicalPgRoutineName('f(a int, b varchar(20), c timestamptz, d char(5), e int[][], f text ARRAY)'),
+    ).toBe('f(integer, character varying, timestamp with time zone, character, integer[], text[])');
+    expect(canonicalPgRoutineName('f("My Schema"."My Type"[], a "My Schema"."Other")')).toBe(
+      'f("My Schema"."My Type"[], "My Schema"."Other")',
+    );
+    expect(splitRoutineName('my(fn)(a integer, b text)')).toEqual(['my(fn)', '(a integer, b text)']);
+    expect(canonicalPgRoutineName('my(fn)(a integer, b text)')).toBe('my(fn)(integer, text)');
   });
 });

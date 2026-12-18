@@ -18,7 +18,9 @@ import {
   plan,
   renameColumn,
   renameEnum,
+  renameSchema,
   renameTable,
+  type Schema,
   setNotNull,
 } from '@dowel/core';
 import {
@@ -367,17 +369,16 @@ describe.skipIf(!PG_URL)('PG 枚举换绑定时重建依赖对象（#160）', ()
     expect(r.downDiff).toEqual([]);
   });
 
-  test('只是改名（表达式跟着改写）：不重建任何对象，闭环验证通过', async () => {
+  test('只是改名（表达式跟着改写）：不重建任何对象（含视图），闭环验证通过', async () => {
     const db = conn();
     const m1 = await load(db);
     const m2 = structuredClone(m1);
     renameEnum(m2, enumId(m1, 'mood'), 'feeling');
-    // 视图 DDL 由规范化读回，这里手工写成改名后的样子
-    view(m2).ddl = view(m2).ddl.map((x) => x.replaceAll('public.mood', 'public.feeling'));
     const r = await verify(db, m1, m2);
     expect(r.upDiff).toEqual([]);
     expect(r.downDiff).toEqual([]);
-    expect(r.up.filter((s) => !/^(ALTER TYPE|DROP VIEW|CREATE VIEW)/.test(s.sql))).toEqual([]);
+    expect(r.up.every((s) => s.sql.startsWith('ALTER TYPE'))).toBe(true);
+    expect(r.down.every((s) => s.sql.startsWith('ALTER TYPE'))).toBe(true);
   });
 
   test('删掉枚举再建同名枚举（只被表达式引用）：迁移成功执行，依赖对象绑定到新类型，回滚复原', async () => {
@@ -581,5 +582,224 @@ describe.skipIf(!PG_URL)('PG 枚举换绑定时重建依赖对象（#160）', ()
     const upSqls = r.up.map((s) => s.sql);
     expect(upSqls.indexOf('DROP DOMAIN public.d2')).toBeGreaterThanOrEqual(0);
     expect(upSqls.indexOf('DROP DOMAIN public.d2')).toBeLessThan(upSqls.indexOf('DROP DOMAIN public.d1'));
+  });
+
+  test('#183：视图同时引用两个对调/三方轮换枚举及双 schema 对调：直接换绑定重建视图且闭环通过；renameEnum/renameSchema 跟随不重建', async () => {
+    const db = conn();
+    // 1) 视图同时引用 public.mood 与 public.tone
+    const m1 = await loadDdl(
+      db,
+      `CREATE TYPE mood AS ENUM ('ok', 'sad');
+       CREATE TYPE tone AS ENUM ('ok', 'sad', 'meh');
+       CREATE VIEW v AS SELECT 'ok'::mood AS x, 'ok'::tone AS y`,
+    );
+    const e1 = enumId(m1, 'mood');
+    const e2 = enumId(m1, 'tone');
+
+    // 1a) 直接对调枚举名（v.deps 集合仍是 ['e1','e2']，v.ddl 文本不变）：必须重建视图，使 x 绑到新 mood（3 值）、y 绑到新 tone（2 值）
+    const directSwap = structuredClone(m1);
+    (directSwap.objects[e1] as Enum).name = 'tone';
+    (directSwap.objects[e2] as Enum).name = 'mood';
+    const rSwap = await verify(db, m1, directSwap);
+    expect(rSwap.upDiff).toEqual([]);
+    expect(rSwap.downDiff).toEqual([]);
+    expect(rSwap.up.some((s) => s.sql === 'DROP VIEW public.v')).toBe(true);
+    await build(db, m1);
+    await runSteps(db, plan(m1, directSwap));
+    const colsAfterSwap = await db.query<{ col: string; typ: string; labels: string }>(`
+      SELECT a.attname AS col, t.typname AS typ,
+             (SELECT string_agg(enumlabel, ',' ORDER BY enumsortorder) FROM pg_enum WHERE enumtypid = t.oid) AS labels
+        FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_type t ON t.oid = a.atttypid
+       WHERE c.relname = 'v' AND a.attnum > 0 ORDER BY a.attnum`);
+    expect(colsAfterSwap).toEqual([
+      { col: 'x', typ: 'mood', labels: 'ok,sad,meh' },
+      { col: 'y', typ: 'tone', labels: 'ok,sad' },
+    ]);
+
+    // 1b) 3 步 renameEnum 对调（视图跟随原 OID）：不重建视图，仅发 ALTER TYPE，闭环通过
+    const followSwap = structuredClone(m1);
+    renameEnum(followSwap, e1, 'tmp_e');
+    renameEnum(followSwap, e2, 'mood');
+    renameEnum(followSwap, e1, 'tone');
+    const rFollow = await verify(db, m1, followSwap);
+    expect(rFollow.upDiff).toEqual([]);
+    expect(rFollow.downDiff).toEqual([]);
+    expect(rFollow.up.every((s) => s.sql.startsWith('ALTER TYPE'))).toBe(true);
+    expect(rFollow.down.every((s) => s.sql.startsWith('ALTER TYPE'))).toBe(true);
+
+    // 2) 三方轮换枚举
+    const m3 = await loadDdl(
+      db,
+      `CREATE TYPE mood AS ENUM ('ok', 'sad');
+       CREATE TYPE tone AS ENUM ('ok', 'sad', 'meh');
+       CREATE TYPE hue AS ENUM ('ok', 'warm');
+       CREATE VIEW v AS SELECT 'ok'::mood AS x, 'ok'::tone AS y, 'ok'::hue AS z`,
+    );
+    const [r1, r2, r3] = [enumId(m3, 'mood'), enumId(m3, 'tone'), enumId(m3, 'hue')];
+    const directRot = structuredClone(m3);
+    (directRot.objects[r1] as Enum).name = 'tone';
+    (directRot.objects[r2] as Enum).name = 'hue';
+    (directRot.objects[r3] as Enum).name = 'mood';
+    const rRot = await verify(db, m3, directRot);
+    expect(rRot.upDiff).toEqual([]);
+    expect(rRot.downDiff).toEqual([]);
+
+    // 3) 双 schema 对调（视图在 public 下引用 a.mood 与 b.mood，并含表别名 a.id）
+    await resetShadow(db);
+    await db.exec(`
+      CREATE SCHEMA public;
+      CREATE SCHEMA a;
+      CREATE SCHEMA b;
+      CREATE TYPE a.mood AS ENUM ('ok', 'sad');
+      CREATE TYPE b.mood AS ENUM ('ok', 'sad', 'meh');
+      CREATE TABLE public.users (id int);
+      CREATE VIEW public.v AS SELECT a.id, 'ok'::a.mood AS x, 'ok'::b.mood AS y FROM public.users a;
+    `);
+    const sm1 = importSnapshot(await readSnapshot(db));
+    const schId = (m: Model, name: string) =>
+      Object.values(m.objects).find((o): o is Schema => o.kind === 'schema' && o.name === name)!.id;
+    const sa = schId(sm1, 'a');
+    const sb = schId(sm1, 'b');
+
+    const smDirect = structuredClone(sm1);
+    (smDirect.objects[sa] as Schema).name = 'b';
+    (smDirect.objects[sb] as Schema).name = 'a';
+    const rSmDirect = await verify(db, sm1, smDirect);
+    expect(rSmDirect.upDiff).toEqual([]);
+    expect(rSmDirect.downDiff).toEqual([]);
+
+    const smFollow = structuredClone(sm1);
+    renameSchema(smFollow, sa, 'tmp_s');
+    renameSchema(smFollow, sb, 'a');
+    renameSchema(smFollow, sa, 'b');
+    const rSmFollow = await verify(db, sm1, smFollow);
+    expect(rSmFollow.upDiff).toEqual([]);
+    expect(rSmFollow.downDiff).toEqual([]);
+    expect(rSmFollow.up.every((s) => s.sql.startsWith('ALTER SCHEMA'))).toBe(true);
+    expect(rSmFollow.down.every((s) => s.sql.startsWith('ALTER SCHEMA'))).toBe(true);
+  });
+
+  test('#185（Option A）：未改动早期不透明对象依赖被修改/重建早期对象时在规划期抛 PlanError，两步迁移闭环通过', async () => {
+    const db = conn();
+    const m1 = await loadDdl(
+      db,
+      `CREATE DOMAIN d1 AS int;
+       CREATE DOMAIN d2 AS d1;
+       CREATE FUNCTION f(x d1) RETURNS int LANGUAGE sql IMMUTABLE AS 'select x::int';
+       CREATE FUNCTION fn_base(a int) RETURNS int LANGUAGE sql IMMUTABLE AS 'select a';
+       CREATE FUNCTION fn_caller() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT public.fn_base(1); END`,
+    );
+    // 1) 修改 d1 但 d2 与 f 未改动 → up 与 down 均在规划期抛 PlanError
+    const m2Domain = reconcileIds(
+      m1,
+      await loadDdl(
+        db,
+        `CREATE DOMAIN d1 AS int CHECK (VALUE > 0);
+         CREATE DOMAIN d2 AS d1;
+         CREATE FUNCTION f(x d1) RETURNS int LANGUAGE sql IMMUTABLE AS 'select x::int';
+         CREATE FUNCTION fn_base(a int) RETURNS int LANGUAGE sql IMMUTABLE AS 'select a';
+         CREATE FUNCTION fn_caller() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT public.fn_base(1); END`,
+      ),
+    );
+    expect(() => plan(m1, m2Domain)).toThrow(PlanError);
+    expect(() => plan(m2Domain, m1)).toThrow(PlanError);
+
+    // 2) 修改 fn_base 参数名（触发先删后建）但 BEGIN ATOMIC 的 fn_caller 未改动 → up 与 down 均在规划期抛 PlanError
+    const m2Fn = reconcileIds(
+      m1,
+      await loadDdl(
+        db,
+        `CREATE DOMAIN d1 AS int;
+         CREATE DOMAIN d2 AS d1;
+         CREATE FUNCTION f(x d1) RETURNS int LANGUAGE sql IMMUTABLE AS 'select x::int';
+         CREATE FUNCTION fn_base(b int) RETURNS int LANGUAGE sql IMMUTABLE AS 'select b';
+         CREATE FUNCTION fn_caller() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT public.fn_base(1); END`,
+      ),
+    );
+    expect(() => plan(m1, m2Fn)).toThrow(PlanError);
+    expect(() => plan(m2Fn, m1)).toThrow(PlanError);
+
+    // 3) 按提示分两步迁移（先删依赖对象 → 改 d1 → 再重建依赖对象）闭环验证通过
+    const mStep1 = reconcileIds(
+      m1,
+      await loadDdl(
+        db,
+        `CREATE DOMAIN d1 AS int;
+         CREATE FUNCTION fn_base(a int) RETURNS int LANGUAGE sql IMMUTABLE AS 'select a';
+         CREATE FUNCTION fn_caller() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT public.fn_base(1); END`,
+      ),
+    );
+    const mStep2 = reconcileIds(
+      mStep1,
+      await loadDdl(
+        db,
+        `CREATE DOMAIN d1 AS int CHECK (VALUE > 0);
+         CREATE FUNCTION fn_base(a int) RETURNS int LANGUAGE sql IMMUTABLE AS 'select a';
+         CREATE FUNCTION fn_caller() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT public.fn_base(1); END`,
+      ),
+    );
+    const mStep3 = reconcileIds(mStep2, m2Domain);
+    for (const [a, b] of [
+      [m1, mStep1],
+      [mStep1, mStep2],
+      [mStep2, mStep3],
+    ] as const) {
+      const r = await verify(db, a, b);
+      expect(r.upDiff).toEqual([]);
+      expect(r.downDiff).toEqual([]);
+    }
+  });
+
+  test('#191：函数与存储过程仅改参数名（含 reconcileIds 同 ID、未对齐不同 ID、重载与 IN/OUT/INOUT/VARIADIC/DEFAULT）闭环通过', async () => {
+    const db = conn();
+    const ddl1 = `
+      CREATE FUNCTION f(a int) RETURNS int LANGUAGE sql IMMUTABLE AS 'select a';
+      CREATE FUNCTION f(a text) RETURNS text LANGUAGE sql IMMUTABLE AS 'select a';
+      CREATE FUNCTION f(a int, b text DEFAULT 'x') RETURNS text LANGUAGE sql IMMUTABLE AS 'select b || a::text';
+      CREATE FUNCTION g(IN a int, OUT b text, VARIADIC c int[] DEFAULT ARRAY[1]) RETURNS text LANGUAGE sql AS $$select coalesce(c[1]::text, '')$$;
+      CREATE PROCEDURE p(IN a int, OUT b text, INOUT c numeric) LANGUAGE plpgsql AS $$BEGIN b := 'ok'; c := c + a; END$$;
+      CREATE PROCEDURE p_simple(IN a int DEFAULT 1) LANGUAGE sql AS 'select 1'
+    `;
+    const ddl2 = `
+      CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'select x';
+      CREATE FUNCTION f(a text) RETURNS text LANGUAGE sql IMMUTABLE AS 'select a';
+      CREATE FUNCTION f(n int, s text DEFAULT 'x') RETURNS text LANGUAGE sql IMMUTABLE AS 'select s || n::text';
+      CREATE FUNCTION g(IN k int, OUT msg text, VARIADIC vals int[] DEFAULT ARRAY[1]) RETURNS text LANGUAGE sql AS $$select coalesce(vals[1]::text, '')$$;
+      CREATE PROCEDURE p(IN x int, OUT y text, INOUT z numeric) LANGUAGE plpgsql AS $$BEGIN y := 'ok'; z := z + x; END$$;
+      CREATE PROCEDURE p_simple(IN b int DEFAULT 1) LANGUAGE sql AS 'select 1'
+    `;
+    const m1 = await loadDdl(db, ddl1);
+    const rawM2 = await loadDdl(db, ddl2);
+    const m2 = reconcileIds(m1, rawM2);
+
+    // 1) reconcileIds 保持所有 6 个例程 ID 不变，且三个重载 f(...) 各自独立不混并
+    const routineIds = (m: Model) =>
+      Object.values(m.objects)
+        .filter((o): o is Opaque => o.kind === 'opaque')
+        .map((o) => [o.name, o.id] as const)
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    expect(routineIds(m2)).toEqual(routineIds(m1));
+    expect(routineIds(m1).map(([name]) => name)).toEqual([
+      'f(integer)',
+      'f(integer, text)',
+      'f(text)',
+      'g(integer, integer[])',
+      'p(integer, numeric)',
+      'p_simple(integer)',
+    ]);
+
+    // 2) 同 ID（经 reconcileIds）：up / down 闭环通过，未改动的 f(text) 不出现在迁移步骤里
+    const rSameId = await verify(db, m1, m2);
+    expect(rSameId.upDiff).toEqual([]);
+    expect(rSameId.downDiff).toEqual([]);
+    expect(rSameId.up.some((s) => s.sql.includes('f(a text)'))).toBe(false);
+
+    // 3) 不同 ID（未走 reconcileIds，保留 rawM2 独立例程 ID，仅对齐 schema ID）：P8b 仍先删后建且 P14 不误删新例程
+    const pub1 = Object.values(m1.objects).find((o) => o.kind === 'schema' && o.name === 'public')!.id;
+    const pub2 = Object.values(rawM2.objects).find((o) => o.kind === 'schema' && o.name === 'public')!.id;
+    const m2DiffIds = JSON.parse(JSON.stringify(rawM2).replaceAll(pub2, pub1)) as Model;
+    const rDiffId = await verify(db, m1, m2DiffIds);
+    expect(rDiffId.upDiff).toEqual([]);
+    expect(rDiffId.downDiff).toEqual([]);
   });
 });

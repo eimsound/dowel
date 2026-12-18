@@ -46,7 +46,14 @@ import {
 } from './model.ts';
 import { effectiveNotNull, setMssqlInferredNotNull, stripMssqlInferredNotNull } from './mssql/nullability.ts';
 import { MYSQL_SAFE_IDENT_RE } from './mysql/naming.ts';
-import { exprReferences, renameInExpr, renameQualifiedInExpr, type Token, tokenize } from './pg/expr.ts';
+import {
+  exprReferences,
+  renameInExpr,
+  renameQualifiedInExpr,
+  splitRoutineName,
+  type Token,
+  tokenize,
+} from './pg/expr.ts';
 import {
   derivedUuid,
   parsePartitionBound,
@@ -107,6 +114,18 @@ export const rewriteExprs = (m: Model, f: (expr: string) => string) => {
   for (const o of all(m, 'column')) {
     if (o.generated) o.generated.expr = f(o.generated.expr);
     if (o.default && 'expr' in o.default) o.default.expr = f(o.default.expr);
+  }
+};
+
+/** 仅同步改写不透明对象里的限定枚举类型引用（供 renameEnum / renameSchema 跟随 OID 语义，不误改表别名等其他限定名） */
+const rewriteOpaqueEnumRefs = (m: Model, f: (sql: string) => string) => {
+  for (const o of all(m, 'opaque')) {
+    o.ddl = o.ddl.map(f);
+    o.drop = f(o.drop);
+    if (o.objType === 'function' || o.objType === 'procedure' || o.objType === 'aggregate') {
+      const split = splitRoutineName(o.name);
+      if (split) o.name = split[0] + f(split[1]);
+    }
   }
 };
 
@@ -181,6 +200,18 @@ export const renameSchema = (m: Model, id: string, name: string) => {
   s.name = name;
   const d = getDialect(m.dialect);
   rewriteExprs(m, (e) => d.renameQualifiedInExpr(e, old, null, { schema: name, name: null }));
+  if (old !== name && d.capabilities.enums) {
+    const enums = childrenOf(m, id, 'enum');
+    if (enums.length > 0) {
+      rewriteOpaqueEnumRefs(m, (sql) => {
+        let out = sql;
+        for (const e of enums) {
+          out = d.renameQualifiedInExpr(out, old, e.name, { schema: name, name: e.name });
+        }
+        return out;
+      });
+    }
+  }
 };
 
 export const dropSchema = (m: Model, id: string) => {
@@ -221,7 +252,9 @@ export const renameEnum = (m: Model, id: string, name: string) => {
   const old = e.name;
   e.name = name;
   const d = getDialect(m.dialect);
-  rewriteExprs(m, (x) => d.renameQualifiedInExpr(x, schema, old, { schema, name }));
+  const rewrite = (x: string) => d.renameQualifiedInExpr(x, schema, old, { schema, name });
+  rewriteExprs(m, rewrite);
+  if (old !== name) rewriteOpaqueEnumRefs(m, rewrite);
 };
 
 /** 在第 index 个位置插入新值（PG 只支持新增，不支持删除或重排） */

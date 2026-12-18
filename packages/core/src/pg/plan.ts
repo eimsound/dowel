@@ -41,7 +41,16 @@ import {
 } from '../model.ts';
 import { PlanError, type Step } from '../plan-types.ts';
 import { checkPgCompatibility, LATEST_PG_MAJOR, pgCapabilities, type PlanOptions } from './capabilities.ts';
-import { isTrivia, qualifiedRefs, remapQualifiedInExpr, type Token, tokenize } from './expr.ts';
+import {
+  canonicalPgRoutineName,
+  isTrivia,
+  type QualifiedRemap,
+  qualifiedRefs,
+  remapQualifiedInExpr,
+  splitRoutineName,
+  type Token,
+  tokenize,
+} from './expr.ts';
 import { chooseName, joinNames } from './naming.ts';
 import { derivedUuid, partitionKeyColumns } from './partition.ts';
 import { ident, literal, qualified } from './quote.ts';
@@ -463,7 +472,11 @@ const aggregateStype = (ddl: string): string => {
   return m ? m[1]!.trim().toLowerCase() : '';
 };
 
+const isRoutineOpaque = (o: Pick<Opaque, 'objType'>): boolean =>
+  o.objType === 'function' || o.objType === 'procedure' || o.objType === 'aggregate';
+
 const earlyNeedsDropBeforeCreate = (w: Opaque, o: Opaque): boolean => {
+  if (w.objType !== o.objType) return true;
   if (o.objType === 'domain' || o.objType === 'type') return true;
   if (w.drop !== o.drop) return true;
   if (o.objType === 'function' || o.objType === 'procedure') {
@@ -608,6 +621,7 @@ const planWithIndexes = (
     .map((o) => [was(o).name, o.name] as const);
   const exprSchemaMap = new Map<string, string>(schemaRenames);
   const exprTypeMap = new Map<string, Map<string, { schema: string; name: string }>>();
+  const curEnumRenameTypeMap = new Map<string, Map<string, { schema: string; name: string }>>();
   for (const e of fromIdx.allRef('enum')) {
     const fromSchema = get(from, e.parent, 'schema').name;
     const now = to.objects[e.id];
@@ -615,6 +629,9 @@ const planWithIndexes = (
     if (now?.kind === 'enum' && !enumRebuild.has(e.id)) {
       target = { schema: get(to, now.parent, 'schema').name, name: now.name };
       if (target.schema === fromSchema && target.name === e.name) continue;
+      let rm = curEnumRenameTypeMap.get(fromSchema);
+      if (!rm) curEnumRenameTypeMap.set(fromSchema, (rm = new Map()));
+      rm.set(e.name, target);
     } else {
       target = { schema: fromSchema, name: `__dowel_rebound_${e.id}__` };
     }
@@ -622,7 +639,24 @@ const planWithIndexes = (
     if (!m) exprTypeMap.set(fromSchema, (m = new Map()));
     m.set(e.name, target);
   }
-  const exprRemap = { schemas: exprSchemaMap, types: exprTypeMap };
+  const exprRemap: QualifiedRemap = { schemas: exprSchemaMap, types: exprTypeMap };
+  /** 仅映射枚举类型名（不按 schema 盲改表别名等其他限定名）：供不透明对象检测换绑定与同步 P6 改名后状态 */
+  const opaqueEnumRemap: QualifiedRemap = { schemas: new Map(), types: exprTypeMap };
+  const curOpaqueEnumRemap: QualifiedRemap = { schemas: new Map(), types: curEnumRenameTypeMap };
+  const remapOpaque = (o: Opaque, remap: QualifiedRemap): Opaque => {
+    if (remap.types.size === 0) return o;
+    const ddl = o.ddl.map((s) => remapQualifiedInExpr(s, remap));
+    const drop = remapQualifiedInExpr(o.drop, remap);
+    let name = o.name;
+    if (isRoutineOpaque(o)) {
+      const split = splitRoutineName(o.name);
+      if (split) name = split[0] + remapQualifiedInExpr(split[1], remap);
+    }
+    if (name === o.name && drop === o.drop && sameStrArr(ddl, o.ddl)) return o;
+    return { ...o, name, ddl, drop };
+  };
+  const migratedOpaque = (w: Opaque): Opaque => remapOpaque(w, opaqueEnumRemap);
+  const postP6Opaque = (w: Opaque): Opaque => remapOpaque(w, curOpaqueEnumRemap);
   /** 旧模型里的表达式引用了哪些在本次迁移中改名、被删除或重建的枚举（旧的显示名，用于报错） */
   const remappedEnumsIn = (expr: string | null | undefined): string[] => {
     if (!expr || exprTypeMap.size === 0) return [];
@@ -925,7 +959,7 @@ const planWithIndexes = (
       if (!sameColType(o, w)) typeChanged.add(o.id);
       if (o.name !== w.name) renamedColIds.add(o.id);
     } else if (o.kind === 'opaque') {
-      if (!sameDef(o, was(o))) opaqueChanged.add(o.id);
+      if (!sameDef(o, migratedOpaque(was(o)))) opaqueChanged.add(o.id);
     }
   }
   for (const [toColId, rc] of detachToRootCol) {
@@ -1218,6 +1252,87 @@ const planWithIndexes = (
         `${kindLabel} ${w.name} 依赖的枚举 ${names} 在本次迁移中被删除或要重建（删值 / 重排值），暂不支持自动重建依赖它的${kindLabel}；` +
           '请先在一个版本里删掉该对象（或改为不依赖这个枚举），再在后续版本里重建枚举或该对象',
       );
+    }
+  }
+  // ───── 早期不透明对象 P8b / P14 规划预分析（含 #191 例程签名对齐与 #185 依赖守门） ─────
+  const earlyCreates = all(to, 'opaque').filter(
+    (o) => !isLate(o) && (!inFrom(o.id) || opaqueChanged.has(o.id)),
+  );
+  const removedEarlyRoutinesBySig = new Map<string, Opaque>();
+  for (const w of fromIdx.allRef('opaque')) {
+    if (isLate(w) || !isRemoved(w.id) || !isRoutineOpaque(w)) continue;
+    const post = postP6Opaque(w);
+    removedEarlyRoutinesBySig.set(`${w.parent}\u0000${canonicalPgRoutineName(post.name)}`, w);
+  }
+  const earlyRedefDrops: Opaque[] = [];
+  const earlyRedefDropIds = new Set<string>();
+  const earlyReplacedInPlace = new Set<string>();
+  const earlyReplacedBy = new Map<string, Opaque>();
+  const addEarlyRedefDrop = (w: Opaque) => {
+    if (earlyRedefDropIds.has(w.id)) return;
+    earlyRedefDropIds.add(w.id);
+    earlyRedefDrops.push(w);
+  };
+  for (const o of earlyCreates) {
+    if (inFrom(o.id)) {
+      const w = was(o);
+      if (earlyNeedsDropBeforeCreate(postP6Opaque(w), o)) addEarlyRedefDrop(w);
+      continue;
+    }
+    if (!isRoutineOpaque(o)) continue;
+    const sigKey = `${o.parent}\u0000${canonicalPgRoutineName(o.name)}`;
+    const matched = removedEarlyRoutinesBySig.get(sigKey);
+    if (!matched) continue;
+    earlyReplacedBy.set(matched.id, o);
+    const post = postP6Opaque(matched);
+    const commentDropped = post.ddl.length > 1 && o.ddl.length < post.ddl.length;
+    if (commentDropped || earlyNeedsDropBeforeCreate(post, o)) {
+      addEarlyRedefDrop(matched);
+    } else {
+      earlyReplacedInPlace.add(matched.id);
+    }
+  }
+  const p14EarlyDropIds = new Set<string>();
+  for (const w of fromIdx.allRef('opaque')) {
+    if (!isLate(w) && isRemoved(w.id) && !earlyRedefDropIds.has(w.id) && !earlyReplacedInPlace.has(w.id)) {
+      p14EarlyDropIds.add(w.id);
+    }
+  }
+  // #185（Option A 保守分步迁移）：任一早期不透明对象依赖了本次在 P8b / P14 要删除或先删后建的另一早期不透明对象，
+  // 且自身不会被同步安全拆解时，规划期直接抛 PlanError 引导分两步迁移，避免 PG 执行期报 cannot drop ... because ... depends on it。
+  if (earlyRedefDropIds.size > 0 || p14EarlyDropIds.size > 0) {
+    for (const w of fromIdx.allRef('opaque')) {
+      if (isLate(w)) continue;
+      const blocked: string[] = [];
+      for (const d of w.deps) {
+        const dep = from.objects[d];
+        if (dep?.kind !== 'opaque' || isLate(dep)) continue;
+        if (earlyRedefDropIds.has(d)) {
+          if (!earlyRedefDropIds.has(w.id)) blocked.push(d);
+        } else if (p14EarlyDropIds.has(d)) {
+          if (p14EarlyDropIds.has(w.id)) continue;
+          const nextObj = inTo(w.id) ? (to.objects[w.id] as Opaque) : earlyReplacedBy.get(w.id);
+          const updatedInP8b =
+            earlyRedefDropIds.has(w.id) ||
+            earlyReplacedInPlace.has(w.id) ||
+            (nextObj !== undefined && opaqueChanged.has(w.id) && !isLate(nextObj));
+          const stillDependsInTo = nextObj !== undefined && nextObj.deps.includes(d);
+          if (!updatedInP8b || stillDependsInTo) blocked.push(d);
+        }
+      }
+      if (blocked.length > 0) {
+        const kindLabel = OPAQUE_KIND_LABEL[w.objType];
+        const depLabels = blocked
+          .map((d) => {
+            const dep = from.objects[d] as Opaque;
+            return `${OPAQUE_KIND_LABEL[dep.objType]} ${dep.name}`;
+          })
+          .join('、');
+        throw new PlanError(
+          `${kindLabel} ${w.name} 依赖的${depLabels}在本次迁移中需要删除或重建，暂不支持自动级联重建依赖它的${kindLabel}；` +
+            '请分两步迁移：先在一个版本里删除或修改该依赖对象，再在后续版本里变更被依赖对象并按需重建',
+        );
+      }
     }
   }
   for (let changed = true; changed;) {
@@ -2264,6 +2379,14 @@ const planWithIndexes = (
       }
     }
   }
+  if (curOpaqueEnumRemap.types.size > 0) {
+    for (const id in cur.objects) {
+      const c = cur.objects[id]!;
+      if (c.kind !== 'opaque') continue;
+      const moved = postP6Opaque(c);
+      if (moved !== c) cur.objects[id] = moved;
+    }
+  }
 
   // ───── P7 建 schema ─────
   for (const o of added) {
@@ -2346,14 +2469,9 @@ const planWithIndexes = (
     c.values = now;
   }
   // ───── P8b 早期不透明对象（域、类型、函数、聚合）：新建的，以及定义变了的 ─────
-  const earlyCreates = all(to, 'opaque').filter(
-    (o) => !isLate(o) && (!inFrom(o.id) || opaqueChanged.has(o.id)),
-  );
-  const earlyRedefDrops = earlyCreates
-    .filter((o) => inFrom(o.id) && earlyNeedsDropBeforeCreate(was(o), o))
-    .map((o) => was(o));
   for (const w of topo(earlyRedefDrops).reverse()) dropOpaque(get(cur, w.id, 'opaque'));
   for (const o of topo(earlyCreates)) createOpaque(o);
+  for (const id of earlyReplacedInPlace) delete cur.objects[id];
   // ───── P9 建序列（属于哪一列在列建好之后再设）、改序列选项 ─────
   for (const o of added) {
     if (o.kind !== 'sequence') continue;

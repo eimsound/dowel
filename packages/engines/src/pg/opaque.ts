@@ -171,6 +171,7 @@ export const readOpaques = async (
     name: string;
     kind: string;
     args: string;
+    argTypes: string;
     def: string | null;
     agg: {
       sfunc: string;
@@ -183,6 +184,7 @@ export const readOpaques = async (
   }>(
     `select p.oid::int as oid, n.nspname as schema, p.proname as name, p.prokind::text as kind,
             pg_get_function_identity_arguments(p.oid) as args,
+            oidvectortypes(p.proargtypes) as "argTypes",
             case when p.prokind in ('f', 'p', 'w') then pg_get_functiondef(p.oid) end as def,
             case when p.prokind = 'a' then
               (select json_build_object('sfunc', a.aggtransfn::regproc::text, 'stype', format_type(a.aggtranstype, null),
@@ -209,7 +211,7 @@ export const readOpaques = async (
         objType,
         schema: r.schema,
         table: null,
-        name: `${r.name}(${r.args})`,
+        name: `${r.name}(${r.argTypes})`,
         ddl: [ddl, ...comment(`${word} ${sig}`, r.comment)],
         drop: `DROP ${word} ${sig}`,
         deps: [],
