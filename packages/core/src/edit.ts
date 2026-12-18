@@ -54,6 +54,7 @@ import {
   resolvePartitionBy,
   validatePartitionBound,
 } from './pg/partition.ts';
+import { isPgDescSeq, parsePgSeqBigInt, PG_SEQ_TYPE_LIMITS } from './pg/sequence.ts';
 import { isPgSerialArrayType, parsePgSerialType, PG_SERIAL_BASE, type PgSerialBase } from './pg/serial.ts';
 import { getDialect } from './registry.ts';
 import { SQLITE_STRICT_TYPES, sqliteNormalizeCollation, sqliteNormalizeType } from './sqlite/types.ts';
@@ -1102,37 +1103,21 @@ const canonicalColumnType = (m: Model, type: string, typeRef: string | null | un
 const canonicalCollation = (m: Model, collation: string | null): string | null =>
   m.dialect === 'sqlite' ? sqliteNormalizeCollation(collation) : collation;
 
-const PG_SEQ_TYPE_LIMITS: Readonly<Record<PgSerialBase, readonly [bigint, bigint]>> = {
-  smallint: [-32768n, 32767n],
-  integer: [-2147483648n, 2147483647n],
-  bigint: [-9223372036854775808n, 9223372036854775807n],
-};
-
-const parseBigInt = (s: string | null): bigint | null => {
-  if (s === null) return null;
-  try {
-    return BigInt(s.trim());
-  } catch {
-    return null;
-  }
-};
-
 const clampSeqOptionsForType = (
   opts: SequenceOptions,
   base: PgSerialBase,
 ): { min: string | null; max: string | null; start: string | null } => {
   const [typeMin, typeMax] = PG_SEQ_TYPE_LIMITS[base];
-  const minVal = parseBigInt(opts.min);
+  const minVal = parsePgSeqBigInt(opts.min);
   const nextMin = minVal !== null && minVal >= typeMin && minVal <= typeMax ? opts.min : null;
-  const maxVal = parseBigInt(opts.max);
+  const maxVal = parsePgSeqBigInt(opts.max);
   const nextMax = maxVal !== null && maxVal >= typeMin && maxVal <= typeMax ? opts.max : null;
 
-  const inc = parseBigInt(opts.increment);
-  const asc = inc === null ? !opts.increment.trim().startsWith('-') : inc >= 0n;
-  const effectiveMin = nextMin !== null ? parseBigInt(nextMin)! : asc ? 1n : typeMin;
-  const effectiveMax = nextMax !== null ? parseBigInt(nextMax)! : asc ? typeMax : -1n;
+  const desc = isPgDescSeq(opts);
+  const effectiveMin = nextMin !== null ? parsePgSeqBigInt(nextMin)! : desc ? typeMin : 1n;
+  const effectiveMax = nextMax !== null ? parsePgSeqBigInt(nextMax)! : desc ? -1n : typeMax;
 
-  const startVal = parseBigInt(opts.start);
+  const startVal = parsePgSeqBigInt(opts.start);
   const nextStart =
     startVal !== null &&
     startVal >= typeMin &&

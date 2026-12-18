@@ -339,6 +339,135 @@ describe.skipIf(!PG_URL)('导入 → 重建 往返一致', () => {
     setColumnType(m2, id, 'serial');
     expect(() => plan(m, m2)).toThrow(PlanError);
   });
+
+  test('IDENTITY 缩窄（旧 min/max 超出目标类型范围）与放宽双向实测通过且无 RESTART', async () => {
+    const makeIdModel = (colType: SequenceOptions['type'], opts: Partial<SequenceOptions>) => {
+      const m = emptyModel('pg');
+      const t = createTable(m, createSchema(m, 'public', 's_pub'), 'items', 't_items');
+      const cid = addColumn(m, t, {
+        id: 'c_id',
+        name: 'id',
+        type: colType,
+        notNull: true,
+        identity: { always: false, options: { type: colType, ...opts } },
+      });
+      expect(validate(m)).toEqual([]);
+      return { m, cid };
+    };
+
+    // Case 1: bigint (max=5000000000, start=100) ↔ integer (max=1000, start=100)
+    const { m: bigExplicit, cid } = makeIdModel('bigint', { max: '5000000000', start: '100' });
+    const intExplicit = structuredClone(bigExplicit);
+    setColumnType(intExplicit, cid, 'integer');
+    (intExplicit.objects[cid] as Column).identity!.options.max = '1000';
+    const r1 = await verify(db(), bigExplicit, intExplicit);
+    expect(r1.up.map((s) => s.kind)).toEqual(['alterIdentity', 'alterType']);
+    expect(r1.down.map((s) => s.kind)).toEqual(['alterType', 'alterIdentity']);
+    expect(r1.up.map((s) => s.sql).join('\n')).not.toContain('RESTART');
+    expect(r1.down.map((s) => s.sql).join('\n')).not.toContain('RESTART');
+    expect(r1.upDiff).toEqual([]);
+    expect(r1.downDiff).toEqual([]);
+
+    // Case 2: bigint (min=-5000000000, max=5000000000, start=100) ↔ integer (min=null, max=null, start=100)
+    const { m: bigWide, cid: cid2 } = makeIdModel('bigint', {
+      min: '-5000000000',
+      max: '5000000000',
+      start: '100',
+    });
+    const intDefault = structuredClone(bigWide);
+    setColumnType(intDefault, cid2, 'integer');
+    (intDefault.objects[cid2] as Column).identity!.options.min = null;
+    (intDefault.objects[cid2] as Column).identity!.options.max = null;
+    const r2 = await verify(db(), bigWide, intDefault);
+    expect(r2.up.map((s) => s.sql).join('\n')).not.toContain('RESTART');
+    expect(r2.down.map((s) => s.sql).join('\n')).not.toContain('RESTART');
+    expect(r2.upDiff).toEqual([]);
+    expect(r2.downDiff).toEqual([]);
+
+    // Case 3: bigint (min=-5000000000, max=5000000000, start=10) ↔ smallint (min=-100, max=100, start=10)
+    const { m: bigForSmall, cid: cid3 } = makeIdModel('bigint', {
+      min: '-5000000000',
+      max: '5000000000',
+      start: '10',
+    });
+    const smallBound = structuredClone(bigForSmall);
+    setColumnType(smallBound, cid3, 'smallint');
+    (smallBound.objects[cid3] as Column).identity!.options.min = '-100';
+    (smallBound.objects[cid3] as Column).identity!.options.max = '100';
+    const r3 = await verify(db(), bigForSmall, smallBound);
+    expect(r3.up.map((s) => s.sql).join('\n')).not.toContain('RESTART');
+    expect(r3.down.map((s) => s.sql).join('\n')).not.toContain('RESTART');
+    expect(r3.upDiff).toEqual([]);
+    expect(r3.downDiff).toEqual([]);
+  });
+
+  test.each<[string, Partial<SequenceOptions>, Partial<SequenceOptions>]>([
+    [
+      '同类型降序(min=null) → 升序(min=null, max=null)',
+      { type: 'integer', increment: '-2', min: null, max: '50000', start: null },
+      { type: 'integer', increment: '5', min: null, max: null, start: '100', cycle: true },
+    ],
+    [
+      '同类型升序(max=null) → 降序(max=null)',
+      { type: 'smallint', increment: '10', min: '-10', max: null, start: null },
+      { type: 'smallint', increment: '-1', min: '-100', max: null, start: '-10', cache: '5' },
+    ],
+    [
+      '跨类型升序(integer, max=null) → 降序(bigint, max=null)',
+      { type: 'integer', increment: '10', min: '-50000', max: null, start: '-1', cache: '5' },
+      { type: 'bigint', increment: '-10', min: '-100', max: null, start: null, cache: '1' },
+    ],
+    [
+      '跨类型降序(bigint, min=null) → 升序(smallint, min=null, max=null)',
+      { type: 'bigint', increment: '-1', min: null, max: '100', start: '50' },
+      { type: 'smallint', increment: '1', min: null, max: null, start: '50' },
+    ],
+    [
+      '同方向跨类型且显式 min==oldTypeMin → null',
+      { type: 'integer', increment: '1', min: '-2147483648', max: null, start: '10' },
+      { type: 'bigint', increment: '1', min: null, max: null, start: '10' },
+    ],
+    [
+      '同方向跨类型且显式 max==oldTypeMax → null',
+      { type: 'integer', increment: '-1', min: null, max: '2147483647', start: '-10' },
+      { type: 'bigint', increment: '-1', min: null, max: null, start: '-10' },
+    ],
+  ])(
+    '序列与 IDENTITY 方向翻转 / 极值跨类型变更严格读回零差异且无 RESTART：%s',
+    async (_, fromOpts, toOpts) => {
+      // 1. 独立序列
+      const sFrom = seqModel(fromOpts);
+      const sTo = seqModel(toOpts);
+      const sSteps = plan(sFrom, sTo);
+      expect(sSteps.map((s) => s.sql).join('\n')).not.toContain('RESTART');
+      await build(db(), sFrom);
+      await runSteps(db(), sSteps);
+      expect(diffAgainst(await readSnapshot(db()), sTo).total).toBe(0);
+
+      // 2. IDENTITY 列
+      const makeId = (o: Partial<SequenceOptions>) => {
+        const m = emptyModel('pg');
+        const colType = o.type ?? 'integer';
+        const t = createTable(m, createSchema(m, 'public', 's_pub'), 'items', 't_items');
+        addColumn(m, t, {
+          id: 'c_id',
+          name: 'id',
+          type: colType,
+          notNull: true,
+          identity: { always: false, options: { type: colType, ...o } },
+        });
+        expect(validate(m)).toEqual([]);
+        return m;
+      };
+      const iFrom = makeId(fromOpts);
+      const iTo = makeId(toOpts);
+      const iSteps = plan(iFrom, iTo);
+      expect(iSteps.map((s) => s.sql).join('\n')).not.toContain('RESTART');
+      await build(db(), iFrom);
+      await runSteps(db(), iSteps);
+      expect(diffAgainst(await readSnapshot(db()), iTo).total).toBe(0);
+    },
+  );
 });
 
 test.skipIf(!PG_URL)('从空模型建库再删光', async () => {
