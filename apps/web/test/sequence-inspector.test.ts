@@ -267,11 +267,11 @@ describe('序列检查器辅助逻辑', () => {
 });
 
 describe('SequenceInspector 活跃已发布链头基线守门（Finding 3）', () => {
-  const makeVersion = (
-    overrides: Partial<VersionInfo> & Pick<VersionInfo, 'id' | 'number'>,
-  ): VersionInfo => ({
-    name: `v${overrides.number}`,
-    seq: overrides.number,
+  const makeVersion = (id: string, number: number, overrides: Partial<VersionInfo> = {}): VersionInfo => ({
+    id,
+    number,
+    name: `v${number}`,
+    seq: number,
     parentId: null,
     createdAt: '2026-01-01T00:00:00Z',
     createdBy: 'admin',
@@ -366,12 +366,12 @@ describe('SequenceInspector 活跃已发布链头基线守门（Finding 3）', (
     expect(activePublishedHeadVersionId(undefined)).toBeNull();
     expect(activePublishedHeadVersionId([])).toBeNull();
     expect(
-      activePublishedHeadVersionId([makeVersion({ id: 'v1', number: 1, retiredAt: '2026-01-02T00:00:00Z' })]),
+      activePublishedHeadVersionId([makeVersion('v1', 1, { retiredAt: '2026-01-02T00:00:00Z' })]),
     ).toBeNull();
     expect(
       activePublishedHeadVersionId([
-        makeVersion({ id: 'v2', number: 2, retiredAt: '2026-01-02T00:00:00Z', latest: false }),
-        makeVersion({ id: 'v1', number: 1, retiredAt: null, latest: true }),
+        makeVersion('v2', 2, { retiredAt: '2026-01-02T00:00:00Z', latest: false }),
+        makeVersion('v1', 1, { retiredAt: null, latest: true }),
       ]),
     ).toBe('v1');
   });
@@ -389,7 +389,7 @@ describe('SequenceInspector 活跃已发布链头基线守门（Finding 3）', (
     const html = renderSequenceInspector({
       model: draft,
       seqId: newSeqId,
-      versions: [makeVersion({ id: 'v1', number: 1, latest: true })],
+      versions: [makeVersion('v1', 1, { latest: true })],
       versionModels: { v1: published },
     });
     expect(html).not.toContain(i18n.t('insp.seqGuard.mssqlTypeChange'));
@@ -408,7 +408,7 @@ describe('SequenceInspector 活跃已发布链头基线守门（Finding 3）', (
     const html = renderSequenceInspector({
       model: draft,
       seqId,
-      versions: [makeVersion({ id: 'v1', number: 1, retiredAt: '2026-01-02T00:00:00Z', latest: false })],
+      versions: [makeVersion('v1', 1, { retiredAt: '2026-01-02T00:00:00Z', latest: false })],
       versionModels: { v1: retiredModel },
     });
     expect(html).not.toContain(i18n.t('insp.seqGuard.boundsExcludeOriginStart'));
@@ -433,13 +433,13 @@ describe('SequenceInspector 活跃已发布链头基线守门（Finding 3）', (
     const firstMountHtml = renderSequenceInspector({
       model: draft,
       seqId,
-      versions: [makeVersion({ id: 'v1', number: 1, latest: true })],
+      versions: [makeVersion('v1', 1, { latest: true })],
       versionModels: { v1: v1Model },
     });
     const remountHtml = renderSequenceInspector({
       model: draft,
       seqId,
-      versions: [makeVersion({ id: 'v1', number: 1, latest: true })],
+      versions: [makeVersion('v1', 1, { latest: true })],
       versionModels: { v1: v1Model },
     });
     expect(firstMountHtml).toContain(i18n.t('insp.seqGuard.mssqlTypeChange'));
@@ -451,8 +451,8 @@ describe('SequenceInspector 活跃已发布链头基线守门（Finding 3）', (
       model: draft,
       seqId,
       versions: [
-        makeVersion({ id: 'v2', number: 2, parentId: 'v1', latest: true }),
-        makeVersion({ id: 'v1', number: 1, latest: false }),
+        makeVersion('v2', 2, { parentId: 'v1', latest: true }),
+        makeVersion('v1', 1, { latest: false }),
       ],
       versionModels: { v1: v1Model, v2: draft },
     });

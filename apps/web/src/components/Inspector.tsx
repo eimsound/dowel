@@ -3046,8 +3046,7 @@ const SequenceInspector = ({
     queryFn: () => api<VersionInfo[]>('GET', `/api/projects/${pid}/versions`),
     refetchOnMount: false,
   });
-  const activeHeadVersionId =
-    !versions.isPending && !versions.isError ? activePublishedHeadVersionId(versions.data) : null;
+  const activeHeadVersionId = activePublishedHeadVersionId(versions.data);
   const publishedHead = useQuery({
     queryKey: ['version-model', pid, activeHeadVersionId],
     queryFn: () =>
@@ -3055,10 +3054,7 @@ const SequenceInspector = ({
     enabled: activeHeadVersionId !== null,
     staleTime: Number.POSITIVE_INFINITY,
   });
-  const publishedHeadModel =
-    activeHeadVersionId !== null && !publishedHead.isPending && !publishedHead.isError
-      ? publishedHead.data.model
-      : null;
+  const publishedHeadModel = activeHeadVersionId !== null ? (publishedHead.data?.model ?? null) : null;
 
   const placeholders = sequenceOptionPlaceholders(model.dialect, sequence.options);
   const typeErrObj = rejectedType

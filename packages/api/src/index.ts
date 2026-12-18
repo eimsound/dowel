@@ -760,10 +760,6 @@ export const publishedTablesSchema = z.object({
 export type PublishedTables = z.infer<typeof publishedTablesSchema>;
 
 /** 单个已发布版本的不可变冻结模型（GET /api/projects/:pid/versions/:vid/model） */
-export const versionModelSchema = z.object({
-  id: z.string(),
-  model: z.unknown(),
-});
 export interface VersionModel<TModel = unknown> {
   id: string;
   model: TModel;
