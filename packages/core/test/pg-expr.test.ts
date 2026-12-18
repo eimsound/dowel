@@ -1,22 +1,28 @@
 // PG 表达式词法分析与限定名改写边界测试（Issue #186）：
 // 1. SQL 注释（单行 -- 与嵌套 /* ... /* ... */ ... */）
 // 2. 限定名 `.` 两侧空白与注释
-// 3. 复合表达式中的显式 `::regclass` 字符串字面量
+// 3. 复合表达式中的显式 `::regclass` 字符串字面量（仅跟随 schema 改名，不套用枚举类型映射）
+// 4. `OPERATOR(schema.op)` 限定运算符（仅跟随 schema 改名）
 import { describe, expect, test } from 'vitest';
 
 import {
   addCheck,
   addColumn,
+  addIndex,
+  copyTables,
   createEnum,
   createSchema,
   createSequence,
   createTable,
+  dropEnum,
   emptyModel,
   type Enum,
   type Model,
   plan,
+  planPaste,
   renameEnum,
   renameSchema,
+  runMutator,
   type Schema,
 } from '../src/index.ts';
 import {
@@ -222,20 +228,27 @@ describe('PG 表达式词法分析：限定名 `.` 两侧的空白与注释', ()
 });
 
 describe('PG 表达式词法分析：复合表达式中的显式 `::regclass` 字面量', () => {
-  test('schema 改名与对调正确改写 `::regclass` 中的限定名，并保持三个函数口径一致', () => {
+  test('schema 改名与对调正确改写 `::regclass` 的 schema，但枚举类型映射与 qualifiedRefs 不误触 `::regclass`', () => {
     const expr = "(nextval('a.s'::regclass) + 100)";
-    const refs = qualifiedRefs(expr);
-    expect(refs.map((r) => `${r.schema.text}.${r.name.text}`)).toEqual(['a.s']);
-    expect(expr.slice(refs[0]!.schema.start, refs[0]!.schema.end)).toBe('a');
-    expect(expr.slice(refs[0]!.name.start, refs[0]!.name.end)).toBe('s');
+    // `::regclass` 引用关系而非枚举类型：qualifiedRefs 不返回它，类型改名不改它
+    expect(qualifiedRefs(expr)).toEqual([]);
+    expect(renameQualifiedInExpr(expr, 'a', 's', { schema: 'b', name: 's2' })).toBe(expr);
+    expect(remapQualifiedInExpr(expr, remapTypes([['a', [['s', { schema: 'b', name: 's2' }]]]]))).toBe(expr);
 
+    // schema 改名正确改写 schema 部分
     expect(renameQualifiedInExpr(expr, 'a', null, { schema: 'b', name: null })).toBe(
       "(nextval('b.s'::regclass) + 100)",
     );
-    expect(renameQualifiedInExpr(expr, 'a', 's', { schema: 'b', name: 's2' })).toBe(
-      "(nextval('b.s2'::regclass) + 100)",
-    );
     expect(remapQualifiedInExpr(expr, remapSchemas([['a', 'b']]))).toBe("(nextval('b.s'::regclass) + 100)");
+
+    // 同时存在 schema 改名和同名枚举改名时：`::regclass` 只跟 schema 走，枚举引用跟 types 走
+    const mixed = "(nextval('a.mood'::regclass) + CASE WHEN 'ok'::a.mood IS NOT NULL THEN 1 ELSE 0 END)";
+    expect(
+      remapQualifiedInExpr(mixed, {
+        schemas: new Map([['a', 'b']]),
+        types: new Map([['a', new Map([['mood', { schema: 'b', name: 'feeling' }]])]]),
+      }),
+    ).toBe("(nextval('b.mood'::regclass) + CASE WHEN 'ok'::b.feeling IS NOT NULL THEN 1 ELSE 0 END)");
 
     // schema 对调（一趟替换，不互相抵消）
     const swapExpr = "(nextval('a.s'::regclass) + nextval('b.t'::regclass))";
@@ -265,17 +278,14 @@ describe('PG 表达式词法分析：复合表达式中的显式 `::regclass` �
 
     // 标识符内含点号
     const withDot = `nextval('"a.1"."s.2"'::regclass) + 1`;
-    expect(refPairs(withDot)).toEqual(['a.1.s.2']);
+    expect(qualifiedRefs(withDot)).toEqual([]);
     expect(remapQualifiedInExpr(withDot, remapSchemas([['a.1', 'b.1']]))).toBe(
       `nextval('"b.1"."s.2"'::regclass) + 1`,
     );
 
     // 标识符内含单引号（在 SQL 字符串字面量里转义为 ''）
     const withSq = `nextval('"a''b"."s''1"'::regclass) + 1`;
-    const sqRefs = qualifiedRefs(withSq);
-    expect(sqRefs.map((r) => [r.schema.text, r.name.text])).toEqual([["a'b", "s'1"]]);
-    expect(withSq.slice(sqRefs[0]!.schema.start, sqRefs[0]!.schema.end)).toBe(`"a''b"`);
-    expect(withSq.slice(sqRefs[0]!.name.start, sqRefs[0]!.name.end)).toBe(`"s''1"`);
+    expect(qualifiedRefs(withSq)).toEqual([]);
     expect(remapQualifiedInExpr(withSq, remapSchemas([["a'b", "c'd"]]))).toBe(
       `nextval('"c''d"."s''1"'::regclass) + 1`,
     );
@@ -325,7 +335,7 @@ describe('PG 表达式词法分析：复合表达式中的显式 `::regclass` �
     expect(remapQualifiedInExpr(`nextval(CAST('a.s' AS pg_catalog . regclass)) + 1`, r)).toBe(
       `nextval(CAST('b.s' AS pg_catalog . regclass)) + 1`,
     );
-    expect(refPairs(`nextval('a.s'::pg_catalog.regclass) + 1`)).toEqual(['a.s', 'pg_catalog.regclass']);
+    expect(refPairs(`nextval('a.s'::pg_catalog.regclass) + 1`)).toEqual(['pg_catalog.regclass']);
   });
 
   test('非 regclass 字面量、未限定名、错误强转与函数调用强转一律原样保留', () => {
@@ -464,5 +474,221 @@ describe('PG 规划器端到端：Issue #186 词法边界与复合 nextval 默�
     expect(lastSchemaRename).toBeGreaterThanOrEqual(0);
     expect(setDefaultIdx).toBeGreaterThan(lastSchemaRename);
     expect(s.some((x) => x.includes('ALTER COLUMN id'))).toBe(false);
+  });
+
+  test('同名枚举与序列并存：`renameEnum`、枚举重建、枚举删除与剪贴板粘贴改名均不误伤 `::regclass`，schema 改名/对调仍正常改写', () => {
+    const a = emptyModel();
+    const pub = createSchema(a, 'public', 'pub');
+    const other = createSchema(a, 'other', 'other');
+    createSequence(a, pub, 'mood', {}, 'seq1');
+    const e1 = createEnum(a, pub, 'mood', ['ok', 'sad'], 'e1');
+    const t = createTable(a, pub, 't', 't');
+    addColumn(a, t, {
+      name: 'code',
+      type: 'integer',
+      default: { expr: `(nextval('public.mood'::regclass) + 100)` },
+      id: 'code',
+    });
+    addColumn(a, t, { name: 'status', type: '', typeRef: e1, id: 'status' });
+    addCheck(a, t, `('ok'::public.mood IS NOT NULL)`, 'ck');
+
+    // 1) renameEnum：枚举改名只改 `'ok'::public.mood`，不动 `'public.mood'::regclass`，且规划器不重设默认值
+    const renamed = structuredClone(a);
+    renameEnum(renamed, 'e1', 'feeling');
+    expect((renamed.objects.code as { default: unknown }).default).toEqual({
+      expr: `(nextval('public.mood'::regclass) + 100)`,
+    });
+    expect((renamed.objects.ck as { expr: string }).expr).toBe(`('ok'::public.feeling IS NOT NULL)`);
+    expect(sqls(a, renamed)).toEqual(['ALTER TYPE public.mood RENAME TO feeling']);
+
+    // 2) 枚举重建（删值）：不应对引用同名序列的 code 列发射 DROP DEFAULT / SET DEFAULT
+    const rebuilt = structuredClone(a);
+    (rebuilt.objects.e1 as Enum).values = ['ok'];
+    const rebuiltSql = sqls(a, rebuilt);
+    expect(rebuiltSql.some((x) => x.includes('DROP TYPE public._dowel_tmp_'))).toBe(true);
+    expect(rebuiltSql.some((x) => x.includes('ALTER COLUMN code'))).toBe(false);
+
+    // 3) 枚举删除：移除依赖枚举的 status 列和 check 后删枚举，不应误触 code 列的 `::regclass` 默认值
+    const baseForDrop = emptyModel();
+    const pubDrop = createSchema(baseForDrop, 'public', 'pub');
+    createSequence(baseForDrop, pubDrop, 'mood', {}, 'seq1');
+    createEnum(baseForDrop, pubDrop, 'mood', ['ok', 'sad'], 'e1');
+    const tDrop = createTable(baseForDrop, pubDrop, 't', 't');
+    addColumn(baseForDrop, tDrop, {
+      name: 'code',
+      type: 'integer',
+      default: { expr: `(nextval('public.mood'::regclass) + 100)` },
+      id: 'code',
+    });
+    const dropped = structuredClone(baseForDrop);
+    dropEnum(dropped, 'e1');
+    const droppedSql = sqls(baseForDrop, dropped);
+    expect(droppedSql).toEqual(['DROP TYPE public.mood']);
+    expect(droppedSql.some((x) => x.includes('ALTER COLUMN code'))).toBe(false);
+
+    // 4) 剪贴板粘贴枚举冲突改名：粘贴到已有不同枚举 `public.mood` 的目标库，
+    //    枚举引用改为 `public.mood_copy`，但 `'public.mood'::regclass` 原样保留
+    const payload = copyTables(a, [t], {
+      source: { projectId: 'p1', projectName: 'src', origin: 'canvas', seq: null },
+    });
+    const target = emptyModel('pg');
+    const targetPub = createSchema(target, 'public', 'tpub');
+    createEnum(target, targetPub, 'mood', ['different'], 'te1');
+    const pastePlan = planPaste(target, payload);
+    runMutator(target, 'paste', { ops: pastePlan.ops });
+    const pastedCols = Object.values(target.objects).filter(
+      (o): o is Extract<Model['objects'][string], { kind: 'column' }> => o.kind === 'column',
+    );
+    const pastedCode = pastedCols.find((c) => c.name === 'code');
+    expect(pastedCode?.default).toEqual({ expr: `(nextval('public.mood'::regclass) + 100)` });
+    const pastedChecks = Object.values(target.objects).filter(
+      (o): o is Extract<Model['objects'][string], { kind: 'check' }> => o.kind === 'check',
+    );
+    expect(pastedChecks).toHaveLength(1);
+    expect(pastedChecks[0]!.expr).toBe(`('ok'::public.mood_copy IS NOT NULL)`);
+
+    // 5) schema 改名与对调仍正确改写 `'public.mood'::regclass` 的 schema 部分
+    const renamedSchema = structuredClone(a);
+    renameSchema(renamedSchema, pub, 'app');
+    expect((renamedSchema.objects.code as { default: unknown }).default).toEqual({
+      expr: `(nextval('app.mood'::regclass) + 100)`,
+    });
+    expect(sqls(a, renamedSchema)).toEqual(['ALTER SCHEMA public RENAME TO app']);
+
+    const swappedSchema = structuredClone(a);
+    renameSchema(swappedSchema, pub, 'tmp_s');
+    renameSchema(swappedSchema, other, 'public');
+    renameSchema(swappedSchema, pub, 'other');
+    expect((swappedSchema.objects.code as { default: unknown }).default).toEqual({
+      expr: `(nextval('other.mood'::regclass) + 100)`,
+    });
+    expect(sqls(a, swappedSchema).every((x) => x.startsWith('ALTER SCHEMA'))).toBe(true);
+  });
+});
+
+describe('PG 表达式词法分析：`OPERATOR(schema.op)` 限定运算符', () => {
+  test('unit：支持 `OPERATOR(ext.%)`、多字符运算符、空白与注释、大小写与带引号 schema，且不进入 qualifiedRefs 或受 remap.types 影响', () => {
+    const simple = `name OPERATOR(ext.%) 'abc'::text`;
+    expect(qualifiedRefs(simple)).toEqual([]);
+    expect(renameQualifiedInExpr(simple, 'ext', null, { schema: 'app', name: null })).toBe(
+      `name OPERATOR(app.%) 'abc'::text`,
+    );
+    expect(remapQualifiedInExpr(simple, remapSchemas([['ext', 'app']]))).toBe(
+      `name OPERATOR(app.%) 'abc'::text`,
+    );
+    // remap.types 不影响 OPERATOR(schema.op)
+    expect(remapQualifiedInExpr(simple, remapTypes([['ext', [['%', { schema: 'app', name: 'x' }]]]]))).toBe(
+      simple,
+    );
+
+    // 空白与注释围绕 `.`、括号与运算符
+    expect(
+      renameQualifiedInExpr(`name OPERATOR(ext . %) 'abc'::text`, 'ext', null, { schema: 'app', name: null }),
+    ).toBe(`name OPERATOR(app . %) 'abc'::text`);
+    expect(
+      renameQualifiedInExpr(`name OPERATOR(/* c */ ext . %) 'abc'::text`, 'ext', null, {
+        schema: 'app',
+        name: null,
+      }),
+    ).toBe(`name OPERATOR(/* c */ app . %) 'abc'::text`);
+    expect(
+      remapQualifiedInExpr(
+        `name operator /* c0 */ ( /* c1 */ ext -- c2\n . /* c3 */ <-> /* c4 */ ) 'abc'::text`,
+        remapSchemas([['ext', 'app']]),
+      ),
+    ).toBe(`name operator /* c0 */ ( /* c1 */ app -- c2\n . /* c3 */ <-> /* c4 */ ) 'abc'::text`);
+
+    // 带引号 schema、多字符运算符（&&, @>, ->>, !~*）与改名为保留字/含空格
+    expect(
+      remapQualifiedInExpr(`a OPERATOR("Ext".&&) b AND c OPERATOR("my schema".->>) d`, {
+        schemas: new Map([
+          ['Ext', 'user'],
+          ['my schema', 'New Schema'],
+        ]),
+        types: new Map(),
+      }),
+    ).toBe(`a OPERATOR("user".&&) b AND c OPERATOR("New Schema".->>) d`);
+
+    // schema 对调（一趟替换）
+    expect(
+      remapQualifiedInExpr(
+        `a OPERATOR(s1.%) b AND c OPERATOR(s2.<->) d`,
+        remapSchemas([
+          ['s1', 's2'],
+          ['s2', 's1'],
+        ]),
+      ),
+    ).toBe(`a OPERATOR(s2.%) b AND c OPERATOR(s1.<->) d`);
+
+    // 非法或非 OPERATOR 语法不误匹配
+    const untouched = [
+      `a "OPERATOR"(ext.%) b`,
+      `a OPERATOR(ext.< ->) b`,
+      `a OPERATOR(%) b`,
+      `a s.operator(ext.%) b`,
+    ];
+    for (const expr of untouched) {
+      expect(remapQualifiedInExpr(expr, remapSchemas([['ext', 'app']])), expr).toBe(expr);
+    }
+
+    // 普通函数名 `operator(ext.fn)` 里的 `ext.fn` 仍按普通限定名处理
+    expect(refPairs(`operator(ext.fn)`)).toEqual(['ext.fn']);
+    expect(remapQualifiedInExpr(`operator(ext.fn)`, remapSchemas([['ext', 'app']]))).toBe(`operator(app.fn)`);
+  });
+
+  test('端到端：`renameSchema` 与 schema 对调在 CHECK / 部分索引 WHERE 中的 `OPERATOR(ext.%)` 均正确改写且规划器不误重建', () => {
+    const sqls = (a: Model, b: Model) => plan(a, b).map((s) => s.sql);
+    const setName = (m: Model, id: string, name: string) => {
+      (m.objects[id] as Schema).name = name;
+    };
+
+    const a = emptyModel();
+    const pub = createSchema(a, 'public', 'pub');
+    const ext = createSchema(a, 'ext', 'ext');
+    const alt = createSchema(a, 'alt', 'alt');
+    const t = createTable(a, pub, 'items', 't');
+    const nameCol = addColumn(a, t, { name: 'name', type: 'text', id: 'name' });
+    addCheck(a, t, `(name OPERATOR(ext.%) 'abc'::text)`, 'ck1');
+    addCheck(a, t, `(name OPERATOR(/* c */ ext . %) 'def'::text)`, 'ck2');
+    addIndex(a, t, [{ column: nameCol }], { where: `name OPERATOR(ext . <->) 'xyz'::text` }, 'idx1');
+
+    // 1) renameSchema：改写 CHECK 与部分索引 WHERE，规划器只发 ALTER SCHEMA
+    const renamed = structuredClone(a);
+    renameSchema(renamed, ext, 'trgm');
+    expect((renamed.objects.ck1 as { expr: string }).expr).toBe(`(name OPERATOR(trgm.%) 'abc'::text)`);
+    expect((renamed.objects.ck2 as { expr: string }).expr).toBe(
+      `(name OPERATOR(/* c */ trgm . %) 'def'::text)`,
+    );
+    expect((renamed.objects.idx1 as { where: string }).where).toBe(`name OPERATOR(trgm . <->) 'xyz'::text`);
+    expect(sqls(a, renamed)).toEqual(['ALTER SCHEMA ext RENAME TO trgm']);
+
+    // 2) 通过 renameSchema 对调 ext <-> alt：只发 ALTER SCHEMA，不重建约束与索引
+    const swappedFollow = structuredClone(a);
+    renameSchema(swappedFollow, ext, 'tmp_ext');
+    renameSchema(swappedFollow, alt, 'ext');
+    renameSchema(swappedFollow, ext, 'alt');
+    expect((swappedFollow.objects.ck1 as { expr: string }).expr).toBe(`(name OPERATOR(alt.%) 'abc'::text)`);
+    expect((swappedFollow.objects.idx1 as { where: string }).where).toBe(
+      `name OPERATOR(alt . <->) 'xyz'::text`,
+    );
+    expect(sqls(a, swappedFollow).every((x) => x.startsWith('ALTER SCHEMA'))).toBe(true);
+
+    // 3) 直接对调 schema 名字（表达式文本未变 → 换绑定到新 ext 的运算符）：规划器正确重建 CHECK 与索引
+    const swappedRebind = structuredClone(a);
+    setName(swappedRebind, ext, 'alt');
+    setName(swappedRebind, alt, 'ext');
+    const s = sqls(a, swappedRebind);
+    expect(s).toContain('ALTER TABLE public.items DROP CONSTRAINT items_name_check');
+    expect(s).toContain(
+      `ALTER TABLE public.items ADD CONSTRAINT items_name_check CHECK ((name OPERATOR(ext.%) 'abc'::text))`,
+    );
+    expect(s).toContain('ALTER TABLE public.items DROP CONSTRAINT items_name_check1');
+    expect(s).toContain(
+      `ALTER TABLE public.items ADD CONSTRAINT items_name_check1 CHECK ((name OPERATOR(/* c */ ext . %) 'def'::text))`,
+    );
+    expect(s).toContain('DROP INDEX public.items_name_idx');
+    expect(s).toContain(
+      `CREATE INDEX items_name_idx ON public.items USING btree (name) WHERE name OPERATOR(ext . <->) 'xyz'::text`,
+    );
   });
 });
