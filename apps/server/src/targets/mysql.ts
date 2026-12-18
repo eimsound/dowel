@@ -124,7 +124,13 @@ const parseTlsFromParams = (params: URLSearchParams): PoolOptions['ssl'] => {
 const parseAllowPublicKeyRetrieval = (params: URLSearchParams): boolean | undefined => {
   let raw: string | null = null;
   for (const [key, value] of params.entries()) {
-    if (key.toLowerCase() === 'allowpublickeyretrieval') raw = value;
+    if (key.toLowerCase() !== 'allowpublickeyretrieval') continue;
+    if (raw !== null) {
+      throw new HTTPException(422, {
+        message: 'MySQL 连接串里不能重复指定 allowPublicKeyRetrieval 参数',
+      });
+    }
+    raw = value;
   }
   if (raw === null) return undefined;
   const normalized = raw.trim().toLowerCase();

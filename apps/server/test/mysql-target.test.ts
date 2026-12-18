@@ -225,12 +225,39 @@ describe('MySQL 目标库服务端驱动与全栈', () => {
     expect(() => parseMysqlUrl('mysql://root:pw@db.example.com/app?allowPublicKeyRetrieval=')).toThrow(
       /不支持的 MySQL allowPublicKeyRetrieval/,
     );
+    // 重复或大小写混写的 allowPublicKeyRetrieval 一律 422 拒绝，防止后者静默覆盖前者或绕过校验
+    expect(() =>
+      parseMysqlUrl(
+        'mysql://root:pw@db.example.com/app?allowPublicKeyRetrieval=false&allowPublicKeyRetrieval=true',
+      ),
+    ).toThrow(/不能重复指定 allowPublicKeyRetrieval/);
+    expect(() =>
+      parseMysqlUrl(
+        'mysql://root:pw@db.example.com/app?allowPublicKeyRetrieval=true&allowPublicKeyRetrieval=true',
+      ),
+    ).toThrow(/不能重复指定 allowPublicKeyRetrieval/);
+    expect(() =>
+      parseMysqlUrl(
+        'mysql://root:pw@db.example.com/app?allowPublicKeyRetrieval=false&allowpublickeyretrieval=true',
+      ),
+    ).toThrow(/不能重复指定 allowPublicKeyRetrieval/);
+    expect(() =>
+      parseMysqlUrl(
+        'mysql://root:pw@db.example.com/app?allowPublicKeyRetrieval=garbage&allowPublicKeyRetrieval=true',
+      ),
+    ).toThrow(/不能重复指定 allowPublicKeyRetrieval/);
     const badPkrRes = await req('POST', '/api/connection-check', {
       groupId,
       dialect: 'mysql',
       url: 'mysql://root:pw@127.0.0.1:3306/app?allowPublicKeyRetrieval=invalid',
     });
     expect(badPkrRes.status).toBe(422);
+    const dupPkrRes = await req('POST', '/api/connection-check', {
+      groupId,
+      dialect: 'mysql',
+      url: 'mysql://root:pw@127.0.0.1:3306/app?allowPublicKeyRetrieval=false&allowpublickeyretrieval=true',
+    });
+    expect(dupPkrRes.status).toBe(422);
 
     // H5: MySQL 基础设施错误分类与版本号格式化
     expect(isConnectionFailure({ code: 'PROTOCOL_CONNECTION_LOST' })).toBe(true);

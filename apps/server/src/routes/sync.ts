@@ -10,7 +10,7 @@ import type { AppContext, Env } from './context.ts';
 
 const utf8Decoder = new TextDecoder();
 
-const decodeMessageText = (data: unknown): string | null => {
+export const decodeMessageText = (data: unknown): string | null => {
   if (typeof data === 'string') return data;
   if (data instanceof ArrayBuffer) return utf8Decoder.decode(data);
   if (ArrayBuffer.isView(data)) {

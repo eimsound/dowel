@@ -86,6 +86,7 @@ When altering standalone sequences, owned sequences (including narrowing a `seri
 
 - Connection strings follow `mysql://user:password@host:3306/dbname`, require a database name, and reject `?socketPath=` or unix sockets.
 - **TLS parameters.** Supports `ssl`, `ssl-mode`, and `sslmode` (`DISABLED`, `PREFERRED`, `REQUIRED`/`REQUIRE`, `VERIFY_CA`/`VERIFY-CA`, `VERIFY_IDENTITY`/`VERIFY-FULL`). Enabling TLS enforces strict certificate verification by default, or you can pass a JSON object to `ssl` for custom options.
+- **Public key retrieval (`allowPublicKeyRetrieval`).** With `mysql2` 3.26+, non-TLS connections authenticating with `caching_sha2_password` refuse to retrieve the server's RSA public key by default (`PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED`). Enable TLS with `ssl-mode` or `ssl` whenever possible. Only on trusted local or private networks should you explicitly opt in with `?allowPublicKeyRetrieval=true`—retrieving the RSA public key without TLS lets a network MITM substitute a fake key and recover the password.
 - **Same-instance shadow databases.** By default, Dowel creates `{database}_dowel` on the target instance (truncated with an 8-character hash within 64 characters), writes the `__dowel_shadow_mark` sentinel table, and serializes access with `GET_LOCK` and `RELEASE_LOCK`. See [Managed databases and restricted privileges](modeling.md#managed-shadow-db) for pre-created shadow database SQL.
 
 ### Dialect capabilities and version checks {#mysql-features}

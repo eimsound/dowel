@@ -86,6 +86,7 @@ Dowel 的每个项目在创建时绑定一种目标数据库方言，并在全�
 
 - 连接串格式为 `mysql://user:password@host:3306/dbname`（必须包含数据库名，禁用 `?socketPath=` 与 unix socket）。
 - **TLS 参数**：支持查询参数 `ssl`、`ssl-mode` 或 `sslmode`（`DISABLED`、`PREFERRED`、`REQUIRED`/`REQUIRE`、`VERIFY_CA`/`VERIFY-CA`、`VERIFY_IDENTITY`/`VERIFY-FULL`）；启用 TLS 时默认严格校验证书（如需自定义参数可传合法 `ssl` JSON）。
+- **公钥获取（`allowPublicKeyRetrieval`）**：受 `mysql2` 3.26+ 默认安全策略约束，未启用 TLS 且使用 `caching_sha2_password` 认证的连接默认拒绝向服务端获取 RSA 公钥（报错 `PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED`）。请优先通过 `ssl-mode` 或 `ssl` 启用 TLS；仅在可信的本地或内网环境中，才可在连接串里显式添加 `?allowPublicKeyRetrieval=true` 放行——未启用 TLS 时获取 RSA 公钥可能被网络中间人替换公钥并还原密码。
 - **同实例影子库**：默认在同实例自动建 `{原库名}_dowel`（超长时截断加 8 位哈希后缀，总长不超过 64 字符），在库内创建 `__dowel_shadow_mark` 哨兵表防误删，并使用会话级 `GET_LOCK` / `RELEASE_LOCK` 串行排队；受限权限预建影子库 SQL 见 [托管数据库与受限权限配置](modeling.md#managed-shadow-db)。
 
 ### 专属特性与版本能力 {#mysql-features}
