@@ -336,7 +336,7 @@ describe.skipIf(!PG_URL)('PG 枚举换绑定时重建依赖对象（#160）', ()
 
     await build(db, m1);
     await db.exec(`INSERT INTO public.t (id) VALUES (1), (2)`);
-    await runSteps(db, plan(m1, m2));
+    await runSteps(db, r.up);
     const after = await boundEnums(db);
     expect(after.length).toBe(before.length);
     // 名字仍是 mood，但绑定的是原来的 tone（三个值）
@@ -350,7 +350,7 @@ describe.skipIf(!PG_URL)('PG 枚举换绑定时重建依赖对象（#160）', ()
     );
     expect(def[0]!.d).toMatch(/'ok'::(public\.)?mood/);
 
-    await runSteps(db, plan(m2, m1));
+    await runSteps(db, r.down);
     expect(new Set((await boundEnums(db)).map((r) => `${r.typ}=${r.labels}`))).toEqual(
       new Set(['mood=ok,sad']),
     );
@@ -400,12 +400,12 @@ describe.skipIf(!PG_URL)('PG 枚举换绑定时重建依赖对象（#160）', ()
 
     await build(db, m1);
     await db.exec(`INSERT INTO public.t (id) VALUES (1)`);
-    await runSteps(db, plan(m1, m2));
+    await runSteps(db, r.up);
     expect(new Set((await boundEnums(db)).map((r) => `${r.typ}=${r.labels}`))).toEqual(
       new Set(['mood=ok,sad,new']),
     );
     expect(await db.query(`SELECT id, k, g FROM public.t`)).toEqual([{ id: 1, k: 'ok', g: true }]);
-    await runSteps(db, plan(m2, m1));
+    await runSteps(db, r.down);
     expect(new Set((await boundEnums(db)).map((r) => `${r.typ}=${r.labels}`))).toEqual(
       new Set(['mood=ok,sad']),
     );
@@ -472,13 +472,13 @@ describe.skipIf(!PG_URL)('PG 枚举换绑定时重建依赖对象（#160）', ()
 
     await build(db, m1);
     await db.exec(`INSERT INTO public.t (id) VALUES (1)`);
-    await runSteps(db, plan(m1, m2));
+    await runSteps(db, r.up);
     const after = await boundEnums(db);
     expect(after.length).toBeGreaterThanOrEqual(5);
     expect(new Set(after.map((row) => `${row.typ}=${row.labels}`))).toEqual(new Set(['mood=sad,ok']));
     expect(await db.query(`SELECT id, k, g FROM public.t`)).toEqual([{ id: 1, k: 'ok', g: false }]);
 
-    await runSteps(db, plan(m2, m1));
+    await runSteps(db, r.down);
     expect(new Set((await boundEnums(db)).map((row) => `${row.typ}=${row.labels}`))).toEqual(
       new Set(['mood=ok,sad']),
     );
@@ -608,7 +608,7 @@ describe.skipIf(!PG_URL)('PG 枚举换绑定时重建依赖对象（#160）', ()
     expect(rSwap.downDiff).toEqual([]);
     expect(rSwap.up.some((s) => s.sql === 'DROP VIEW public.v')).toBe(true);
     await build(db, m1);
-    await runSteps(db, plan(m1, directSwap));
+    await runSteps(db, rSwap.up);
     const colsAfterSwap = await db.query<{ col: string; typ: string; labels: string }>(`
       SELECT a.attname AS col, t.typname AS typ,
              (SELECT string_agg(enumlabel, ',' ORDER BY enumsortorder) FROM pg_enum WHERE enumtypid = t.oid) AS labels
