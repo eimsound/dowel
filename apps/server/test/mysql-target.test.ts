@@ -52,9 +52,11 @@ import { createApp, openPlatformDb, type PlatformDb } from '../src/index.ts';
 import { KeyedLimiter } from '../src/rate-limit.ts';
 import { encrypt } from '../src/secrets.ts';
 import {
+  assertImportable,
   isConnectionFailure,
   isInfraFailure,
   type Shadow,
+  ShadowConfigChangedError,
   ShadowError,
   shadowOps,
   ShadowUnavailableError,
@@ -65,6 +67,7 @@ import {
   dropMysqlSameInstanceShadow,
   ensureSameInstanceMysqlShadow,
   inspectMysqlTargetOn,
+  mysqlShadow,
   mysqlShadowDbName,
   mysqlTargetDriver,
   parseMysqlUrl,
@@ -1011,4 +1014,60 @@ describe('MySQL 目标库服务端驱动与全栈', () => {
       await tdb.close();
     }
   }, 120_000);
+
+  test('Issue #180：MySQL 影子库在途慢查询期间 close() 发 KILL QUERY 并立刻返回，锁及时释放且后续句柄立即可用', async () => {
+    const tdb = await createMysqlTestDb('srv_cancel');
+    if (!tdb) return;
+    try {
+      await claimMysqlShadow(tdb.url);
+      const shadow = mysqlShadow(tdb.url);
+      const inFlight = shadow.importSql(assertImportable('DO SLEEP(30);', 'mysql')).then(
+        () => null,
+        (e: unknown) => e,
+      );
+
+      // 等待 DO SLEEP(30) 真正在 MySQL 服务端执行起来
+      const waitUntil = Date.now() + 10_000;
+      let runningId: number | null = null;
+      while (Date.now() < waitUntil) {
+        const rows = await tdb.db.query<{ id: number | string }>(
+          `SELECT ID AS id
+             FROM information_schema.PROCESSLIST
+            WHERE DB = DATABASE()
+              AND ID <> CONNECTION_ID()
+              AND INFO LIKE '%SLEEP(30)%'`,
+        );
+        if (rows[0]?.id !== undefined) {
+          runningId = Number(rows[0].id);
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      expect(runningId).not.toBeNull();
+
+      const t0 = Date.now();
+      await shadow.close();
+      const elapsed = Date.now() - t0;
+
+      // 未被 pool.end() 排队阻塞 30 秒，迅速返回
+      expect(elapsed).toBeLessThan(5_000);
+      expect(await inFlight).toBeInstanceOf(ShadowConfigChangedError);
+
+      // 新的影子库句柄立刻可以拿到 GET_LOCK 并正常导入
+      const next = mysqlShadow(tdb.url);
+      try {
+        const model = await next.importSql(
+          assertImportable('CREATE TABLE `t_after_cancel` (`id` INT NOT NULL PRIMARY KEY);', 'mysql'),
+        );
+        expect(all(model, 'table').map((t) => t.name)).toContain('t_after_cancel');
+      } finally {
+        await next.close();
+      }
+      await expect(
+        shadow.importSql(assertImportable('CREATE TABLE `t_no_reconnect` (`id` INT);', 'mysql')),
+      ).rejects.toBeInstanceOf(ShadowConfigChangedError);
+    } finally {
+      await tdb.close();
+    }
+  }, 60_000);
 });

@@ -1,31 +1,42 @@
 # 方言保真：按引擎真实语义建模，不用规范化抹平语义差异
 
 - **状态**：已生效（Implemented）
-- **领域 / 范围**：各方言的引擎真实语义边界；目前覆盖 SQLite 列类型（rowid 别名、STRICT、无类型列）、SQL Server 持久化计算列的显式 / 推断非空，以及 PostgreSQL / SQL Server 序列（`sequence`）的选项变更、范围收紧与 SQL Server 序列数据类型变更规划拦截
-- **合并自**：原 ADR 0018（2026-11-27，Issue #140、#141 方案 ③）、原 ADR 0019（2026-11-28，Issue #161，来源 PR #157）、原 ADR 10（2026-11-30，Issue #217、#173，PR #222、#223），以及 Issue #224（SQL Server 序列数据类型变更收敛）
+- **领域 / 范围**：各方言的引擎真实语义边界；目前覆盖 SQLite 列类型与主键/唯一约束语义（rowid 别名、STRICT、无类型列、列类型读回保真、非 rowid 别名主键与同列序 `UNIQUE` 合并）、SQL Server 持久化计算列的显式 / 推断非空，以及 PostgreSQL / SQL Server 序列（`sequence`）的选项变更、范围收紧与 SQL Server 序列数据类型变更规划拦截
+- **合并自**：原 ADR 0018（2026-11-27，Issue #140、#141 方案 ③）、原 ADR 0019（2026-11-28，Issue #161，来源 PR #157）、原 ADR 10（2026-11-30，Issue #217、#173，PR #222、#223），以及 Issue #177、#179（SQLite 主键/唯一合并与列类型校验）与 Issue #224（SQL Server 序列数据类型变更收敛）
 - **重审触发条件**：发现新的“写法不同但被当作相同”或“系统目录分不出两种声明”的方言语义；SQL Server 提供能区分显式与推断非空的系统目录信息；实际业务中频繁出现需要在目标库原地重置序列起点、跨起始值收紧范围或原地变更 SQL Server 序列数据类型的强诉求，或因其他高阶迁移场景决定统一引入“发布前编辑待冻结迁移脚本”能力
 
 ## 原则
 
 按每种方言**真实的数据库语义**建模，不用规范化去抹平差异。规范化只允许改变不影响语义的写法（与 [07-normalization-and-verification.md](07-normalization-and-verification.md)“版本模型里只存数据库的写法”一致）。比较时不加任何容忍。
 
-## 1. SQLite：列类型按声明原样保留
+## 1. SQLite：列类型按声明原样保留与主键/唯一约束语义保真
 
 **背景**：原先把 `int` / `bigint` / `bool` / `boolean` 等折叠成 `INTEGER`、`varchar` / `clob` 折成 `TEXT`、`double` / `float` 折成 `REAL`、`decimal` 折成 `NUMERIC`，空类型在不同位置分别是 `''`、`TEXT`、`ANY`。这些写法在 SQLite 里并不等价：
 
 - **rowid 别名**：只有声明类型恰为 `INTEGER` 的单列主键才是 rowid 别名。`INT` / `BIGINT PRIMARY KEY` 不是：非 STRICT 表里能存 `NULL` 和非整数值，也不能加 `AUTOINCREMENT`。折叠后任何一次 12 步重建都会静默把主键变成 rowid 别名，存量有非整数值时拷贝数据直接 `datatype mismatch`（#140）。
 - **亲和性**：`BOOLEAN` 是 NUMERIC 亲和性而不是 INTEGER；非 STRICT 表里不写类型的列是 BLOB 亲和性（值原样保存），`ANY` 是 NUMERIC 亲和性，`TEXT` 是 TEXT 亲和性——三者不是同一列。
 - **三套口径**：模型、规范化、读回各给一种空类型，规划器必然要重建，执行读回必然 `readback_mismatch`（#141）。
+- **列类型读回失真与语义改写**：SQLite 读回 `PRAGMA table_xinfo` 时会剥离外层引号、截断引号后附加参数（如 `"varchar"(10)` 读回 `varchar`）、还原转义引号（如 `"a""b"` 读回 `a"b`），且会对无括号且 UTF-8 字节长度 >= 16 并以 `ALWAYS` 结尾的类型名执行 `GENERATED ALWAYS` 截断（如 `MY_STATUS_ALWAYS` 读回 `MY_STATUS_`，`GENERATED ALWAYS` 读回空串）；若允许这类形态或真正保留的 SQLite 列类型关键字写入模型，必然导致 DDL 语法错误、列约束语义被改写或读回不一致（#179）。
+- **非 rowid 别名主键与同列序 `UNIQUE` 合并**：SQLite 除常规表的单列 `INTEGER` rowid 别名主键外，都会为主键创建内部索引（`origin = 'pk'`），并把列及顺序完全相同的 `UNIQUE` 约束静默合并进主键索引而不生成独立 `origin = 'u'` 索引，导致快照读回丢失该 `UNIQUE` 约束（#177）。
 
 **决定**：
 
-1. **类型规范化只做不改语义的写法统一**：去首尾空白、压缩连续空白、整体大写；整段是一个带引号的普通类型名时去掉引号（与引擎读回一致）。不再有任何别名折叠（`bigint` 存为 `BIGINT`、`boolean` 存为 `BOOLEAN`、`varchar(255)` 存为 `VARCHAR(255)`）。函数幂等，模型写入与引擎读回走同一个函数。
+1. **类型规范化只做不改语义的写法统一**：去首尾空白、压缩连续空白、整体大写；整段是一个带引号的普通安全类型名（不含保留列类型关键字且不触发 `ALWAYS` 截断）时去掉引号（与引擎读回一致）。不再有任何别名折叠（`bigint` 存为 `BIGINT`、`boolean` 存为 `BOOLEAN`、`varchar(255)` 存为 `VARCHAR(255)`）。函数幂等，模型写入与引擎读回走同一个函数。
 2. **rowid 别名由声明类型决定**：`INTEGER` 单列主键是 rowid 别名并可用 `AUTOINCREMENT`；`INT` / `BIGINT` 等单列主键按原类型保留，建表与 12 步重建都输出原类型。IR 不另设 rowid 标记。`AUTOINCREMENT` 的写入校验与模型校验仍要求类型为 `INTEGER`。
 3. **STRICT 白名单按真实规则**：`INT`、`INTEGER`、`REAL`、`TEXT`、`BLOB`、`ANY`（不区分大小写）；`BIGINT`、`BOOLEAN` 等别名不再因折叠被放行。
 4. **非 STRICT 表保留无类型列**：`type: ''` 是合法的 SQLite 列定义，模型、规范化、快照读回、规划器与建表 / 重建 DDL（省略类型）统一为 `''`；所有写入入口都可以写入（宏需显式传空字符串，省略仍报缺少类型）。
 5. **STRICT 表继续拒绝无类型列**：写入、模型校验、给含无类型列的表开启 STRICT，都报错并说明 STRICT 只接受上述六种类型。其他方言的空类型规则不变（PG 枚举列 `typeRef` + `''` 仍表示非数组枚举）。
+6. **列类型保留关键字、`ALWAYS` 截断与特殊引号校验（Issue #179）**：
+   - 仅拒绝在 SQLite 真实语法中会引发错误、改写列约束语义或导致读回失真的那部分真正保留关键字（66 个非回退 / 列约束起始关键字，例如 `PRIMARY`、`NOT`、`NULL`、`UNIQUE`、`DEFAULT`、`CHECK`、`COLLATE`、`CONSTRAINT`、`REFERENCES`、`DEFERRABLE`、`AS`、`SELECT` 等），**不**误杀 SQLite 允许回退为普通标识符的其余关键字——因此 `TIMESTAMP WITH TIME ZONE`、`TIMESTAMP WITHOUT TIME ZONE`、`TIME WITHOUT TIME ZONE`、`KEY`、`GENERATED`、`ROW`、`TEMP`、`VIEW` 等均正常接受并无损往返；
+   - 拒绝无括号且 UTF-8 字节长度 >= 16 并以 `ALWAYS`（不区分大小写）结尾的类型名（如 `MY_STATUS_ALWAYS`、`GENERATED ALWAYS` 及多字节字符凑满 16 字节的同名形态），防止触发 SQLite 的 `GENERATED ALWAYS` 截断；带括号参数（如 `MY_STATUS_ALWAYS(10)`、`GENERATED ALWAYS(10)`）或 UTF-8 字节长度 <= 15（如 `ALWAYS`、`MY_STATU_ALWAYS`）不受截断影响，保持接受；
+   - 拒绝所有残留引号形态（空引号 `""` / `''` / `[]` / ` ` ``、带引号的保留关键字或触发 `ALWAYS` 截断的类型名、特殊带引号形态如 `"varchar"(10)` / `"a""b"` / `"123"` / `"a-b"` 及未规范化的带引号名）与非法类型语法（仅接受空串 `''`，或普通多词类型名 + 可选的 1–2 个有符号数字长度参数）；
+   - 所有写入入口、模型校验与 DDL 渲染统一强制上述不变量，并保留对照真实 `node:sqlite` 覆盖全部 SQLite 关键字的自动化守门测试。
+7. **非 rowid 别名主键不得与同列顺序 `UNIQUE` 共存（Issue #177）**：
+   - 除常规（非 `WITHOUT ROWID`）表的单列 `INTEGER` 主键（rowid 别名）外，任何主键（包括单列 `INT` / `BIGINT` / `TEXT` / 无类型主键、任意 `WITHOUT ROWID` 表主键，以及所有复合主键）均禁止与列及顺序完全相同的 `UNIQUE` 约束共存；
+   - 常规表的单列 `INTEGER` rowid 别名主键与同列 `UNIQUE`、以及复合主键与列顺序不同的 `UNIQUE`（如 `PK(a, b)` 与 `UNIQUE(b, a)`，含 `WITHOUT ROWID` 表）不会被 SQLite 合并，继续放行；
+   - 所有写入入口（增删改唯一约束、主键、`WITHOUT ROWID` 表选项、主键列类型以及建表宏）与模型校验统一强制该不变量，且变更失败时不得部分改写列可空性或 `AUTOINCREMENT` 等既有状态。
 
-**边界**：只改 SQLite，其他方言的类型规范化不变。带引号且不是整段普通类型名的写法不做特殊处理，差异由验证的读回核对暴露。
+**边界**：本节规则仅作用于 SQLite，其他方言的类型规范化与约束规则不变。
 
 ## 2. SQL Server：持久化计算列的显式 NOT NULL 与引擎推断的非空分开存
 

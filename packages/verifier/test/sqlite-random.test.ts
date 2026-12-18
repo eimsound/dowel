@@ -206,19 +206,6 @@ const mutateSqlite = (m: Model, r: () => number): boolean => {
           });
         } else {
           const nextWithout = !t.ext?.sqlite?.withoutRowid;
-          if (nextWithout) {
-            const pk = E.childrenOf(m, t.id, 'primaryKey')[0];
-            if (
-              pk &&
-              E.childrenOf(m, t.id, 'unique').some(
-                (u) =>
-                  u.columns.length === pk.columns.length &&
-                  u.columns.every((cid) => pk.columns.includes(cid)),
-              )
-            ) {
-              return false;
-            }
-          }
           E.setTableExt(m, t.id, {
             sqlite: {
               ...(t.ext?.sqlite ?? {}),
@@ -255,11 +242,8 @@ const mutateSqlite = (m: Model, r: () => number): boolean => {
         const cols = E.columnsOf(m, t.id).filter((x) => !x.generated);
         const c = pick(cols, r);
         if (!c) return false;
-        // 避免和已有同列 UNIQUE 或单列 PRIMARY KEY 重复（WITHOUT ROWID 表上 SQLite 会把与主键同列的 UNIQUE 合并进 pk）
-        if (
-          E.childrenOf(m, t.id, 'unique').some((u) => u.columns.length === 1 && u.columns[0] === c.id) ||
-          E.childrenOf(m, t.id, 'primaryKey').some((p) => p.columns.length === 1 && p.columns[0] === c.id)
-        ) {
+        // 避免和已有同列 UNIQUE 重复（与非 rowid 别名 PK 同列序的 UNIQUE 由核心写入层校验拦截）
+        if (E.childrenOf(m, t.id, 'unique').some((u) => u.columns.length === 1 && u.columns[0] === c.id)) {
           return false;
         }
         E.addUnique(m, t.id, [c.id]);
