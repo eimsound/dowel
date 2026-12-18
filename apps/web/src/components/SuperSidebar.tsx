@@ -281,7 +281,7 @@ const ContextSwitcher = ({ me, myGroups }: { me: Me; myGroups: GroupInfo[] }) =>
 
   const recentItems = useMemo(() => {
     if (!open) return [];
-    const stored = getRecentProjects();
+    const stored = getRecentProjects(me.id);
     const visible = projects.data;
     if (!visible) return stored.slice(0, 5);
     const byId = new Map(visible.map((p) => [p.id, p]));
@@ -302,7 +302,7 @@ const ContextSwitcher = ({ me, myGroups }: { me: Me; myGroups: GroupInfo[] }) =>
       groupName: p.group.name,
       pid: p.id,
     }));
-  }, [open, projects.data]);
+  }, [open, me.id, projects.data]);
 
   const closeFromLink = () => {
     skipRestore.current = true;

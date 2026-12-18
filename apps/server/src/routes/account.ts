@@ -181,10 +181,10 @@ export const registerMe = (app: Hono<Env>, ctx: AppContext) => {
         throw new HTTPException(400, { message: '新密码不能与临时密码相同' });
       }
       const hash = await hashPassword(b.newPassword);
-      // 条件更新：防止并发改密请求覆写刚设好的新密码
+      // 条件更新：同时校验 must_change_password 与旧 password_hash，防止并发改密或管理员并发重置临时密码后被旧请求覆写
       const updated = await db.query<{ id: string }>(
-        'update users set password_hash = $2, must_change_password = $3 where id = $1 and must_change_password = $4 returning id',
-        [me.id, hash, false, true],
+        'update users set password_hash = $2, must_change_password = $3 where id = $1 and must_change_password = $4 and password_hash = $5 returning id',
+        [me.id, hash, false, true, row.password_hash],
       );
       if (!updated.length) throw new HTTPException(409, { message: '密码已经被修改，请刷新后重试' });
       await revokeSessions(db, me.id, sessionToken(c));

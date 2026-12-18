@@ -356,14 +356,14 @@ export const AppShell = ({
   // 记录最近访问项目，供上下文切换器使用
   useEffect(() => {
     if (!project) return;
-    recordRecentProject({
+    recordRecentProject(me.id, {
       owner: project.owner,
       slug: project.slug,
       name: project.name,
       groupName: project.groupName ?? project.owner,
       pid: project.pid,
     });
-  }, [project]);
+  }, [me.id, project]);
 
   // 导航抽屉：打开时聚焦关闭按钮、Esc 关闭；手动/Esc/遮罩关闭后焦点归还打开按钮
   const hadNavDrawer = useRef(false);

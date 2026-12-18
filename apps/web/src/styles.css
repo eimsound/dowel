@@ -580,7 +580,7 @@ dialog::backdrop {
     padding: 0 6px;
     border-radius: 4px;
     background: var(--surface-active);
-    /* text-3 在深色下对比度只有 4.41（axe 要求 4.5）：用 text-2 */
+    /* text-3 在深色背景上偏淡，用 text-2 保持标签清晰 */
     color: var(--text-2);
     font-size: 10px;
     font-weight: 500;

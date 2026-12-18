@@ -24,7 +24,7 @@ Open the New project wizard (`/new`), select the project's dialect, and choose T
 Before writing any restored records to the platform database, Dowel verifies the entire merged version chain in chronological order from `v0` to `vN` in this instance's shadow database.
 
 - SQLite projects use the built-in `:memory:` shadow database.
-- PostgreSQL, MySQL, and SQL Server projects require a dedicated shadow database URL or checking Allow a shadow database on the same instance in the wizard, as production environments disallow same-instance shadow databases by default.
+- PostgreSQL, MySQL, and SQL Server projects prefer same-instance shadow databases by default in the wizard (**Allow a shadow database on the same instance** is pre-checked); for production resource isolation, you can uncheck it or enter a dedicated shadow database URL.
 - If no usable shadow database is found or any version fails upgrade or rollback round-trip verification, takeover aborts without touching the platform database or claiming target databases and reports the failing version and reason.
 - Once every version passes, each restored version stores `verified_at` and its verification report tagged as Restored, ready for execution and rollback.
 

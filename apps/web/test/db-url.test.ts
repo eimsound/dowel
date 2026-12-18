@@ -90,6 +90,63 @@ describe('parseDbUrl 与 formatDbUrl', () => {
     expect(fields?.host).toBe('::1');
     expect(fields?.port).toBe('5432');
     expect(formatDbUrl(fields!, 'pg')).toBe(url);
+
+    const fullIpv6 = 'postgres://user:pw@[2001:db8::1]/app';
+    const f2 = parseDbUrl(fullIpv6, 'pg');
+    expect(f2?.host).toBe('2001:db8::1');
+    expect(f2?.port).toBe('');
+    expect(formatDbUrl(f2!, 'pg')).toBe(fullIpv6);
+
+    expect(
+      formatDbUrl({ ...emptyDbUrlFields('pg'), host: '2001:db8::1', port: '5433', database: 'app' }, 'pg'),
+    ).toBe('postgres://[2001:db8::1]:5433/app');
+    expect(
+      formatDbUrl({ ...emptyDbUrlFields('pg'), host: '[::1]', port: '5432', database: 'app' }, 'pg'),
+    ).toBe('postgres://[::1]:5432/app');
+    expect(
+      formatDbUrl({ ...emptyDbUrlFields('pg'), host: '[::1]:5433', port: '5432', database: 'app' }, 'pg'),
+    ).toBe('postgres://[::1]:5433/app');
+  });
+
+  test('PG 多主机列表与 host:port 边界不误包方括号、不重复拼端口', () => {
+    const multi = 'postgres://user:pw@h1:5432,h2:5433/app?target_session_attrs=read-write';
+    const f1 = parseDbUrl(multi, 'pg');
+    expect(f1?.host).toBe('h1:5432,h2:5433');
+    expect(f1?.port).toBe('');
+    expect(formatDbUrl(f1!, 'pg')).toBe(multi);
+
+    // 只有一个主机带端口的多主机列表也不拆坏端口
+    const partialMulti = 'postgres://user:pw@h1:5432,h2/app';
+    const f2 = parseDbUrl(partialMulti, 'pg');
+    expect(f2?.host).toBe('h1:5432,h2');
+    expect(f2?.port).toBe('');
+    expect(formatDbUrl(f2!, 'pg')).toBe(partialMulti);
+
+    // IPv6 多主机列表往返无损
+    const ipv6Multi = 'postgres://user:pw@[::1]:5432,[::2]:5433/app';
+    const f3 = parseDbUrl(ipv6Multi, 'pg');
+    expect(f3?.host).toBe('[::1]:5432,[::2]:5433');
+    expect(f3?.port).toBe('');
+    expect(formatDbUrl(f3!, 'pg')).toBe(ipv6Multi);
+
+    // 多主机列表在表单里自带 port 值时不追加尾部 :port
+    expect(
+      formatDbUrl(
+        { ...emptyDbUrlFields('pg'), host: 'h1:5432,h2:5433', port: '5432', database: 'app' },
+        'pg',
+      ),
+    ).toBe('postgres://h1:5432,h2:5433/app');
+
+    // host 字段直接写了 host:port 时不误判为 IPv6，也不再拼一次 :port
+    expect(
+      formatDbUrl({ ...emptyDbUrlFields('pg'), host: 'localhost:5433', port: '5432', database: 'app' }, 'pg'),
+    ).toBe('postgres://localhost:5433/app');
+    expect(
+      formatDbUrl({ ...emptyDbUrlFields('pg'), host: 'localhost:5433', port: '', database: 'app' }, 'pg'),
+    ).toBe('postgres://localhost:5433/app');
+
+    // 多主机里存在未闭合 IPv6 方括号时返回 null
+    expect(parseDbUrl('postgres://h1:5432,[::1/app', 'pg')).toBeNull();
   });
 
   test('空串清空全部字段，半截或协议不匹配连接串返回 null 且不抛错', () => {

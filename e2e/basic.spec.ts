@@ -75,14 +75,24 @@ test('建表、编辑、发布、生成并验证迁移', async ({ browser }) => 
   await expect(page.getByRole('list', { name: '升级脚本' })).toContainText('CREATE TABLE public.orders');
   await page.getByRole('button', { name: '编辑脚本' }).click();
   await page.getByRole('button', { name: '添加一步' }).click();
+  // 空步骤不能保存：保存按钮标为 aria-disabled（仍可聚焦）并关联空步骤提示
+  const saveSteps = page.getByRole('button', { name: '保存脚本' });
+  await expect(saveSteps).toHaveAttribute('aria-disabled', 'true');
+  expect(await saveSteps.evaluate((el) => el.hasAttribute('disabled'))).toBe(false);
+  await saveSteps.focus();
+  await expect(saveSteps).toBeFocused();
+  await expect(saveSteps).toHaveAccessibleDescription(/有空的步骤.*升级脚本第 \d+ 步/);
+  await saveSteps.click({ force: true });
+  await expect(page.getByText('脚本已保存，版本回到未验证')).toHaveCount(0);
   // 新加的一步在最后（v1 本来有建表、加约束等几步）
   await page
     .getByRole('textbox', { name: /^升级脚本第 \d+ 步$/ })
     .last()
     .click();
   await page.keyboard.type('SELECT 1');
+  await expect(saveSteps).not.toHaveAttribute('aria-disabled');
   await page.getByRole('checkbox', { name: '非事务' }).last().check();
-  await page.getByRole('button', { name: '保存脚本' }).click();
+  await saveSteps.click();
   await expect(page.getByText('脚本已保存，版本回到未验证')).toBeVisible();
   await expect(page.locator('.risk', { hasText: '人工编辑' })).toBeVisible();
   await expect(page.locator('.risk', { hasText: '未验证' })).toBeVisible();

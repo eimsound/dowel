@@ -71,6 +71,23 @@ const safeDecode = (raw: string): string => {
   }
 };
 
+const isBareIpv6 = (host: string): boolean => {
+  if (!host || host.includes(',') || (host.startsWith('[') && host.endsWith(']'))) return false;
+  const firstColon = host.indexOf(':');
+  if (firstColon < 0 || host.indexOf(':', firstColon + 1) < 0) return false;
+  return /^[0-9a-fA-F:.]+(?:%[^/?#@,\s[\]]+)?$/.test(host);
+};
+
+const hasHostInlinePort = (host: string): boolean => {
+  if (!host || host.includes(',')) return false;
+  if (host.startsWith('[')) {
+    const close = host.indexOf(']');
+    return close > 0 && host[close + 1] === ':';
+  }
+  const firstColon = host.indexOf(':');
+  return firstColon >= 0 && firstColon === host.lastIndexOf(':');
+};
+
 /**
  * 解析连接串为结构化字段；空串返回全空字段，无法识别或正在输入中的半截地址返回 null。
  */
@@ -121,7 +138,13 @@ export const parseDbUrl = (rawUrl: string, dialect: Dialect): DbUrlFields | null
   let host = '';
   let port = '';
   const trimmedHostPort = hostPortRaw.trim();
-  if (trimmedHostPort.startsWith('[')) {
+  if (trimmedHostPort.includes(',')) {
+    // PostgreSQL 逗号分隔多主机列表（如 h1:5432,h2:5433 或 [::1]:5432,[::2]:5433）整体保留在 host 字段
+    for (const seg of trimmedHostPort.split(',')) {
+      if (seg.startsWith('[') && !seg.includes(']')) return null;
+    }
+    host = trimmedHostPort;
+  } else if (trimmedHostPort.startsWith('[')) {
     const end = trimmedHostPort.indexOf(']');
     if (end < 0) return null;
     host = trimmedHostPort.slice(1, end);
@@ -185,8 +208,9 @@ export const formatDbUrl = (fields: DbUrlFields, dialect: Dialect): string => {
     user !== '' || password !== ''
       ? `${encodeURIComponent(user)}${password !== '' ? `:${encodeURIComponent(password)}` : ''}@`
       : '';
-  const hostOut = host.includes(':') && !(host.startsWith('[') && host.endsWith(']')) ? `[${host}]` : host;
-  const portOut = port ? `:${port}` : '';
+  const multiHost = host.includes(',');
+  const hostOut = isBareIpv6(host) ? `[${host}]` : host;
+  const portOut = port && !multiHost && !hasHostInlinePort(host) ? `:${port}` : '';
   const dbOut = database ? `/${encodeURIComponent(database)}` : '';
   const queryOut = cleanParams ? `?${cleanParams}` : '';
 

@@ -1362,6 +1362,66 @@ describe.each([
       expect(await login('forced-window', winner)).toBeTruthy();
     },
   );
+
+  test.skipIf(skip)(
+    '临时密码强制改密 CAS：请求中途管理员重置临时密码时返回 409，绝不覆写新临时密码',
+    async () => {
+      const admin = await makeUser(db, 'cas-admin', { role: 'admin' });
+      const adminCookie = await login(admin.username);
+      const target = await makeUser(db, 'cas-target', {
+        password: 'temp-initial-pw',
+        mustChangePassword: true,
+      });
+      const userCookie = await login('cas-target', 'temp-initial-pw');
+
+      // 在强制改密的条件 UPDATE 执行前插入一次管理员重置密码，模拟请求中途 password_hash 发生变化
+      const origQuery = db.query.bind(db);
+      let injected = false;
+      db.query = (async <T = Record<string, unknown>>(sql: string, params?: unknown[]) => {
+        if (
+          !injected &&
+          sql.includes('update users set password_hash') &&
+          sql.includes('must_change_password')
+        ) {
+          injected = true;
+          db.query = origQuery;
+          const resetRes = await call(
+            'POST',
+            `/api/admin/users/${target.id}/reset-password`,
+            { password: 'admin-reset-temp-pw' },
+            adminCookie,
+          );
+          expect(resetRes.status).toBe(200);
+        }
+        return origQuery<T>(sql, params);
+      }) as typeof db.query;
+
+      try {
+        const staleChange = await call(
+          'POST',
+          '/api/me/password',
+          { newPassword: 'stale-user-new-pw' },
+          userCookie,
+        );
+        expect(injected).toBe(true);
+        expect(staleChange.status).toBe(409);
+      } finally {
+        db.query = origQuery;
+      }
+
+      // 旧强制改密请求未覆写密码：管理员刚设的新临时密码仍有效且 mustChangePassword 仍为 true
+      expect(
+        (await call('POST', '/api/auth/login', { username: 'cas-target', password: 'stale-user-new-pw' }))
+          .status,
+      ).toBe(401);
+      const afterReset = await call('POST', '/api/auth/login', {
+        username: 'cas-target',
+        password: 'admin-reset-temp-pw',
+      });
+      expect(afterReset.status).toBe(200);
+      expect(afterReset.data.mustChangePassword).toBe(true);
+    },
+  );
 });
 
 test('DOWEL_ADMIN_* 启动校验与首次启动 0600 临时密码文件日志契约', async () => {

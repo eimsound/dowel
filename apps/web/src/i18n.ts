@@ -487,7 +487,7 @@ const zh = {
       '给出项目所在的数据库（可以在“关联数据库”里添加多个环境，例如 dev 和 prod）。Dowel 读取库里 dowel_* 历史表登记过的项目，选一个，从中恢复完整的版本链和环境。',
     shadowTitle: '影子库验证配置',
     shadowHint:
-      '接手会在写入平台前用本实例影子库逐版本闭环验证整条历史链。生产环境默认不在同实例建影子库，请为至少一个环境填写独立影子库连接串，或勾选允许同实例影子库。',
+      '接手会在写入平台前用本实例影子库逐版本闭环验证整条历史链。默认优先使用同实例影子库；如需隔离生产实例资源，可取消勾选「允许在同一实例上建影子库」并填写独立影子库连接串（至少保留一个可用影子库）。',
     shadowMissingWarn:
       '当前所有环境均为生产环境且未配置可用影子库：请先为至少一个环境填写独立影子库连接串，或勾选允许在同一实例上建影子库，否则接手会被拒绝。',
     sumVerify: '写入平台前将在影子库按版本顺序逐个验证整条历史链；验证不通过会直接拒绝接手。',
@@ -1366,7 +1366,7 @@ const zh = {
     envAllowSame: '允许在同一实例上建影子库',
     envShadowUrl: '单独的影子库连接串（可选，必须是空库）',
     envShadowHint:
-      '留空时，会在目标实例自动创建 {原库名}_dowel 影子库（生产环境需勾选「允许在同一实例上建影子库」）；也可填写独立空库连接串。',
+      '留空时，默认优先在目标实例自动创建 {原库名}_dowel 影子库；如需隔离生产实例资源，可取消勾选「允许在同一实例上建影子库」或填写独立空库连接串。',
     mssqlTlsHint:
       'SQL Server 默认启用 TLS 加密。开发/测试环境使用自签名证书时，可在连接串追加 ?encrypt=true&trustServerCertificate=true；生产环境建议配置受信任的 CA 证书，不要关闭证书校验。',
     addEnvRun: '添加',
@@ -1464,7 +1464,6 @@ const zh = {
   },
   acc: {
     title: '个人设置',
-    panel: '个人设置导航',
     profile: '资料',
     password: '密码',
     identities: '登录方式',
@@ -1529,7 +1528,6 @@ const zh = {
     admin: '管理后台',
   },
   adm: {
-    panel: '管理后台导航',
     navUsers: '用户',
     navInvites: '邀请',
     navSignIn: '登录方式',
@@ -3005,7 +3003,7 @@ const en: typeof zh = {
       'Give the database(s) the project lives in (add several environments in "Databases", e.g. dev and prod). Dowel reads the projects registered in their dowel_* history tables; pick one to restore its full version chain and environments.',
     shadowTitle: 'Shadow database verification',
     shadowHint:
-      'Takeover verifies every version in the chain in a shadow database before writing to the platform. Production environments do not use a same-instance shadow by default: provide a separate shadow connection string or allow a same-instance shadow for at least one environment.',
+      'Takeover verifies every version in the chain in a shadow database before writing to the platform. Same-instance shadow databases are enabled by default; for production resource isolation, you can uncheck same-instance shadow and provide a separate shadow connection string (at least one environment must have a usable shadow database).',
     shadowMissingWarn:
       'All environments are production without an available shadow database: provide a separate shadow connection string or allow a same-instance shadow for at least one environment, otherwise takeover will be rejected.',
     sumVerify:
@@ -3930,7 +3928,7 @@ const en: typeof zh = {
     envAllowSame: 'Allow a shadow database on the same instance',
     envShadowUrl: 'Separate shadow database connection string (optional, must be empty)',
     envShadowHint:
-      'Leave blank to auto-create {database}_dowel on the target instance (production requires allowing a same-instance shadow DB), or enter a separate empty database URL.',
+      'Leave blank to prefer auto-creating {database}_dowel on the target instance; for production resource isolation, uncheck "Allow a shadow database on the same instance" or enter a separate empty database URL.',
     mssqlTlsHint:
       'SQL Server uses TLS encryption by default. For dev/test with self-signed certificates, append ?encrypt=true&trustServerCertificate=true; in production, configure a trusted CA certificate rather than disabling verification.',
     addEnvRun: 'Add',
@@ -4032,7 +4030,6 @@ const en: typeof zh = {
   },
   acc: {
     title: 'Personal settings',
-    panel: 'Personal settings navigation',
     profile: 'Profile',
     password: 'Password',
     identities: 'Sign-in methods',
@@ -4100,7 +4097,6 @@ const en: typeof zh = {
     admin: 'Admin',
   },
   adm: {
-    panel: 'Admin navigation',
     navUsers: 'Users',
     navInvites: 'Invites',
     navSignIn: 'Sign-in methods',

@@ -27,7 +27,7 @@ SQLite uses an in-process `:memory:` shadow database. PostgreSQL, MySQL, and SQL
 - **Shadow database resolution order.**
   1. An explicit separate shadow database URL configured on the environment.
   2. Automatic `{database}_dowel` database creation on the target database instance when no separate shadow URL is configured, truncated with a short hash if the name exceeds engine identifier length limits.
-- **Production isolation.** Environments marked as production refuse same-instance shadow database creation by default because verification and cleanup consume connections and disk I/O. Configure a separate shadow instance or explicitly check Allow a shadow database on the same instance in environment settings.
+- **Production isolation.** UI forms prefer same-instance shadow databases by default by pre-checking **Allow a shadow database on the same instance**. Because verification and cleanup consume connections and disk I/O, you can still uncheck that option on production environments or configure a dedicated shadow instance (`shadowUrl`) for resource isolation.
 - **Sentinel marker protection.** Dowel never wipes a non-empty database that lacks its own shadow marker:
   - PostgreSQL uses a database-level `COMMENT`.
   - MySQL uses a `__dowel_shadow_mark` sentinel table inside the shadow database.
@@ -43,7 +43,7 @@ SQLite uses an in-process `:memory:` shadow database. PostgreSQL, MySQL, and SQL
 When using managed databases such as AWS RDS, Aurora, Google Cloud SQL, Neon, Supabase, or Azure, configure an explicit `shadowUrl` pointing to a dedicated nearby or same-VPC instance matching the target major version.
 
 - **Lower network latency.** Round-trip verification and risk measurement perform multiple sequential database round trips. High public-internet latency slows publishing, SQL import, and normalization.
-- **Protect production capacity.** Production environments disallow same-instance shadow databases by default. A separate shadow instance runs full verification without touching production connections or I/O.
+- **Protect production capacity.** Verification and cleanup consume connections and disk I/O. Configuring a separate shadow instance (or unchecking **Allow a shadow database on the same instance** on production) runs full verification without touching production connections or I/O.
 
 #### PostgreSQL connection mode requirements {#pg-connection-mode}
 
