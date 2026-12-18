@@ -1,12 +1,15 @@
 import { defineConfig } from 'vitest/config';
 
 export default defineConfig({
+  // Vitest 会自动追加自身默认条件（['node', 'development|production']，并刻意排除 bundler 专用的 'module'），
+  // 因此这里只需前置 '@dowel/source'；若手动注入 'module'，Vitest 会经 --conditions=module 透传给 Node worker，
+  // 导致 Node 原生 ESM 加载器误选缺少 .js 后缀的 bundler 入口（如 @opentelemetry/api/build/esm/index.js）。
   resolve: {
-    conditions: ['@dowel/source', 'module', 'browser', 'development|production'],
+    conditions: ['@dowel/source'],
   },
   ssr: {
     resolve: {
-      conditions: ['@dowel/source', 'module', 'node', 'development|production'],
+      conditions: ['@dowel/source'],
     },
   },
   test: {
