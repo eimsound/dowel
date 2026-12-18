@@ -1399,15 +1399,78 @@ describe('SQL Server ALTER SEQUENCE: 禁止 RESTART WITH 与有效起点/边界�
     expect(bigOk.up).toContain('MINVALUE -9223372036854775807');
   });
 
-  it('修改序列数据类型仍走既有 DROP SEQUENCE + CREATE SEQUENCE 重建', () => {
-    const from = makeSeq({ type: 'integer', start: '1' });
-    const to = patchSeq(from, { type: 'bigint', start: '1' });
-    const steps = plan(from, to);
-    expect(steps.map((s) => s.kind)).toEqual(['dropSequence', 'createSequence']);
-    expect(steps[1]!.sql).toContain('AS bigint START WITH 1');
+  it('修改既有序列数据类型时双向抛出 PlanError（绝不静默 DROP SEQUENCE + CREATE SEQUENCE）', () => {
+    const typePairs: [SequenceOptions['type'], SequenceOptions['type'], string, string][] = [
+      ['smallint', 'integer', 'smallint', 'int'],
+      ['smallint', 'bigint', 'smallint', 'bigint'],
+      ['integer', 'bigint', 'int', 'bigint'],
+    ];
+
+    for (const [a, b, aSql, bSql] of typePairs) {
+      // 显式相同 start（如 '1'）
+      const fromExplicit = makeSeq({ type: a, start: '1' });
+      const toExplicit = patchSeq(fromExplicit, { type: b, start: '1' });
+      expect(() => plan(fromExplicit, toExplicit), `${a} -> ${b} explicit start`).toThrow(PlanError);
+      expect(() => plan(fromExplicit, toExplicit), `${a} -> ${b} explicit start`).toThrow(
+        new RegExp(
+          `不允许修改序列 dbo\\.order_seq 的数据类型（${aSql} -> ${bSql}）.*DROP SEQUENCE \\+ CREATE SEQUENCE`,
+        ),
+      );
+      expect(() => plan(toExplicit, fromExplicit), `${b} -> ${a} explicit start`).toThrow(PlanError);
+      expect(() => plan(toExplicit, fromExplicit), `${b} -> ${a} explicit start`).toThrow(
+        new RegExp(
+          `不允许修改序列 dbo\\.order_seq 的数据类型（${bSql} -> ${aSql}）.*DROP SEQUENCE \\+ CREATE SEQUENCE`,
+        ),
+      );
+
+      // start 为 null（默认边界与默认起点随类型不同）优先报数据类型错误而非起点/边界错误
+      const fromNull = makeSeq({ type: a, start: null });
+      const toNull = patchSeq(fromNull, { type: b, start: null });
+      expect(() => plan(fromNull, toNull), `${a} -> ${b} null start`).toThrow(PlanError);
+      expect(() => plan(fromNull, toNull), `${a} -> ${b} null start`).toThrow(
+        new RegExp(`不允许修改序列 dbo\\.order_seq 的数据类型（${aSql} -> ${bSql}）`),
+      );
+      expect(() => plan(toNull, fromNull), `${b} -> ${a} null start`).toThrow(PlanError);
+      expect(() => plan(toNull, fromNull), `${b} -> ${a} null start`).toThrow(
+        new RegExp(`不允许修改序列 dbo\\.order_seq 的数据类型（${bSql} -> ${aSql}）`),
+      );
+    }
+
+    // 即使被列 DEFAULT 引用或伴随其他选项修改/改名，也必须在规划期直接拦截，绝不静默拆建
+    const withRefFrom = emptyModel('mssql');
+    const dbo = createSchema(withRefFrom, 'dbo', 's-dbo');
+    const qRef = createSequence(withRefFrom, dbo, 'order_seq', { type: 'integer', start: '1' }, 'q-order');
+    const tRef = createTable(withRefFrom, dbo, 'orders', 't-orders');
+    addColumn(withRefFrom, tRef, {
+      id: 'c-id',
+      name: 'id',
+      type: 'bigint',
+      notNull: true,
+      default: { nextval: qRef },
+    });
+    const withRefTo = structuredClone(withRefFrom);
+    (withRefTo.objects['q-order'] as { options: SequenceOptions }).options.type = 'bigint';
+    renameSequence(withRefTo, qRef, 'order_seq_v2');
+    expect(() => plan(withRefFrom, withRefTo)).toThrow(PlanError);
+    expect(() => plan(withRefFrom, withRefTo)).toThrow(
+      /不允许修改序列 dbo\.order_seq_v2 的数据类型（int -> bigint）.*新建目标类型的序列并迁移引用/,
+    );
+    expect(() => plan(withRefTo, withRefFrom)).toThrow(PlanError);
+    expect(() => plan(withRefTo, withRefFrom)).toThrow(
+      /不允许修改序列 dbo\.order_seq 的数据类型（bigint -> int）/,
+    );
+
+    // 显式删除旧序列并新建同名目标类型序列（不同对象 ID，代表用户显式意图）仍合法生成 DROP + CREATE
+    const explicitDropCreateFrom = makeSeq({ type: 'integer', start: '1' });
+    const explicitDropCreateTo = emptyModel('mssql');
+    const dbo2 = createSchema(explicitDropCreateTo, 'dbo', 's-dbo');
+    createSequence(explicitDropCreateTo, dbo2, 'order_seq', { type: 'bigint', start: '1' }, 'q-order-new');
+    const explicitSteps = plan(explicitDropCreateFrom, explicitDropCreateTo);
+    expect(explicitSteps.map((s) => s.kind)).toEqual(['dropSequence', 'createSequence']);
+    expect(explicitSteps[1]!.sql).toContain('AS bigint START WITH 1');
   });
 
-  it('非法整数、INCREMENT BY 0 与 MINVALUE >= MAXVALUE 抛出 PlanError（含 ALTER / CREATE / 重建，绝不漏出 SyntaxError）', () => {
+  it('非法整数、INCREMENT BY 0 与 MINVALUE >= MAXVALUE 抛出 PlanError（含 ALTER / CREATE，绝不漏出 SyntaxError）', () => {
     const alterInvalidCases: {
       name: string;
       from: Partial<SequenceOptions>;
@@ -1477,7 +1540,7 @@ describe('SQL Server ALTER SEQUENCE: 禁止 RESTART WITH 与有效起点/边界�
       expect(() => plan(from, to), c.name).toThrow(c.pattern);
     }
 
-    // CREATE SEQUENCE（空库新建）与类型变更重建同样在规划期拦截 MINVALUE >= MAXVALUE
+    // CREATE SEQUENCE（空库新建）以及目标序列自身非法边界同样在规划期拦截 MINVALUE >= MAXVALUE
     const base = emptyModel('mssql');
     createSchema(base, 'dbo', 's-dbo');
     for (const [opts, pattern] of [
@@ -1489,10 +1552,12 @@ describe('SQL Server ALTER SEQUENCE: 禁止 RESTART WITH 与有效起点/边界�
       expect(() => plan(base, target)).toThrow(pattern);
     }
 
-    const rebuildFrom = makeSeq({ type: 'integer', start: '10' });
-    const rebuildTo = patchSeq(rebuildFrom, { type: 'bigint', min: '10', max: '10' });
-    expect(() => plan(rebuildFrom, rebuildTo)).toThrow(PlanError);
-    expect(() => plan(rebuildFrom, rebuildTo)).toThrow(/MINVALUE（10）不能大于或等于 MAXVALUE（10）/);
+    const invalidTypeChangeFrom = makeSeq({ type: 'integer', start: '10' });
+    const invalidTypeChangeTo = patchSeq(invalidTypeChangeFrom, { type: 'bigint', min: '10', max: '10' });
+    expect(() => plan(invalidTypeChangeFrom, invalidTypeChangeTo)).toThrow(PlanError);
+    expect(() => plan(invalidTypeChangeFrom, invalidTypeChangeTo)).toThrow(
+      /MINVALUE（10）不能大于或等于 MAXVALUE（10）/,
+    );
   });
 
   it('smallint（-32768 / 32767）序列边界覆盖合法修改、冗余 start 等价性与 PlanError 拦截', () => {

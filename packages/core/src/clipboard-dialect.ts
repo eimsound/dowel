@@ -273,6 +273,12 @@ export abstract class ClipboardNamespace {
   private readonly rules: ClipboardIdentRules;
   private readonly caseInsensitive: boolean;
   private readonly colsByTable = new Map<string, Set<string>>();
+  /**
+   * 推导名序列的下一待试探序号（高水位游标）：ClipboardNamespace 中表 / 约束 / 索引 / 关系 / 对象等命名空间只增不减，
+   * 对同一 `(scope, label, name1, name2)` 序列，所有 `< cursor` 的候选名均已确认被占用，直接从 `cursor` 起试探即可，
+   * 将同序列批量预占的复杂度从 O(N²) 降到均摊 O(1)（Issue #196）。
+   */
+  private readonly derivedCursors = new Map<string, number>();
 
   constructor(
     target: Model,
@@ -323,6 +329,34 @@ export abstract class ClipboardNamespace {
 
   /** 按方言推导名规则算出 mutator 将生成的名字并预占（表粒度批量规划，不经草稿模型） */
   abstract reserveDerivedName(input: DerivedNameInput): void;
+
+  /**
+   * 按单调递增游标从推导名序列中选出首个未占用候选名并立即写入命名空间。
+   * 调用方须保证：同一 `scope` 对应的 `isTaken` 判定只增不减，且 `reserve(chosen)` 会使 `isTaken(chosen)` 变为真。
+   */
+  protected reserveDerived(
+    scope: readonly string[],
+    label: string,
+    name1: string,
+    name2: string | null,
+    cand: (pass: number) => string,
+    isTaken: (candidate: string) => boolean,
+    reserve: (chosen: string) => void,
+  ): string {
+    const n2 = name2 || null;
+    let key = `${scope.length}:`;
+    for (const s of scope) key += `${s.length}:${s}\0`;
+    key += `${label.length}:${label}\0${name1.length}:${name1}\0${n2 === null ? '-' : `${n2.length}:${n2}`}`;
+    let pass = this.derivedCursors.get(key) ?? 0;
+    for (; ; pass++) {
+      const candidate = cand(pass);
+      if (!isTaken(candidate)) {
+        reserve(candidate);
+        this.derivedCursors.set(key, pass + 1);
+        return candidate;
+      }
+    }
+  }
 
   /**
    * 表粒度粘贴的一列：预占 addColumn 会推导出的附属名字（如 PG NOT NULL / IDENTITY 序列名、MSSQL 默认约束名），

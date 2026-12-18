@@ -18,7 +18,7 @@ import {
 } from './derived-names.ts';
 import type { Dialect, Model, Obj, Table } from './ir.ts';
 import type { MutableModelIndex } from './model-index.ts';
-import { colNs } from './naming-ns.ts';
+import { childNsDependsOnTable, colNs } from './naming-ns.ts';
 import {
   addNsOwner,
   type BaseNamingState,
@@ -136,6 +136,7 @@ export class OverlayNameTracker implements NamingView, MarkHost {
           changes.push({ id, prev, next });
         }
         // 第二阶段：腾出 / 撞名 / 输入变化
+        let batchSet: Set<string> | null = null;
         for (const { id, prev, next } of changes) {
           const prevKeys = new Set((prev?.entries ?? []).map(entryKey));
           const nextKeys = new Set((next?.entries ?? []).map(entryKey));
@@ -149,8 +150,14 @@ export class OverlayNameTracker implements NamingView, MarkHost {
               for (const r of this.ownerRoots(e.ns, e.name)) this.mark(r);
           }
           if (tableEntriesMoved(this.dialect, prev, next)) {
-            // 表换 schema / MSSQL 改名：子对象的条目随之变化，当作写入重新折叠
+            // 表换 schema / MSSQL 改名：仅把命名空间条目受父表属性影响、且本轮未折叠过的子对象重新折叠
+            batchSet ??= new Set(ids);
+            const prevTbl = { name: prev!.name!, parent: prev!.parent! };
+            const nextTbl = { name: next!.name!, parent: next!.parent! };
             for (const c of this.childIds(id)) {
+              if (batchSet.has(c)) continue;
+              const co = this.cur(c);
+              if (co && !childNsDependsOnTable(this.dialect, co, prevTbl, nextTbl)) continue;
               chargeDerivedNameWork(1);
               this.pending.add(c);
             }

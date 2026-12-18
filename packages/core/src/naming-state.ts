@@ -19,6 +19,7 @@ import {
 } from './derived-names.ts';
 import type { Dialect, Model, Obj, Table } from './ir.ts';
 import {
+  childNsDependsOnTable,
   colNs,
   nameEntriesOf,
   nsDependsOnTable,
@@ -123,14 +124,18 @@ export const snapOf = (
   };
 };
 
-/** 表的命名空间条目依赖它的属性（PG / MSSQL 换 schema，MSSQL 改名）：子对象条目要重算 */
+/** 表的命名空间条目依赖它的属性（PG / MSSQL 换 schema，MSSQL 改名）：受影响的子对象条目要重算 */
 export const tableEntriesMoved = (dialect: Dialect, prev: Snap | null, next: Snap | null): boolean =>
   prev?.kind === 'table' &&
   next?.kind === 'table' &&
+  prev.name !== null &&
+  prev.parent !== null &&
+  next.name !== null &&
+  next.parent !== null &&
   nsDependsOnTable(
     dialect,
-    { name: prev.name, parent: prev.parent } as Table,
-    { name: next.name, parent: next.parent } as Table,
+    { name: prev.name, parent: prev.parent },
+    { name: next.name, parent: next.parent },
   );
 
 // ───── 标脏规则（叠加层与基线共用） ─────
@@ -419,14 +424,19 @@ export class BaseNamingState implements NamingView, MarkHost {
     const extraPrev: (Snap | null)[] = [];
     const extraNext: (Snap | null)[] = [];
     const extraIds: string[] = [];
-    // 表换 schema / MSSQL 改名：未被改写的子对象条目也要重算
+    // 表换 schema / MSSQL 改名：未被改写、但命名空间条目依赖父表的子对象也要重算
     const inBatch = new Set(ids);
     for (let i = 0; i < ids.length; i++) {
-      if (!tableEntriesMoved(this.dialect, prevs[i]!, nexts[i]!)) continue;
+      const prev = prevs[i]!;
+      const next = nexts[i]!;
+      if (!tableEntriesMoved(this.dialect, prev, next)) continue;
+      const prevTbl = { name: prev.name!, parent: prev.parent! };
+      const nextTbl = { name: next.name!, parent: next.parent! };
       for (const cid of this.idx.childIds(ids[i]!)) {
         if (inBatch.has(cid)) continue;
-        inBatch.add(cid);
         const o = this.idx.getObj(cid);
+        if (o && !childNsDependsOnTable(this.dialect, o, prevTbl, nextTbl)) continue;
+        inBatch.add(cid);
         extraPrev.push(this.unregister(cid) ?? null);
         if (o) this.register(o);
         extraNext.push(o ? this.snaps.get(cid)! : null);
