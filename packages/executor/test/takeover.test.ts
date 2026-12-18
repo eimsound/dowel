@@ -1219,6 +1219,22 @@ describe('repairRisks：修复脚本的风险分类按规划器 step 的 kind，
     const ty = structuredClone(withEmail(base));
     (ty.objects['c-email'] as { type: string }).type = 'varchar(10)';
     expect(repairRisks(stepsOf(ty, withEmail(base)))).toMatchObject({ drops: 0, rewrites: 1 });
+    // PG 17+ 原地修改 STORED 生成列表达式：重写表
+    const genFrom = structuredClone(withEmail(base));
+    addColumn(genFrom, 't-users', {
+      name: 'email_len',
+      type: 'integer',
+      id: 'c-elen',
+      generated: { expr: 'length(email)', stored: true },
+    });
+    const genTo = structuredClone(genFrom);
+    (genTo.objects['c-elen'] as { generated: { expr: string; stored: boolean } }).generated = {
+      expr: 'char_length(email)',
+      stored: true,
+    };
+    const genSteps = stepsOf(genFrom, genTo);
+    expect(genSteps.map((s) => s.kind)).toEqual(['setGeneratedExpression']);
+    expect(repairRisks(genSteps)).toEqual({ drops: 0, constraints: 0, rewrites: 1, rebuilds: 0 });
   });
 
   test('重建不算删除：索引定义变了（先 drop 再 create 同一个索引）、枚举少了一个值（临时副本）、约束重建；真正的删除不受影响', () => {
@@ -1280,6 +1296,12 @@ describe('repairRisks：修复脚本的风险分类按规划器 step 的 kind，
       rebuilds: 0,
     });
     expect(repairRisks([it('x', 'ALTER TABLE public.a ALTER COLUMN b DROP NOT NULL')]).drops).toBe(0);
+    expect(repairRisks([it('x', 'ALTER TABLE public.a ALTER COLUMN g SET EXPRESSION AS (b * 2)')])).toEqual({
+      drops: 0,
+      constraints: 0,
+      rewrites: 1,
+      rebuilds: 0,
+    });
     expect(repairRisks([it('comment', "COMMENT ON TABLE public.a IS 'drop table later'")]).drops).toBe(0);
     expect(repairRisks([it('addColumn', 'ALTER TABLE public.a ADD COLUMN "drop" int')]).drops).toBe(0);
     expect(repairRisks([it('unresolvable', 'DROP TABLE boom')]).drops).toBe(0);

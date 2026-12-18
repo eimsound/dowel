@@ -26,6 +26,7 @@ export interface PgCapabilities {
   partitionedIdentity: boolean;
   partitionedExclusion: boolean;
   domainNotNullInConstraint: boolean;
+  setGeneratedExpression: boolean;
   virtualGenerated: boolean;
   namedNotNull: boolean;
   notNullNotValid: boolean;
@@ -40,6 +41,7 @@ export const pgCapabilities = (major: number): PgCapabilities => ({
   partitionedIdentity: major >= 17,
   partitionedExclusion: major >= 17,
   domainNotNullInConstraint: major >= 17,
+  setGeneratedExpression: major >= 17,
   virtualGenerated: major >= 18,
   namedNotNull: major >= 18,
   notNullNotValid: major >= 18,

@@ -5,9 +5,11 @@ import {
   addColumn,
   addPrimaryKey,
   addUnique,
+  type Column,
   createEnum,
   createSchema,
   createTable,
+  detachPartition,
   emptyModel,
   type Enum,
   MIN_PG_MAJOR,
@@ -22,6 +24,7 @@ import {
   renameTable,
   type Schema,
   setNotNull,
+  type Table,
 } from '@dowel/core';
 import {
   type Db,
@@ -333,7 +336,7 @@ describe.skipIf(!PG_URL)('PG 枚举换绑定时重建依赖对象（#160）', ()
 
     await build(db, m1);
     await db.exec(`INSERT INTO public.t (id) VALUES (1), (2)`);
-    await runSteps(db, plan(m1, m2));
+    await runSteps(db, r.up);
     const after = await boundEnums(db);
     expect(after.length).toBe(before.length);
     // 名字仍是 mood，但绑定的是原来的 tone（三个值）
@@ -347,7 +350,7 @@ describe.skipIf(!PG_URL)('PG 枚举换绑定时重建依赖对象（#160）', ()
     );
     expect(def[0]!.d).toMatch(/'ok'::(public\.)?mood/);
 
-    await runSteps(db, plan(m2, m1));
+    await runSteps(db, r.down);
     expect(new Set((await boundEnums(db)).map((r) => `${r.typ}=${r.labels}`))).toEqual(
       new Set(['mood=ok,sad']),
     );
@@ -397,12 +400,12 @@ describe.skipIf(!PG_URL)('PG 枚举换绑定时重建依赖对象（#160）', ()
 
     await build(db, m1);
     await db.exec(`INSERT INTO public.t (id) VALUES (1)`);
-    await runSteps(db, plan(m1, m2));
+    await runSteps(db, r.up);
     expect(new Set((await boundEnums(db)).map((r) => `${r.typ}=${r.labels}`))).toEqual(
       new Set(['mood=ok,sad,new']),
     );
     expect(await db.query(`SELECT id, k, g FROM public.t`)).toEqual([{ id: 1, k: 'ok', g: true }]);
-    await runSteps(db, plan(m2, m1));
+    await runSteps(db, r.down);
     expect(new Set((await boundEnums(db)).map((r) => `${r.typ}=${r.labels}`))).toEqual(
       new Set(['mood=ok,sad']),
     );
@@ -469,13 +472,13 @@ describe.skipIf(!PG_URL)('PG 枚举换绑定时重建依赖对象（#160）', ()
 
     await build(db, m1);
     await db.exec(`INSERT INTO public.t (id) VALUES (1)`);
-    await runSteps(db, plan(m1, m2));
+    await runSteps(db, r.up);
     const after = await boundEnums(db);
     expect(after.length).toBeGreaterThanOrEqual(5);
     expect(new Set(after.map((row) => `${row.typ}=${row.labels}`))).toEqual(new Set(['mood=sad,ok']));
     expect(await db.query(`SELECT id, k, g FROM public.t`)).toEqual([{ id: 1, k: 'ok', g: false }]);
 
-    await runSteps(db, plan(m2, m1));
+    await runSteps(db, r.down);
     expect(new Set((await boundEnums(db)).map((row) => `${row.typ}=${row.labels}`))).toEqual(
       new Set(['mood=ok,sad']),
     );
@@ -605,7 +608,7 @@ describe.skipIf(!PG_URL)('PG 枚举换绑定时重建依赖对象（#160）', ()
     expect(rSwap.downDiff).toEqual([]);
     expect(rSwap.up.some((s) => s.sql === 'DROP VIEW public.v')).toBe(true);
     await build(db, m1);
-    await runSteps(db, plan(m1, directSwap));
+    await runSteps(db, rSwap.up);
     const colsAfterSwap = await db.query<{ col: string; typ: string; labels: string }>(`
       SELECT a.attname AS col, t.typname AS typ,
              (SELECT string_agg(enumlabel, ',' ORDER BY enumsortorder) FROM pg_enum WHERE enumtypid = t.oid) AS labels
@@ -1061,5 +1064,407 @@ describe.skipIf(!PG_URL)('PG 枚举换绑定时重建依赖对象（#160）', ()
       expect(r.upDiff).toEqual([]);
       expect(r.downDiff).toEqual([]);
     }
+  });
+});
+
+// #184：PG 17+ STORED 生成列原地 SET EXPRESSION AS，保留物理列位置 attnum、依赖对象与风险识别，并对不支持场景安全回退
+describe.skipIf(!PG_URL)('PG 17+ STORED 生成列原地 SET EXPRESSION AS（#184）', () => {
+  const colOrderOf = (snap: Awaited<ReturnType<typeof readSnapshot>>, tableKey: string): string[] =>
+    Object.entries(snap.tables[tableKey]!.columns)
+      .sort((a, b) => a[1].attnum - b[1].attnum)
+      .map(([name]) => name);
+
+  const attnumsOf = (
+    snap: Awaited<ReturnType<typeof readSnapshot>>,
+    tableKey: string,
+  ): Record<string, number> =>
+    Object.fromEntries(Object.entries(snap.tables[tableKey]!.columns).map(([name, c]) => [name, c.attnum]));
+
+  const loadDdl = async (db: Db, ddl: string): Promise<Model> => {
+    await resetShadow(db);
+    await db.exec('CREATE SCHEMA public');
+    await db.exec(ddl);
+    return importSnapshot(await readSnapshot(db));
+  };
+
+  test('PG 17+ 原地 SET EXPRESSION AS 保留 attnum、索引/约束/视图/注释、重算数据、识别高危表重写并双向 verify 零漂移；PG 16 冻结脚本回退同样零漂移', async () => {
+    const db = conn();
+    const major = (await readTestPgMajor(db))!;
+    const m1 = await loadDdl(
+      db,
+      `CREATE TABLE public.orders (
+         a integer NOT NULL,
+         g integer GENERATED ALWAYS AS (a * 2) STORED NOT NULL,
+         tail text
+       );
+       COMMENT ON COLUMN public.orders.g IS 'computed total';
+       ALTER TABLE public.orders ADD CONSTRAINT orders_g_chk CHECK (g > 0);
+       ALTER TABLE public.orders ADD CONSTRAINT orders_g_uq UNIQUE (g);
+       CREATE INDEX orders_g_idx ON public.orders (g);
+       CREATE VIEW public.v_orders AS SELECT a, g, tail FROM public.orders`,
+    );
+    const gCol = Object.values(m1.objects).find((o): o is Column => o.kind === 'column' && o.name === 'g')!;
+    const m2 = structuredClone(m1);
+    (m2.objects[gCol.id] as Column).generated = { expr: '(a * 3)', stored: true };
+
+    const r = await verify(db, m1, m2);
+    expect(r.upDiff).toEqual([]);
+    expect(r.downDiff).toEqual([]);
+
+    if (major >= 17) {
+      expect(r.up).toEqual([
+        {
+          kind: 'setGeneratedExpression',
+          target: gCol.id,
+          sql: 'ALTER TABLE public.orders ALTER COLUMN g SET EXPRESSION AS ((a * 3))',
+        },
+      ]);
+      expect(r.down).toEqual([
+        {
+          kind: 'setGeneratedExpression',
+          target: gCol.id,
+          sql: 'ALTER TABLE public.orders ALTER COLUMN g SET EXPRESSION AS ((a * 2))',
+        },
+      ]);
+
+      // 风险分析实测：SET EXPRESSION AS 会重写表，须报 high 风险且 rewrites 包含 orders
+      const risks = await analyze(db, m1, r.up);
+      expect(risks).toHaveLength(1);
+      expect(risks[0]!.level).toBe('high');
+      expect(risks[0]!.rewrites.some((name) => name === 'orders' || name === 'public.orders')).toBe(true);
+    } else {
+      expect(r.up.some((s) => s.kind === 'dropColumn')).toBe(true);
+      expect(r.up.some((s) => s.kind === 'setGeneratedExpression')).toBe(false);
+    }
+
+    // 带数据执行 up / down 并核验 attnum 物理列位置与视图读数
+    await build(db, m1);
+    await db.exec(`INSERT INTO public.orders (a, tail) VALUES (10, 'ok')`);
+    const beforeSnap = await readSnapshot(db);
+    expect(colOrderOf(beforeSnap, 'public.orders')).toEqual(['a', 'g', 'tail']);
+    const beforeAttnums = attnumsOf(beforeSnap, 'public.orders');
+
+    await runSteps(db, r.up);
+    const afterUpSnap = await readSnapshot(db);
+    expect(await db.query(`SELECT a, g, tail FROM public.v_orders`)).toEqual([{ a: 10, g: 30, tail: 'ok' }]);
+    if (major >= 17) {
+      expect(attnumsOf(afterUpSnap, 'public.orders')).toEqual(beforeAttnums);
+      expect(colOrderOf(afterUpSnap, 'public.orders')).toEqual(['a', 'g', 'tail']);
+    }
+
+    await runSteps(db, r.down);
+    const afterDownSnap = await readSnapshot(db);
+    expect(await db.query(`SELECT a, g, tail FROM public.v_orders`)).toEqual([{ a: 10, g: 20, tail: 'ok' }]);
+    if (major >= 17) {
+      expect(attnumsOf(afterDownSnap, 'public.orders')).toEqual(beforeAttnums);
+      expect(colOrderOf(afterDownSnap, 'public.orders')).toEqual(['a', 'g', 'tail']);
+    }
+
+    // PG 16 冻结脚本在 PG 15–19 容器上也能双向验证零漂移
+    const r16 = await verify(db, m1, m2, { pgMajor: 16 });
+    expect(r16.up.some((s) => s.kind === 'setGeneratedExpression')).toBe(false);
+    expect(r16.up.some((s) => s.kind === 'dropColumn')).toBe(true);
+    expect(r16.upDiff).toEqual([]);
+    expect(r16.downDiff).toEqual([]);
+  });
+
+  test('回退与组合场景实测：引用列改类型、引用列被删、新增 NOT NULL 配合 COALESCE、分区父表与子分区重挂均零漂移', async () => {
+    const db = conn();
+    const major = (await readTestPgMajor(db))!;
+
+    // 1) 引用列 a 改类型（int -> bigint）同时 g 改为不再引用 a（b * 2）：旧表达式仍依赖 a，须回退 DROP+ADD
+    const mRefType1 = await loadDdl(
+      db,
+      `CREATE TABLE public.t_reftype (
+         a integer,
+         b integer,
+         g integer GENERATED ALWAYS AS (a * 2) STORED
+       )`,
+    );
+    const mRefType2 = structuredClone(mRefType1);
+    const colA = Object.values(mRefType2.objects).find(
+      (o): o is Column => o.kind === 'column' && o.name === 'a',
+    )!;
+    const colG = Object.values(mRefType2.objects).find(
+      (o): o is Column => o.kind === 'column' && o.name === 'g',
+    )!;
+    colA.type = 'bigint';
+    colG.generated = { expr: '(b * 2)', stored: true };
+    const rRefType = await verify(db, mRefType1, mRefType2);
+    expect(rRefType.up.some((s) => s.kind === 'setGeneratedExpression')).toBe(false);
+    expect(rRefType.upDiff).toEqual([]);
+    expect(rRefType.downDiff).toEqual([]);
+
+    // 2) 引用列 a 被删除同时 g 改为 b * 2：须回退 P3 DROP COLUMN g 再 P5 DROP COLUMN a
+    const mRefDrop1 = await loadDdl(
+      db,
+      `CREATE TABLE public.t_refdrop (
+         a integer,
+         b integer,
+         g integer GENERATED ALWAYS AS (a + b) STORED
+       )`,
+    );
+    const mRefDrop2 = structuredClone(mRefDrop1);
+    const dropA = Object.values(mRefDrop2.objects).find(
+      (o): o is Column => o.kind === 'column' && o.name === 'a',
+    )!;
+    const dropG = Object.values(mRefDrop2.objects).find(
+      (o): o is Column => o.kind === 'column' && o.name === 'g',
+    )!;
+    delete mRefDrop2.objects[dropA.id];
+    dropG.generated = { expr: '(b * 2)', stored: true };
+    const rRefDrop = await verify(db, mRefDrop1, mRefDrop2);
+    expect(rRefDrop.up.some((s) => s.kind === 'setGeneratedExpression')).toBe(false);
+    expect(rRefDrop.upDiff).toEqual([]);
+    expect(rRefDrop.downDiff).toEqual([]);
+
+    // 3) 可空列 g 同时改表达式为 COALESCE(a, 0) 并新增 NOT NULL：须先 SET EXPRESSION 再 SET NOT NULL，已有 NULL 行安全通过
+    const mNn1 = await loadDdl(
+      db,
+      `CREATE TABLE public.t_nn (
+         a integer,
+         g integer GENERATED ALWAYS AS (a) STORED,
+         tail text
+       )`,
+    );
+    const mNn2 = structuredClone(mNn1);
+    const nnG = Object.values(mNn2.objects).find((o): o is Column => o.kind === 'column' && o.name === 'g')!;
+    nnG.generated = { expr: 'COALESCE(a, 0)', stored: true };
+    setNotNull(mNn2, nnG.id, true);
+    const rNn = await verify(db, mNn1, mNn2);
+    expect(rNn.upDiff).toEqual([]);
+    expect(rNn.downDiff).toEqual([]);
+    await build(db, mNn1);
+    await db.exec(`INSERT INTO public.t_nn (a, tail) VALUES (NULL, 'x')`);
+    await runSteps(db, rNn.up);
+    expect(await db.query(`SELECT a, g, tail FROM public.t_nn`)).toEqual([{ a: null, g: 0, tail: 'x' }]);
+    if (major >= 17) {
+      expect(colOrderOf(await readSnapshot(db), 'public.t_nn')).toEqual(['a', 'g', 'tail']);
+    }
+
+    // 4) 分区父表 + 已挂载子分区 + 重挂边界子分区（带本地索引）：PG 17+ 级联与重挂均原地 SET EXPRESSION 并保留 attnum
+    const mPart1 = await loadDdl(
+      db,
+      `CREATE TABLE public.ev (
+         k integer NOT NULL,
+         a integer NOT NULL,
+         g integer GENERATED ALWAYS AS (a * 2) STORED NOT NULL,
+         tail text
+       ) PARTITION BY RANGE (k);
+       CREATE TABLE public.ev_1 PARTITION OF public.ev FOR VALUES FROM (0) TO (10);
+       CREATE TABLE public.ev_2 PARTITION OF public.ev FOR VALUES FROM (10) TO (20);
+       CREATE INDEX ev_2_g_local_idx ON public.ev_2 (g)`,
+    );
+    const mPart2 = structuredClone(mPart1);
+    const partG = Object.values(mPart2.objects).find(
+      (o): o is Column => o.kind === 'column' && o.name === 'g',
+    )!;
+    partG.generated = { expr: '(a * 4)', stored: true };
+    const ev2 = Object.values(mPart2.objects).find(
+      (o): o is Table => o.kind === 'table' && o.name === 'ev_2',
+    )!;
+    ev2.partitionOf = { parent: ev2.partitionOf!.parent, bound: 'FOR VALUES FROM (10) TO (30)' };
+
+    const rPart = await verify(db, mPart1, mPart2);
+    expect(rPart.upDiff).toEqual([]);
+    expect(rPart.downDiff).toEqual([]);
+
+    await build(db, mPart1);
+    await db.exec(`INSERT INTO public.ev (k, a, tail) VALUES (1, 5, 'a'), (15, 6, 'b')`);
+    await runSteps(db, rPart.up);
+    expect(await db.query(`SELECT k, a, g, tail FROM public.ev ORDER BY k`)).toEqual([
+      { k: 1, a: 5, g: 20, tail: 'a' },
+      { k: 15, a: 6, g: 24, tail: 'b' },
+    ]);
+    if (major >= 17) {
+      expect(rPart.up.some((s) => s.kind === 'dropColumn')).toBe(false);
+      const partSnap = await readSnapshot(db);
+      expect(colOrderOf(partSnap, 'public.ev')).toEqual(['k', 'a', 'g', 'tail']);
+      expect(colOrderOf(partSnap, 'public.ev_1')).toEqual(['k', 'a', 'g', 'tail']);
+      expect(colOrderOf(partSnap, 'public.ev_2')).toEqual(['k', 'a', 'g', 'tail']);
+    }
+  });
+
+  test('回退场景实测：生成列旧/新表达式引用普通↔生成互转列（两种列序及 P12h 子分区重挂）与混合大小写函数/域重建均零漂移', async () => {
+    const db = conn();
+
+    // 1) 覆盖 Case (a)（旧表达式引用普通→生成列）、Case (b)（新表达式引用生成→普通列，双向 verify 即覆盖！）与 Case (c)（P12h 重挂子分区）
+    //    在 g 在 x 之前 与 g 在 x 之后 两种物理列序下均执行零漂移
+    for (const gBeforeX of [true, false]) {
+      const colsDdl = gBeforeX
+        ? `a integer NOT NULL,
+           g integer GENERATED ALWAYS AS (x + 1) STORED,
+           x integer`
+        : `a integer NOT NULL,
+           x integer,
+           g integer GENERATED ALWAYS AS (x + 1) STORED`;
+
+      // 普通表：m1 -> m2 为 Case (a)，m2 -> m1 为 Case (b)
+      const m1 = await loadDdl(db, `CREATE TABLE public.t_regen_ref (${colsDdl})`);
+      const m2 = structuredClone(m1);
+      const xCol = Object.values(m2.objects).find((o): o is Column => o.kind === 'column' && o.name === 'x')!;
+      const gCol = Object.values(m2.objects).find((o): o is Column => o.kind === 'column' && o.name === 'g')!;
+      xCol.generated = { expr: '(a + 10)', stored: true };
+      gCol.generated = { expr: '(a * 2)', stored: true };
+
+      const rRegen = await verify(db, m1, m2);
+      expect(rRegen.up.some((s) => s.kind === 'setGeneratedExpression')).toBe(false);
+      expect(rRegen.down.some((s) => s.kind === 'setGeneratedExpression')).toBe(false);
+      expect(rRegen.upDiff).toEqual([]);
+      expect(rRegen.downDiff).toEqual([]);
+
+      await build(db, m1);
+      await db.exec(`INSERT INTO public.t_regen_ref (a, x) VALUES (5, 7)`);
+      await runSteps(db, rRegen.up);
+      expect(await db.query(`SELECT a, x, g FROM public.t_regen_ref`)).toEqual([{ a: 5, x: 15, g: 10 }]);
+      await runSteps(db, rRegen.down);
+      expect(await db.query(`SELECT a, x, g FROM public.t_regen_ref`)).toEqual([{ a: 5, x: null, g: null }]);
+
+      // 分区表 + 重挂子分区：Case (c) 双向 verify 同时覆盖子分区普通→生成与生成→普通
+      const mp1 = await loadDdl(
+        db,
+        `CREATE TABLE public.ev_regen (
+           k integer NOT NULL,
+           ${colsDdl}
+         ) PARTITION BY RANGE (k);
+         CREATE TABLE public.ev_regen_1 PARTITION OF public.ev_regen FOR VALUES FROM (0) TO (10)`,
+      );
+      const mp2 = structuredClone(mp1);
+      const pxCol = Object.values(mp2.objects).find(
+        (o): o is Column => o.kind === 'column' && o.name === 'x',
+      )!;
+      const pgCol = Object.values(mp2.objects).find(
+        (o): o is Column => o.kind === 'column' && o.name === 'g',
+      )!;
+      const part1 = Object.values(mp2.objects).find(
+        (o): o is Table => o.kind === 'table' && o.name === 'ev_regen_1',
+      )!;
+      pxCol.generated = { expr: '(a + 10)', stored: true };
+      pgCol.generated = { expr: '(a * 2)', stored: true };
+      part1.partitionOf = { parent: part1.partitionOf!.parent, bound: 'FOR VALUES FROM (0) TO (20)' };
+
+      const rPartRegen = await verify(db, mp1, mp2);
+      expect(rPartRegen.up.some((s) => s.kind === 'setGeneratedExpression')).toBe(false);
+      expect(rPartRegen.down.some((s) => s.kind === 'setGeneratedExpression')).toBe(false);
+      expect(rPartRegen.upDiff).toEqual([]);
+      expect(rPartRegen.downDiff).toEqual([]);
+    }
+
+    // 2) 混合大小写双引号函数 "CalcTax" 参数改名（P8b 先删后建）+ 存储生成列改表达式
+    const mFn1 = await loadDdl(
+      db,
+      `CREATE FUNCTION public."CalcTax"(x integer) RETURNS integer LANGUAGE sql IMMUTABLE AS $$ SELECT x + 1 $$;
+       CREATE TABLE public.t_mixed_fn (
+         a integer NOT NULL,
+         g integer GENERATED ALWAYS AS (public."CalcTax"(a)) STORED
+       )`,
+    );
+    const mFn2 = reconcileIds(
+      mFn1,
+      await loadDdl(
+        db,
+        `CREATE FUNCTION public."CalcTax"(y integer) RETURNS integer LANGUAGE sql IMMUTABLE AS $$ SELECT y + 2 $$;
+         CREATE TABLE public.t_mixed_fn (
+           a integer NOT NULL,
+           g integer GENERATED ALWAYS AS (public."CalcTax"(a) * 2) STORED
+         )`,
+      ),
+    );
+    const rFn = await verify(db, mFn1, mFn2);
+    expect(rFn.up.some((s) => s.kind === 'setGeneratedExpression')).toBe(false);
+    expect(rFn.down.some((s) => s.kind === 'setGeneratedExpression')).toBe(false);
+    expect(rFn.upDiff).toEqual([]);
+    expect(rFn.downDiff).toEqual([]);
+    await build(db, mFn1);
+    await db.exec(`INSERT INTO public.t_mixed_fn (a) VALUES (5)`);
+    await runSteps(db, rFn.up);
+    expect(await db.query(`SELECT a, g FROM public.t_mixed_fn`)).toEqual([{ a: 5, g: 14 }]);
+
+    // 3) 混合大小写双引号域 "Dom" 重建（P8b 先删后建）+ 存储生成列改表达式
+    const mDom1 = await loadDdl(
+      db,
+      `CREATE DOMAIN public."Dom" AS integer CHECK (VALUE >= 0);
+       CREATE TABLE public.t_mixed_dom (
+         a integer NOT NULL,
+         g integer GENERATED ALWAYS AS ((a)::public."Dom") STORED
+       )`,
+    );
+    const mDom2 = reconcileIds(
+      mDom1,
+      await loadDdl(
+        db,
+        `CREATE DOMAIN public."Dom" AS integer CHECK (VALUE > 0);
+         CREATE TABLE public.t_mixed_dom (
+           a integer NOT NULL,
+           g integer GENERATED ALWAYS AS (((a + 1))::public."Dom") STORED
+         )`,
+      ),
+    );
+    const rDom = await verify(db, mDom1, mDom2);
+    expect(rDom.up.some((s) => s.kind === 'setGeneratedExpression')).toBe(false);
+    expect(rDom.down.some((s) => s.kind === 'setGeneratedExpression')).toBe(false);
+    expect(rDom.upDiff).toEqual([]);
+    expect(rDom.downDiff).toEqual([]);
+    await build(db, mDom1);
+    await db.exec(`INSERT INTO public.t_mixed_dom (a) VALUES (5)`);
+    await runSteps(db, rDom.up);
+    expect(await db.query(`SELECT a, g FROM public.t_mixed_dom`)).toEqual([{ a: 5, g: 6 }]);
+  });
+
+  test('回退场景实测：解挂子分区并改生成列类型或按 PG 16 回退改表达式时，只发一次 ADD COLUMN 且执行与双向 verify 零漂移', async () => {
+    const db = conn();
+    const m1 = await loadDdl(
+      db,
+      `CREATE TABLE public.ev_detach (
+         k integer NOT NULL,
+         a integer NOT NULL,
+         g integer GENERATED ALWAYS AS (a * 2) STORED
+       ) PARTITION BY RANGE (k);
+       CREATE TABLE public.ev_detach_1 PARTITION OF public.ev_detach FOR VALUES FROM (0) TO (10)`,
+    );
+    const ev1Id = Object.values(m1.objects).find(
+      (o): o is Table => o.kind === 'table' && o.name === 'ev_detach_1',
+    )!.id;
+
+    // 1) 解挂子分区 + 修改生成列类型（integer -> bigint）：单次 ADD COLUMN，双向 verify 零漂移，真实数据执行通过
+    const mType = structuredClone(m1);
+    detachPartition(mType, ev1Id);
+    const gType = Object.values(mType.objects).find(
+      (o): o is Column => o.kind === 'column' && o.parent === ev1Id && o.name === 'g',
+    )!;
+    gType.type = 'bigint';
+    gType.generated = { expr: '((a * 2))::bigint', stored: true };
+
+    const rType = await verify(db, m1, mType);
+    expect(rType.up.some((s) => s.kind === 'setGeneratedExpression')).toBe(false);
+    expect(rType.up.filter((s) => s.kind === 'addColumn' && s.target === gType.id)).toHaveLength(1);
+    expect(rType.upDiff).toEqual([]);
+    expect(rType.downDiff).toEqual([]);
+
+    await build(db, m1);
+    await db.exec(`INSERT INTO public.ev_detach (k, a) VALUES (1, 5)`);
+    await runSteps(db, rType.up);
+    expect(await db.query(`SELECT k, a, g::text AS g FROM public.ev_detach_1`)).toEqual([
+      { k: 1, a: 5, g: '10' },
+    ]);
+
+    // 2) 解挂子分区 + 修改生成列表达式并按 pgMajor: 16 回退：单次 ADD COLUMN，双向 verify 零漂移，真实数据执行通过
+    const mExpr = structuredClone(m1);
+    detachPartition(mExpr, ev1Id);
+    const gExpr = Object.values(mExpr.objects).find(
+      (o): o is Column => o.kind === 'column' && o.parent === ev1Id && o.name === 'g',
+    )!;
+    gExpr.generated = { expr: '(a * 3)', stored: true };
+
+    const rExpr16 = await verify(db, m1, mExpr, { pgMajor: 16 });
+    expect(rExpr16.up.some((s) => s.kind === 'setGeneratedExpression')).toBe(false);
+    expect(rExpr16.up.filter((s) => s.kind === 'addColumn' && s.target === gExpr.id)).toHaveLength(1);
+    expect(rExpr16.upDiff).toEqual([]);
+    expect(rExpr16.downDiff).toEqual([]);
+
+    await build(db, m1);
+    await db.exec(`INSERT INTO public.ev_detach (k, a) VALUES (1, 5)`);
+    await runSteps(db, rExpr16.up);
+    expect(await db.query(`SELECT k, a, g FROM public.ev_detach_1`)).toEqual([{ k: 1, a: 5, g: 15 }]);
   });
 });

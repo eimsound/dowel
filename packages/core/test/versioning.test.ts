@@ -81,6 +81,7 @@ describe('describeTarget / targetInfo（ADR 0015 第 5 节：get_model 的目标
         partitionedIdentity: false,
         partitionedExclusion: false,
         domainNotNullInConstraint: false,
+        setGeneratedExpression: false,
         virtualGenerated: false,
         namedNotNull: false,
         notNullNotValid: false,
@@ -117,8 +118,13 @@ describe('describeTarget / targetInfo（ADR 0015 第 5 节：get_model 的目标
     },
   );
 
-  it('PG 18 门控特性按版本开启', () => {
+  it('PG 17/18 门控特性按版本开启', () => {
+    expect(describeTarget('pg', [170000])?.features).toMatchObject({
+      setGeneratedExpression: true,
+      virtualGenerated: false,
+    });
     expect(describeTarget('pg', [180000])?.features).toMatchObject({
+      setGeneratedExpression: true,
       virtualGenerated: true,
       uuidv7: true,
       repack: false,

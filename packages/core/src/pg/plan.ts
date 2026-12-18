@@ -2,7 +2,8 @@
 // 规划时维护一份“当前状态” cur：每生成一步就把它更新到执行这一步之后的样子，
 // 所以每条语句引用的都是当时实际存在的名字；结束时断言 cur 等于目标版本。
 
-import { exprReferences, normalizeAllPartitionFamilies, renameInExpr } from '../edit.ts';
+import { exprRefNames, refsHaveName } from '../derived-names.ts';
+import { normalizeAllPartitionFamilies, renameInExpr } from '../edit.ts';
 import type {
   Check,
   Column,
@@ -43,11 +44,13 @@ import { PlanError, type Step } from '../plan-types.ts';
 import { checkPgCompatibility, LATEST_PG_MAJOR, pgCapabilities, type PlanOptions } from './capabilities.ts';
 import {
   canonicalPgRoutineName,
+  columnRefs,
   isTrivia,
   type QualifiedRemap,
   qualifiedRefs,
   remapOpaqueObjectEnumRefs,
   remapQualifiedInExpr,
+  splitRoutineName,
   type Token,
   tokenize,
 } from './expr.ts';
@@ -952,13 +955,27 @@ const planWithIndexes = (
     const tc = get(to, toColId, 'column');
     if (!sameColType(tc, rc)) typeChanged.add(toColId);
   }
+  /** 按表达式文本缓存列引用集合（复用 derived-names 的 LRU 缓存并在单次 plan() 内去重，每条表达式至多分词一次） */
+  const exprRefsCache = new Map<string, ReadonlySet<string>>();
+  const exprRefs = (expr: string): ReadonlySet<string> => {
+    let hit = exprRefsCache.get(expr);
+    if (!hit) {
+      hit = exprRefNames('pg', expr, columnRefs);
+      exprRefsCache.set(expr, hit);
+    }
+    return hit;
+  };
   /** 表达式是否引用了某些列（按旧名或新名） */
   const exprTouches = (expr: string | null | undefined, colIds: Iterable<string>) => {
     if (!expr) return false;
-    const ids = identsIn(expr);
+    const refs = exprRefs(expr);
     for (const c of colIds) {
-      const names = [find(from, c)?.name, find(to, c)?.name, detachToRootCol.get(c)?.name];
-      if (names.some((n) => n && ids.has(n))) return true;
+      const n1 = find(from, c)?.name;
+      if (n1 && refsHaveName('pg', refs, n1)) return true;
+      const n2 = find(to, c)?.name;
+      if (n2 && n2 !== n1 && refsHaveName('pg', refs, n2)) return true;
+      const n3 = detachToRootCol.get(c)?.name;
+      if (n3 && n3 !== n1 && n3 !== n2 && refsHaveName('pg', refs, n3)) return true;
     }
     return false;
   };
@@ -981,32 +998,186 @@ const planWithIndexes = (
     }
   }
 
-  // 生成列：定义变了、或表达式引用的列类型变了 → 删掉重建（生成列的值可以重新算出，不丢数据）
+  /**
+   * 晚期对象：视图、触发器等，以及依赖了表、列、序列或其他晚期对象的早期种类（如返回表行类型的函数）。
+   * 按所在模型判断（from 里的对象用 from，to 里的用 to）。
+   */
+  const lateMemo = new Map<string, boolean>();
+  const isLate = (o: Opaque): boolean => {
+    const m = inTo(o.id) && to.objects[o.id] === o ? to : from;
+    const k = `${m === to ? 't' : 'f'}:${o.id}`;
+    const hit = lateMemo.get(k);
+    if (hit !== undefined) return hit;
+    lateMemo.set(k, false); // 防环
+    const late =
+      !EARLY_OPAQUE.has(o.objType) ||
+      o.deps.some((d) => {
+        const x = m.objects[d];
+        return (
+          x?.kind === 'table' ||
+          x?.kind === 'column' ||
+          x?.kind === 'sequence' ||
+          (x?.kind === 'opaque' && isLate(x))
+        );
+      });
+    lateMemo.set(k, late);
+    return late;
+  };
+
+  // 提前识别 P8b 要先删后建的早期不透明对象，供生成列判断是否能走 P12 原地 SET EXPRESSION AS（若旧表达式引用了它们，必须 P3 先删列否则 P8b DROP 失败）
+  const removedEarlyRoutinesBySig = new Map<string, Opaque>();
+  for (const w of fromIdx.allRef('opaque')) {
+    if (isLate(w) || !isRemoved(w.id) || !isRoutineOpaque(w)) continue;
+    const post = postP6Opaque(w);
+    removedEarlyRoutinesBySig.set(`${w.parent}\u0000${canonicalPgRoutineName(post.name)}`, w);
+  }
+  const earlyRedefDrops: Opaque[] = [];
+  const earlyRedefDropIds = new Set<string>();
+  const earlyReplacedInPlace = new Set<string>();
+  const earlyReplacedBy = new Map<string, Opaque>();
+  const addEarlyRedefDrop = (w: Opaque) => {
+    if (earlyRedefDropIds.has(w.id)) return;
+    earlyRedefDropIds.add(w.id);
+    earlyRedefDrops.push(w);
+  };
+  for (const o of toIdx.allRef('opaque')) {
+    if (isLate(o)) continue;
+    if (inFrom(o.id)) {
+      if (!opaqueChanged.has(o.id)) continue;
+      const w = was(o);
+      if (!isLate(w) && earlyNeedsDropBeforeCreate(postP6Opaque(w), o)) addEarlyRedefDrop(w);
+      continue;
+    }
+    if (!isRoutineOpaque(o)) continue;
+    const sigKey = `${o.parent}\u0000${canonicalPgRoutineName(o.name)}`;
+    const matched = removedEarlyRoutinesBySig.get(sigKey);
+    if (!matched) continue;
+    earlyReplacedBy.set(matched.id, o);
+    const post = postP6Opaque(matched);
+    const commentDropped = post.ddl.length > 1 && o.ddl.length < post.ddl.length;
+    if (commentDropped || earlyNeedsDropBeforeCreate(post, o)) {
+      addEarlyRedefDrop(matched);
+    } else {
+      earlyReplacedInPlace.add(matched.id);
+    }
+  }
+  const opaqueBaseName = (o: Opaque): string => {
+    const raw = (isRoutineOpaque(o) ? (splitRoutineName(o.name)?.[0] ?? o.name) : o.name).trim();
+    if (raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2)
+      return raw.slice(1, -1).replaceAll('""', '"');
+    return raw;
+  };
+  const earlyRedefDropNames = new Set(earlyRedefDrops.map(opaqueBaseName));
+  const mentionsEarlyRedefDrop = (expr: string | null | undefined): boolean => {
+    if (!expr || earlyRedefDropNames.size === 0) return false;
+    const ids = identsIn(expr);
+    for (const n of earlyRedefDropNames) if (ids.has(n)) return true;
+    return false;
+  };
+
+  const mentionsRebuiltEnum = (expr: string | null | undefined) => {
+    if (!expr || !enumRebuild.size) return false;
+    const ids = identsIn(expr);
+    return [...enumRebuild].some(
+      (e) => ids.has(was(from.objects[e] as Enum).name) || ids.has((to.objects[e] as Enum).name),
+    );
+  };
+
+  // P5 要删的列名（按表索引）：旧生成列表达式若引用了将被删除的列，无法留在 P12 原地 SET EXPRESSION，须在 P3 先删列再在 P12g 重建
+  const removedColNamesByTable = new Map<string, Set<string>>();
+  const addRemovedColName = (tableId: string, name: string) => {
+    let set = removedColNamesByTable.get(tableId);
+    if (!set) removedColNamesByTable.set(tableId, (set = new Set()));
+    set.add(name);
+  };
+  for (const o of removed) {
+    if (o.kind === 'column' && !attachKeptCols.has(o.id)) addRemovedColName(o.parent, o.name);
+  }
+  for (const tId of detaching) {
+    const detMap = detachRootToNewCol.get(tId);
+    for (const rc of columnsOf(from, rootTableId(from, tId))) {
+      if (!detMap?.has(rc.id)) addRemovedColName(tId, rc.name);
+    }
+  }
+  const exprTouchesDroppedCol = (expr: string | null | undefined, tableId: string): boolean => {
+    if (!expr || removedColNamesByTable.size === 0) return false;
+    const direct = removedColNamesByTable.get(tableId);
+    const root = rootTableId(from, tableId);
+    const rootSet =
+      !detaching.has(tableId) && root !== tableId ? removedColNamesByTable.get(root) : undefined;
+    if (!direct && !rootSet) return false;
+    const refs = exprRefs(expr);
+    if (direct) for (const n of direct) if (refsHaveName('pg', refs, n)) return true;
+    if (rootSet) for (const n of rootSet) if (refsHaveName('pg', refs, n)) return true;
+    return false;
+  };
+
+  // 生成列分为两类：
+  // 1. setGeneratedExpr（PG 17+ 原地 ALTER COLUMN ... SET EXPRESSION AS，保留物理列位置 attnum 与已有索引/约束/视图）：
+  //    仅当新旧两侧均为 STORED 生成列、列自身类型/排序规则不变、不涉及被改类型或被删列、不依赖 P8/P8b 要删的枚举或早期对象时启用；
+  // 2. regen（P3 DROP COLUMN + P12g ADD COLUMN）：PG < 17、类型变更、STORED↔VIRTUAL/普通列互转，或存在阻塞原地更新的依赖时回退。
   const regen = new Set<string>();
+  const setGeneratedExpr = new Set<string>();
+  const classifyGeneratedCol = (c: Column, w: Column, mwGen: Column['generated'], sourceColId: string) => {
+    if (!c.generated && !w.generated) return;
+    const exprChanged = !sameGenerated(c.generated, mwGen);
+    const tableTypeChanged = typeChanged.size > 0 ? colsOfTable(c.parent, typeChanged) : [];
+    const tableEnumCols = enumCols.size > 0 ? colsOfTable(c.parent, enumCols) : [];
+    const touchesTypeChanged =
+      tableTypeChanged.length > 0 &&
+      ((c.generated !== null && exprTouches(c.generated.expr, tableTypeChanged)) ||
+        (w.generated !== null && exprTouches(w.generated.expr, tableTypeChanged)));
+    const touchesEnumCol =
+      tableEnumCols.length > 0 &&
+      ((c.generated !== null && exprTouches(c.generated.expr, tableEnumCols)) ||
+        (w.generated !== null && exprTouches(w.generated.expr, tableEnumCols)));
+    const ownTypeChanged = typeChanged.has(c.id) || enumCols.has(sourceColId);
+    if (!exprChanged && !ownTypeChanged && !touchesTypeChanged && !touchesEnumCol) return;
+
+    const canSetInPlace =
+      cap.setGeneratedExpression &&
+      Boolean(w.generated?.stored && c.generated?.stored) &&
+      !ownTypeChanged &&
+      !touchesTypeChanged &&
+      !touchesEnumCol &&
+      !exprTouchesDroppedCol(w.generated!.expr, c.parent) &&
+      !(enumRebuild.size > 0 && mentionsRebuiltEnum(w.generated!.expr)) &&
+      !mentionsEarlyRedefDrop(w.generated!.expr);
+
+    if (canSetInPlace) setGeneratedExpr.add(c.id);
+    else regen.add(c.id);
+  };
   for (const c of toIdx.allRef('column')) {
     if (!inFrom(c.id)) continue;
     const w = was(c);
-    if (!c.generated && !w.generated) continue;
-    if (
-      !sameGenerated(c.generated, migrated(w).generated) ||
-      typeChanged.has(c.id) ||
-      enumCols.has(c.id) ||
-      (c.generated && exprTouches(c.generated.expr, colsOfTable(c.parent, typeChanged))) ||
-      (c.generated && enumCols.size > 0 && exprTouches(c.generated.expr, colsOfTable(c.parent, enumCols)))
-    )
-      regen.add(c.id);
+    classifyGeneratedCol(c, w, migrated(w).generated, c.id);
   }
   for (const [toColId, rc] of detachToRootCol) {
     const tc = get(to, toColId, 'column');
     if (!tc.generated && !rc.generated) continue;
     const mrc = { ...clone(rc), parent: tc.parent };
     if (mrc.generated) mrc.generated.expr = migrateExpr(mrc.generated.expr, tc.parent);
-    if (
-      !sameGenerated(tc.generated, mrc.generated) ||
-      typeChanged.has(toColId) ||
-      (tc.generated && exprTouches(tc.generated.expr, colsOfTable(tc.parent, typeChanged)))
-    )
-      regen.add(toColId);
+    classifyGeneratedCol(tc, rc, mrc.generated, rc.id);
+  }
+  if (setGeneratedExpr.size > 0 && regen.size > 0) {
+    let changed = true;
+    while (changed && setGeneratedExpr.size > 0) {
+      changed = false;
+      for (const id of [...setGeneratedExpr]) {
+        const c = get(to, id, 'column');
+        const w = inFrom(id) ? was(c) : detachToRootCol.get(id);
+        const tableRegen = colsOfTable(c.parent, regen);
+        if (
+          tableRegen.length > 0 &&
+          ((c.generated !== null && exprTouches(c.generated.expr, tableRegen)) ||
+            (w?.generated && exprTouches(w.generated.expr, tableRegen)))
+        ) {
+          setGeneratedExpr.delete(id);
+          regen.add(id);
+          changed = true;
+        }
+      }
+    }
   }
   for (const id of regen) typeChanged.delete(id);
 
@@ -1068,14 +1239,6 @@ const planWithIndexes = (
       default:
         return false;
     }
-  };
-
-  const mentionsRebuiltEnum = (expr: string | null | undefined) => {
-    if (!expr || !enumRebuild.size) return false;
-    const ids = identsIn(expr);
-    return [...enumRebuild].some(
-      (e) => ids.has(was(from.objects[e] as Enum).name) || ids.has((to.objects[e] as Enum).name),
-    );
   };
 
   // PG 中 ALTER TABLE RENAME COLUMN 不会更新分区父表索引关系（relkind='I'）上的 pg_attribute.attname，
@@ -1149,31 +1312,6 @@ const planWithIndexes = (
   const tableRemoved = (o: { parent: string }) => isRemoved(o.parent);
 
   // ───── 不透明对象：哪些要重建 ─────
-  /**
-   * 晚期对象：视图、触发器等，以及依赖了表、列、序列或其他晚期对象的早期种类（如返回表行类型的函数）。
-   * 按所在模型判断（from 里的对象用 from，to 里的用 to）。
-   */
-  const lateMemo = new Map<string, boolean>();
-  const isLate = (o: Opaque): boolean => {
-    const m = inTo(o.id) && to.objects[o.id] === o ? to : from;
-    const k = `${m === to ? 't' : 'f'}:${o.id}`;
-    const hit = lateMemo.get(k);
-    if (hit !== undefined) return hit;
-    lateMemo.set(k, false); // 防环
-    const late =
-      !EARLY_OPAQUE.has(o.objType) ||
-      o.deps.some((d) => {
-        const x = m.objects[d];
-        return (
-          x?.kind === 'table' ||
-          x?.kind === 'column' ||
-          x?.kind === 'sequence' ||
-          (x?.kind === 'opaque' && isLate(x))
-        );
-      });
-    lateMemo.set(k, late);
-    return late;
-  };
   // 晚期对象（视图、触发器等）所依赖的对象被删除、重建、改类型时，要先删掉、最后重建
   const unstable = new Set<string>([
     ...removed.map((o) => o.id),
@@ -1263,40 +1401,6 @@ const planWithIndexes = (
   const earlyCreates = all(to, 'opaque').filter(
     (o) => !isLate(o) && (!inFrom(o.id) || opaqueChanged.has(o.id) || lateRebuild.has(o.id)),
   );
-  const removedEarlyRoutinesBySig = new Map<string, Opaque>();
-  for (const w of fromIdx.allRef('opaque')) {
-    if (isLate(w) || !isRemoved(w.id) || !isRoutineOpaque(w)) continue;
-    const post = postP6Opaque(w);
-    removedEarlyRoutinesBySig.set(`${w.parent}\u0000${canonicalPgRoutineName(post.name)}`, w);
-  }
-  const earlyRedefDrops: Opaque[] = [];
-  const earlyRedefDropIds = new Set<string>();
-  const earlyReplacedInPlace = new Set<string>();
-  const earlyReplacedBy = new Map<string, Opaque>();
-  const addEarlyRedefDrop = (w: Opaque) => {
-    if (earlyRedefDropIds.has(w.id)) return;
-    earlyRedefDropIds.add(w.id);
-    earlyRedefDrops.push(w);
-  };
-  for (const o of earlyCreates) {
-    if (inFrom(o.id)) {
-      const w = was(o);
-      if (!isLate(w) && earlyNeedsDropBeforeCreate(postP6Opaque(w), o)) addEarlyRedefDrop(w);
-      continue;
-    }
-    if (!isRoutineOpaque(o)) continue;
-    const sigKey = `${o.parent}\u0000${canonicalPgRoutineName(o.name)}`;
-    const matched = removedEarlyRoutinesBySig.get(sigKey);
-    if (!matched) continue;
-    earlyReplacedBy.set(matched.id, o);
-    const post = postP6Opaque(matched);
-    const commentDropped = post.ddl.length > 1 && o.ddl.length < post.ddl.length;
-    if (commentDropped || earlyNeedsDropBeforeCreate(post, o)) {
-      addEarlyRedefDrop(matched);
-    } else {
-      earlyReplacedInPlace.add(matched.id);
-    }
-  }
   const p14EarlyDropIds = new Set<string>(earlyToLateIds);
   for (const w of fromIdx.allRef('opaque')) {
     if (!isLate(w) && isRemoved(w.id) && !earlyRedefDropIds.has(w.id) && !earlyReplacedInPlace.has(w.id)) {
@@ -1890,7 +1994,7 @@ const planWithIndexes = (
         if (
           col?.kind === 'column' &&
           (o.parent === col.parent || rootTableId(cur, o.parent) === col.parent) &&
-          exprReferences(o.expr, col.name)
+          refsHaveName('pg', exprRefs(o.expr), col.name)
         ) {
           delete cur.objects[o.id];
         }
@@ -1901,22 +2005,24 @@ const planWithIndexes = (
           o.elements.some(
             (e) =>
               e.column === colId ||
-              (sameFamily && !e.column && e.expr !== null && exprReferences(e.expr, col.name)),
+              (sameFamily && !e.column && e.expr !== null && refsHaveName('pg', exprRefs(e.expr), col.name)),
           ) ||
           o.include.includes(colId) ||
-          (sameFamily && o.where !== null && exprReferences(o.where, col.name))
+          (sameFamily && o.where !== null && refsHaveName('pg', exprRefs(o.where), col.name))
         ) {
           delete cur.objects[o.id];
         }
       }
     }
   };
-  // ───── P3 删需要重建的生成列 ─────
-  for (const id of regen) {
-    const c = get(cur, id, 'column');
-    emit('dropColumn', id, `ALTER TABLE ${T(c.parent)} DROP COLUMN ${ident(c.name)}`);
-    dropWithColumn(id);
-    delete cur.objects[id];
+  // ───── P3 删需要重建的生成列（先删当前仍为生成列的列，避免普通列→生成列互转时被依赖它的生成列挡住） ─────
+  const regenColsToDrop = [...regen]
+    .map((id) => get(cur, id, 'column'))
+    .sort((x, y) => (x.generated ? 0 : 1) - (y.generated ? 0 : 1));
+  for (const c of regenColsToDrop) {
+    emit('dropColumn', c.id, `ALTER TABLE ${T(c.parent)} DROP COLUMN ${ident(c.name)}`);
+    dropWithColumn(c.id);
+    delete cur.objects[c.id];
   }
   // ───── P4 删表（按分区深度降序，深层子分区先于父表） ─────
   const hasReferencingFkOnAncestor = (tableId: string) => {
@@ -2822,8 +2928,16 @@ const planWithIndexes = (
     addColumn(c);
   }
   const lateGenerated = () => {
-    for (const c of [...added, ...[...regen].map((id) => to.objects[id]!)]) {
-      if (c.kind !== 'column' || Object.hasOwn(cur.objects, c.id)) continue;
+    const seen = new Set<string>();
+    const todo = [...added, ...[...regen].map((id) => to.objects[id]!)]
+      .filter((c): c is Column => {
+        if (c.kind !== 'column' || Object.hasOwn(cur.objects, c.id) || seen.has(c.id)) return false;
+        seen.add(c.id);
+        return true;
+      })
+      .sort((x, y) => (x.generated ? 1 : 0) - (y.generated ? 1 : 0));
+    for (const c of todo) {
+      if (Object.hasOwn(cur.objects, c.id)) continue;
       addColumn(c);
     }
   };
@@ -2832,7 +2946,7 @@ const planWithIndexes = (
   const altered: Column[] = [];
   for (const o of toIdx.allRef('column')) {
     if (regen.has(o.id) || (!inFrom(o.id) && !materialized.has(o.id))) continue;
-    if (typeChanged.has(o.id)) {
+    if (typeChanged.has(o.id) || setGeneratedExpr.has(o.id)) {
       altered.push(o);
       continue;
     }
@@ -2929,7 +3043,7 @@ const planWithIndexes = (
     );
     Object.assign(c, { type: o.type, typeRef: o.typeRef, collation: o.collation });
   }
-  // d. NOT NULL：先删后加
+  // d. NOT NULL 先删；随后在 SET NOT NULL 之前执行 PG 17+ 原地 SET EXPRESSION AS（避免新增 NOT NULL 在重算新表达式前失败）
   for (const o of altered) {
     const c = get(cur, o.id, 'column');
     if (c.notNull && !o.notNull) {
@@ -2937,6 +3051,12 @@ const planWithIndexes = (
       c.notNull = false;
       c.notNullName = null;
     }
+  }
+  for (const o of altered) {
+    if (!setGeneratedExpr.has(o.id)) continue;
+    const c = get(cur, o.id, 'column');
+    emit('setGeneratedExpression', o.id, `${A(c)} SET EXPRESSION AS (${o.generated!.expr})`);
+    c.generated = clone(o.generated);
   }
   for (const o of altered) {
     const c = get(cur, o.id, 'column');
@@ -3003,23 +3123,41 @@ const planWithIndexes = (
     const childTable = get(cur, tId, 'table');
 
     // 对齐列定义（处理挂载前差异或脱离期间父表列发生变更的情况）
-    // 1. 先删除多余列、生成表达式不一致的列、以及引用了将要改类型列的生成列；必须先删生成列再删普通列
-    const typeChangingNames = new Set(
-      childCols
-        .filter((cc) => {
-          const rc = rootCols.find((x) => x.name === cc.name);
-          return rc && !sameColType(cc, rc);
-        })
-        .map((cc) => cc.name),
-    );
+    // 1. 先删除多余列、无法原地 SET EXPRESSION 的生成列、以及引用了将要改类型列的生成列；必须先删生成列再删普通列
+    const rootByName = new Map(rootCols.map((rc) => [rc.name, rc]));
+    const typeChangingNames = new Set<string>();
+    const droppedChildNames = new Set<string>();
+    for (const cc of childCols) {
+      const rc = rootByName.get(cc.name);
+      if (!rc || !cc.generated !== !rc.generated) droppedChildNames.add(cc.name);
+      else if (!sameColType(cc, rc)) typeChangingNames.add(cc.name);
+    }
+    const childCanSetExpr = (cc: Column, rc: Column): boolean => {
+      if (!cap.setGeneratedExpression || !cc.generated?.stored || !rc.generated?.stored) return false;
+      if (typeChangingNames.has(cc.name)) return false;
+      if (typeChangingNames.size > 0 || droppedChildNames.size > 0) {
+        const oldRefs = exprRefs(cc.generated.expr);
+        const newRefs = exprRefs(rc.generated.expr);
+        for (const n of typeChangingNames) {
+          if (refsHaveName('pg', oldRefs, n) || refsHaveName('pg', newRefs, n)) return false;
+        }
+        for (const n of droppedChildNames) {
+          if (refsHaveName('pg', oldRefs, n) || refsHaveName('pg', newRefs, n)) return false;
+        }
+      }
+      return true;
+    };
     const colsToDropOnChild = childCols
       .filter((cc) => {
-        const rc = rootCols.find((x) => x.name === cc.name);
+        const rc = rootByName.get(cc.name);
         if (!rc) return true;
-        if (!same(cc.generated, rc.generated)) return true;
         if (cc.generated && typeChangingNames.has(cc.name)) return true;
-        if (cc.generated && [...typeChangingNames].some((n) => exprReferences(cc.generated!.expr, n)))
-          return true;
+        if (cc.generated && (typeChangingNames.size > 0 || droppedChildNames.size > 0)) {
+          const refs = exprRefs(cc.generated.expr);
+          for (const n of typeChangingNames) if (refsHaveName('pg', refs, n)) return true;
+          for (const n of droppedChildNames) if (refsHaveName('pg', refs, n)) return true;
+        }
+        if (!sameGenerated(cc.generated, rc.generated)) return !childCanSetExpr(cc, rc);
         return false;
       })
       .sort((x, y) => (x.generated ? 0 : 1) - (y.generated ? 0 : 1));
@@ -3091,9 +3229,10 @@ const planWithIndexes = (
       const autoName = chooseName(childTable.name, rc.name, 'not_null', (n) => conTakenCur(tId, n));
       return ancConNames.has(autoName) || nnTakenOnSubtree(autoName) ? `_dowel_tmp_${++tmp}` : null;
     };
-    // 2. 补齐缺失的非生成列，并对齐已存在的列（含生成列的 NOT NULL 与列注释）
+    // 2. 补齐缺失的非生成列，并对齐已存在的列（含生成列原地 SET EXPRESSION、NOT NULL 与列注释）
+    const curChildByName = new Map(curChildCols.map((cc) => [cc.name, cc]));
     for (const rc of rootCols) {
-      const cc = curChildCols.find((x) => x.name === rc.name);
+      const cc = curChildByName.get(rc.name);
       if (!cc) {
         if (rc.generated) continue;
         const addedCol: Column = {
@@ -3108,8 +3247,8 @@ const planWithIndexes = (
         continue;
       }
       childToRootCol.set(cc.id, rc.id);
-      const Ac = `ALTER TABLE ${T(tId)} ALTER COLUMN ${ident(cc.name)}`;
       if (!cc.generated) {
+        const Ac = `ALTER TABLE ${T(tId)} ALTER COLUMN ${ident(cc.name)}`;
         if (cc.default && !same(cc.default, rc.default)) {
           emitDefaultCascade(cc, 'dropDefault', 'DROP DEFAULT');
           cc.default = null;
@@ -3125,6 +3264,21 @@ const planWithIndexes = (
           Object.assign(cc, { type: rc.type, typeRef: rc.typeRef, collation: rc.collation });
         }
       }
+    }
+    for (const rc of rootCols) {
+      const cc = curChildByName.get(rc.name);
+      if (!cc || !cc.generated || !rc.generated || sameGenerated(cc.generated, rc.generated)) continue;
+      emit(
+        'setGeneratedExpression',
+        cc.id,
+        `ALTER TABLE ${T(tId)} ALTER COLUMN ${ident(cc.name)} SET EXPRESSION AS (${rc.generated.expr})`,
+      );
+      cc.generated = clone(rc.generated);
+    }
+    for (const rc of rootCols) {
+      const cc = curChildByName.get(rc.name);
+      if (!cc) continue;
+      const Ac = `ALTER TABLE ${T(tId)} ALTER COLUMN ${ident(cc.name)}`;
       if (!cc.notNull && rc.notNull) {
         const nnName = chooseAttachNnName(rc);
         emit(
