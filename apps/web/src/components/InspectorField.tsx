@@ -60,7 +60,7 @@ export const Field = ({
         disabled={disabled}
         autoCapitalize={mono ? 'none' : undefined}
         autoCorrect={mono ? 'off' : undefined}
-        spellCheck={false}
+        spellCheck={mono ? false : undefined}
         className={cx('input', mono && 'font-mono', className)}
         onFocus={() => {
           cancelled.current = false;

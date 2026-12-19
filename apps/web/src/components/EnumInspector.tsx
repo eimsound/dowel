@@ -1,4 +1,4 @@
-import { type Enum, getDialect, type Model } from '@dowel/core';
+import { type Enum, getDialect, type Model, supportsObjectComment } from '@dowel/core';
 import { ArrowDown, ArrowUp, Plus, Trash2 } from 'lucide-react';
 import { useId, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -153,7 +153,7 @@ export const EnumInspector = ({
         </div>
       )}
 
-      {dialectSpec.capabilities.comments && (
+      {supportsObjectComment(model.dialect, 'enum') && (
         <Labeled label={t('insp.comment')}>
           <Field
             ws={ws}

@@ -8,6 +8,7 @@ import {
   pgMethodSupportsInclude,
   pgMethodSupportsOrder,
   pgMethodSupportsUnique,
+  supportsObjectComment,
   type Table,
 } from '@dowel/core';
 import type { Versions } from '@dowel/sync';
@@ -36,7 +37,9 @@ import {
   updateElementInDraft,
   validateAndBuildIndexPayload,
 } from '../index-editor.ts';
+import { normalizeCommentInput } from '../key-meta-editor.ts';
 import type { Workspace } from '../workspace.ts';
+import { KeyCommentPreview, KeyMetaFields, KeyNameModeBadge } from './KeyMetaControls.tsx';
 import { cx, IconButton } from './ui.tsx';
 
 export interface IndexSectionProps {
@@ -74,13 +77,25 @@ export const IndexSection = ({
   const dialect = model.dialect;
   const caps = dialectIndexCapabilities(dialect);
 
+  const [prevTableId, setPrevTableId] = useState(table.id);
   const [mode, setMode] = useState<FormMode | null>(null);
   const [draft, setDraft] = useState<IndexFormDraft>(() => emptyIndexDraft(dialect));
+  const [addComment, setAddComment] = useState('');
   const [formErr, setFormErr] = useState<string | null>(null);
   const [fillFactorErr, setFillFactorErr] = useState<string | null>(null);
   const basisRef = useRef<Versions | undefined>(undefined);
 
+  if (prevTableId !== table.id) {
+    setPrevTableId(table.id);
+    setMode(null);
+    setDraft(emptyIndexDraft(dialect));
+    setAddComment('');
+    setFormErr(null);
+    setFillFactorErr(null);
+  }
+
   const nameId = useId();
+  const addCommentId = useId();
   const methodId = useId();
   const mysqlTypeId = useId();
   const whereId = useId();
@@ -93,6 +108,7 @@ export const IndexSection = ({
 
   const openAdd = () => {
     setDraft(emptyIndexDraft(dialect));
+    setAddComment('');
     setFormErr(null);
     setFillFactorErr(null);
     basisRef.current = undefined;
@@ -101,6 +117,7 @@ export const IndexSection = ({
 
   const openEdit = (ix: Index) => {
     setDraft(draftFromIndex(dialect, ix));
+    setAddComment('');
     setFormErr(null);
     setFillFactorErr(null);
     basisRef.current = ws.client.basisOf([table.id, ix.id, ...cols.map((c) => c.id)]);
@@ -109,6 +126,7 @@ export const IndexSection = ({
 
   const closeForm = () => {
     setMode(null);
+    setAddComment('');
     setFormErr(null);
     setFillFactorErr(null);
   };
@@ -153,9 +171,15 @@ export const IndexSection = ({
     }
 
     if (activeMode.kind === 'add') {
-      const created = ws.act('addIndex', buildAddIndexArgs(newId(), table.id, res));
-      if (created) closeForm();
-      else setFormErr(t('insp.indexErrInvalid'));
+      const id = newId();
+      const created = ws.act('addIndex', buildAddIndexArgs(id, table.id, res));
+      if (created) {
+        const comment = supportsObjectComment(dialect, 'index') ? normalizeCommentInput(addComment) : null;
+        if (comment !== null) ws.act('setComment', { id, comment });
+        closeForm();
+      } else {
+        setFormErr(t('insp.indexErrInvalid'));
+      }
       return;
     }
 
@@ -176,6 +200,9 @@ export const IndexSection = ({
     if (updated) closeForm();
     else setFormErr(t('insp.indexErrInvalid'));
   };
+
+  const editingIndexObj =
+    activeMode?.kind === 'edit' ? indexes.find((ix) => ix.id === activeMode.id) : undefined;
 
   return (
     <section className="space-y-1.5 border-t border-border pt-3">
@@ -207,7 +234,10 @@ export const IndexSection = ({
                 <ListTree size={14} aria-hidden="true" />
               </span>
               <div className="min-w-0 space-y-0.5">
-                <div className="truncate font-mono text-sm">{x.name}</div>
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <span className="truncate font-mono text-sm">{x.name}</span>
+                  <KeyNameModeBadge dialect={dialect} kind="index" nameMode={x.nameMode} />
+                </div>
                 <div className="font-mono text-xs break-words text-text-3">{summary.primary}</div>
                 {summary.badges.length > 0 && (
                   <div className="flex flex-wrap gap-1 pt-0.5">
@@ -224,6 +254,7 @@ export const IndexSection = ({
                 {summary.whereText && (
                   <div className="font-mono text-xs break-words text-text-3">{summary.whereText}</div>
                 )}
+                <KeyCommentPreview dialect={dialect} kind="index" comment={x.comment} />
               </div>
               {!locked ? (
                 <IconButton
@@ -282,6 +313,10 @@ export const IndexSection = ({
           <div className="text-xs font-semibold text-text-2">
             {activeMode.kind === 'add' ? t('insp.addIndex') : t('insp.editIndex')}
           </div>
+
+          {activeMode.kind === 'edit' && editingIndexObj && (
+            <KeyMetaFields ws={ws} model={model} tableId={table.id} item={editingIndexObj} locked={locked} />
+          )}
 
           {activeMode.kind === 'add' && (
             <div className="field">
@@ -695,6 +730,24 @@ export const IndexSection = ({
                 value={draft.where}
                 onKeyDown={guardImeEnter}
                 onChange={(e) => updateDraft((d) => ({ ...d, where: e.target.value }))}
+              />
+            </div>
+          )}
+
+          {activeMode.kind === 'add' && supportsObjectComment(dialect, 'index') && (
+            <div className="field">
+              <label htmlFor={addCommentId} className="label">
+                {t('insp.comment')}
+              </label>
+              <input
+                id={addCommentId}
+                name="indexComment"
+                type="text"
+                className="input"
+                placeholder={t('insp.commentPlaceholder')}
+                value={addComment}
+                onKeyDown={guardImeEnter}
+                onChange={(e) => setAddComment(e.target.value)}
               />
             </div>
           )}

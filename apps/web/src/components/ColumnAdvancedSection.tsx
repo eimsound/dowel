@@ -1,4 +1,4 @@
-import { type Column, getDialect, type Model } from '@dowel/core';
+import { type Column, getDialect, type Model, supportsObjectComment } from '@dowel/core';
 import type { Versions } from '@dowel/sync';
 import { X } from 'lucide-react';
 import { useMemo, useState } from 'react';
@@ -18,6 +18,7 @@ import {
   validatePgIdentitySequenceName,
   validatePgNotNullName,
 } from '../column-advanced.ts';
+import { normalizeCommentInput } from '../key-meta-editor.ts';
 import type { SequenceTranslator } from '../sequence-inspector.ts';
 import type { Workspace } from '../workspace.ts';
 import { Field, Labeled } from './InspectorField.tsx';
@@ -537,5 +538,40 @@ export const PgNotNullNameEditor = ({
         <p className="hint m-0">{t('insp.notNullNameRequiresPg18', { target: targetPgMajor })}</p>
       )}
     </div>
+  );
+};
+
+/** 列注释编辑（按方言真实能力门控：PG / MySQL / SQL Server 显示，SQLite 隐藏） */
+export const ColumnCommentEditor = ({
+  ws,
+  model,
+  column: c,
+  readOnly,
+}: {
+  ws: Workspace;
+  model: Model;
+  column: Column;
+  readOnly: boolean;
+}) => {
+  const { t } = useTranslation();
+  if (!supportsObjectComment(model.dialect, 'column')) return null;
+
+  return (
+    <Labeled label={t('insp.comment')}>
+      <Field
+        ws={ws}
+        name={`colComment_${c.id}`}
+        label={`${t('insp.comment')} ${c.name}`}
+        placeholder={t('insp.commentPlaceholder')}
+        value={c.comment ?? ''}
+        basisIds={[c.id]}
+        disabled={readOnly}
+        onCommit={(v, b) => {
+          const next = normalizeCommentInput(v);
+          if (next === (c.comment ?? null)) return;
+          ws.act('setComment', { id: c.id, comment: next }, b);
+        }}
+      />
+    </Labeled>
   );
 };
