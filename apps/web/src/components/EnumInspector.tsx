@@ -11,6 +11,7 @@ import {
   computeEnumInsertIndex,
   type EnumInsertPosition,
   enumReferencingColumns,
+  enumReferencingOpaques,
   validateEnumLabel,
 } from '../schema-objects.ts';
 import type { Workspace } from '../workspace.ts';
@@ -44,6 +45,7 @@ export const EnumInspector = ({
 
   const schemas = useMemo(() => availableSchemas(model), [model]);
   const refCols = useMemo(() => enumReferencingColumns(model, enumObj.id), [model, enumObj.id]);
+  const refOpaques = useMemo(() => enumReferencingOpaques(model, enumObj.id), [model, enumObj.id]);
   const rebuildGuard = useMemo(
     () => analyzePublishedEnumValuesChange(publishedHeadModel, model, enumObj),
     [publishedHeadModel, model, enumObj],
@@ -304,6 +306,26 @@ export const EnumInspector = ({
                 className="truncate rounded-sm px-1.5 py-0.5 font-mono text-xs text-text-2"
               >
                 {ref.tableName}.{ref.columnName}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {refOpaques.length > 0 && (
+        <section className="space-y-1.5 border-t border-border pt-3">
+          <h3 className="section-title">
+            {t('insp.enumUsedByObjects')}
+            <span className="count">{refOpaques.length}</span>
+          </h3>
+          <ul className="m-0 list-none space-y-0.5 p-0">
+            {refOpaques.map((ref) => (
+              <li
+                key={ref.opaqueId}
+                className="flex items-center justify-between gap-1.5 rounded-sm px-1.5 py-0.5 font-mono text-xs text-text-2"
+              >
+                <span className="min-w-0 truncate">{ref.name}</span>
+                <span className="badge shrink-0">{ref.objType}</span>
               </li>
             ))}
           </ul>

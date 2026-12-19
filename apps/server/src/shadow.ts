@@ -728,7 +728,10 @@ export const shadowOps = (
         }
       }
       if (c.kind === 'check' && e.kind === 'check') c.expr = e.expr;
-      if (c.kind === 'opaque' && e.kind === 'opaque') c.ddl = e.ddl;
+      if (c.kind === 'opaque' && e.kind === 'opaque') {
+        c.ddl = e.ddl;
+        c.drop = e.drop;
+      }
       if (c.kind === 'index' && e.kind === 'index' && c.elements.length === e.elements.length) {
         c.elements = c.elements.map((el, i) => (el.expr ? { ...el, expr: e.elements[i]!.expr } : el));
         c.where = e.where;

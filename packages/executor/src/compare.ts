@@ -59,7 +59,7 @@ export const importLive = (snapshot: TargetSnapshot | Snapshot, reference: Model
   const wrapped = asTargetSnapshot(snapshot, reference.dialect);
   const normalized = engine.normalizeLiveSnapshot(wrapped, reference);
   const imported = reconcileIds(reference, engine.importSnapshot(normalized));
-  return engine.alignImportedLive ? engine.alignImportedLive(imported, reference) : imported;
+  return engine.alignImportedLive ? engine.alignImportedLive(imported, reference, normalized) : imported;
 };
 
 /**

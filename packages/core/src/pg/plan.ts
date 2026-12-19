@@ -9,6 +9,7 @@ import type {
   Column,
   Constraint,
   Enum,
+  Extension,
   ForeignKey,
   Index,
   Model,
@@ -638,15 +639,35 @@ const planWithIndexes = (
     m.set(e.name, target);
   }
   const exprRelMap = new Map<string, Map<string, { schema: string; name: string }>>();
+  const addRelRemap = (fromSchema: string, fromName: string, target: { schema: string; name: string }) => {
+    if (target.schema === fromSchema && target.name === fromName) return;
+    let m = exprRelMap.get(fromSchema);
+    if (!m) exprRelMap.set(fromSchema, (m = new Map()));
+    m.set(fromName, target);
+  };
   for (const q of fromIdx.allRef('sequence')) {
     const fromSchema = get(from, q.parent, 'schema').name;
     const now = to.objects[q.id];
     if (now?.kind !== 'sequence') continue;
-    const target = { schema: get(to, now.parent, 'schema').name, name: now.name };
-    if (target.schema === fromSchema && target.name === q.name) continue;
-    let m = exprRelMap.get(fromSchema);
-    if (!m) exprRelMap.set(fromSchema, (m = new Map()));
-    m.set(q.name, target);
+    addRelRemap(fromSchema, q.name, { schema: get(to, now.parent, 'schema').name, name: now.name });
+  }
+  for (const t of fromIdx.allRef('table')) {
+    const fromSchema = get(from, t.parent, 'schema').name;
+    const now = to.objects[t.id];
+    if (now?.kind !== 'table') continue;
+    addRelRemap(fromSchema, t.name, { schema: get(to, now.parent, 'schema').name, name: now.name });
+  }
+  for (const c of fromIdx.allRef('column')) {
+    if (!c.identity) continue;
+    const now = to.objects[c.id];
+    if (now?.kind !== 'column' || !now.identity) continue;
+    const fromTbl = find(from, c.parent);
+    const toTbl = find(to, now.parent);
+    if (fromTbl?.kind !== 'table' || toTbl?.kind !== 'table') continue;
+    addRelRemap(get(from, fromTbl.parent, 'schema').name, c.identity.sequenceName, {
+      schema: get(to, toTbl.parent, 'schema').name,
+      name: now.identity.sequenceName,
+    });
   }
   const exprRemap: QualifiedRemap = { schemas: exprSchemaMap, types: exprTypeMap, relations: exprRelMap };
   /** 仅映射处于类型位置的枚举类型名（与 edit.ts 共用，不误改列引用、表别名或同名函数名）：供不透明对象检测换绑定与同步 P6 改名后状态 */
@@ -755,7 +776,7 @@ const planWithIndexes = (
     if (o.kind !== was(o).kind) throw new PlanError(`对象 ${o.id} 的种类从 ${was(o).kind} 变成了 ${o.kind}`);
     if ('parent' in o && o.parent !== (was(o) as typeof o).parent) {
       if (o.kind === 'column') throw new PlanError(`不能把列 ${o.name} 移到其他表`);
-      if (o.kind !== 'table' && o.kind !== 'sequence' && o.kind !== 'enum') {
+      if (o.kind !== 'table' && o.kind !== 'sequence' && o.kind !== 'enum' && o.kind !== 'extension') {
         throw new PlanError(`暂不支持把 ${o.kind} ${o.name} 移到其他 schema 或表`);
       }
     }
@@ -830,7 +851,9 @@ const planWithIndexes = (
         }
       }
     }
-    if (o.kind === 'extension' && !sameDef(o, was(o))) throw new PlanError(`扩展暂不支持修改：${o.name}`);
+    if (o.kind === 'extension' && o.name !== was(o).name) {
+      throw new PlanError(`PG 不支持重命名扩展：${was(o).name} → ${o.name}`);
+    }
   }
 
   // ───── 渲染（都基于 cur） ─────
@@ -2798,9 +2821,44 @@ const planWithIndexes = (
     }
   }
 
-  // ───── P7c 建扩展（schema 已在 P7a 创建） ─────
+  // ───── P7c 扩展：原地修改（SET SCHEMA / UPDATE TO）、同名删建配对与新建（schema 已在 P7a 创建） ─────
+  const removedExtByName = new Map<string, Extension>();
+  for (const o of removed) {
+    if (o.kind === 'extension' && Object.hasOwn(cur.objects, o.id)) {
+      removedExtByName.set(o.name, cur.objects[o.id] as Extension);
+    }
+  }
+  const updateExtension = (c: Extension, o: Extension) => {
+    if (c.parent !== o.parent) {
+      const targetSch = ident(get(cur, o.parent, 'schema').name);
+      emit('setSchema', o.id, `ALTER EXTENSION ${ident(c.name)} SET SCHEMA ${targetSch}`);
+      c.parent = o.parent;
+    }
+    const targetVer = o.version ?? null;
+    if (targetVer !== null && targetVer !== (c.version ?? null)) {
+      emit('alterExtension', o.id, `ALTER EXTENSION ${ident(c.name)} UPDATE TO ${literal(targetVer)}`);
+      c.version = targetVer;
+    } else if (targetVer === null && (c.version ?? null) !== null) {
+      // 取消版本锁定不发射 SQL，仅同步内存状态
+      c.version = null;
+    }
+  };
+  for (const o of common) {
+    if (o.kind !== 'extension') continue;
+    const c = cur.objects[o.id];
+    if (c?.kind !== 'extension') continue;
+    updateExtension(c, o);
+  }
   for (const o of added) {
     if (o.kind !== 'extension') continue;
+    const oldExt = removedExtByName.get(o.name);
+    if (oldExt) {
+      delete cur.objects[oldExt.id];
+      const rekeyed: Extension = { ...oldExt, id: o.id };
+      cur.objects[o.id] = rekeyed;
+      updateExtension(rekeyed, o);
+      continue;
+    }
     cur.objects[o.id] = fresh(o);
     const schema = ident(get(cur, o.parent, 'schema').name);
     const ver = o.version ? ` VERSION ${literal(o.version)}` : '';

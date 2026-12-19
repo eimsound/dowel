@@ -28,10 +28,12 @@ import { ProjectProvider } from '../src/project.tsx';
 import {
   analyzePublishedEnumValuesChange,
   availableSchemas,
+  canDeleteEnum,
   canMoveObjectToSchema,
   canRenameSchema,
   computeEnumInsertIndex,
   enumReferencingColumns,
+  enumReferencingOpaques,
   schemaChildCounts,
   schemaDeleteBlockReason,
   validateEnumLabel,
@@ -127,12 +129,48 @@ describe('schema-objects 辅助逻辑', () => {
     const sA = createSchema(pg, 'analytics', 's_a');
     expect(availableSchemas(pg).map((s) => s.name)).toEqual(['public', 'analytics', 'billing']);
 
-    // 删除拦截：跨 schema 枚举引用
+    // 删除拦截：跨 schema 枚举被列或不透明对象依赖
     const en = createEnum(pg, sB, 'plan', ['free', 'pro'], 'e_plan');
     const tPub = createTable(pg, pub, 'users', 't_users');
-    addColumn(pg, tPub, { id: 'c_plan', name: 'plan', type: '', typeRef: en });
+    const cPlan = addColumn(pg, tPub, { id: 'c_plan', name: 'plan', type: '', typeRef: en });
     expect(schemaDeleteBlockReason(pg, pg.objects[sB] as Schema)).toBe('enum_referenced_outside');
     expect(schemaDeleteBlockReason(pg, pg.objects[sA] as Schema)).toBeNull();
+    expect(canDeleteEnum(pg, en)).toBe(false);
+
+    // 仅同 schema 内的函数依赖枚举时允许删 schema，但单独删枚举仍被阻止
+    delete pg.objects[cPlan];
+    pg.objects.fn_same = {
+      id: 'fn_same',
+      kind: 'opaque',
+      objType: 'function',
+      parent: sB,
+      name: 'f_plan(billing.plan)',
+      ddl: ['CREATE FUNCTION billing.f_plan(p billing.plan) RETURNS int LANGUAGE sql AS $$SELECT 1$$'],
+      drop: 'DROP FUNCTION billing.f_plan(billing.plan)',
+      deps: [en],
+      order: 1,
+      comment: null,
+    };
+    expect(schemaDeleteBlockReason(pg, pg.objects[sB] as Schema)).toBeNull();
+    expect(enumReferencingOpaques(pg, en)).toHaveLength(1);
+    expect(canDeleteEnum(pg, en)).toBe(false);
+
+    // 跨 schema 的函数/域依赖枚举时，删 schema 与删枚举均被阻止
+    pg.objects.fn_other = {
+      id: 'fn_other',
+      kind: 'opaque',
+      objType: 'domain',
+      parent: sA,
+      name: 'dom_plan',
+      ddl: ['CREATE DOMAIN analytics.dom_plan AS billing.plan'],
+      drop: 'DROP DOMAIN analytics.dom_plan',
+      deps: [en],
+      order: 2,
+      comment: null,
+    };
+    expect(schemaDeleteBlockReason(pg, pg.objects[sB] as Schema)).toBe('enum_referenced_outside');
+    expect(enumReferencingOpaques(pg, en)).toHaveLength(2);
+    expect(canDeleteEnum(pg, en)).toBe(false);
 
     // 最后一个 schema 禁止删除
     const pgOne = emptyModel('pg');
@@ -179,7 +217,26 @@ describe('schema-objects 辅助逻辑', () => {
       analyzePublishedEnumValuesChange(pubModel, draftRebuild, draftRebuild.objects[e1] as Enum).kind,
     ).toBe('rebuild');
 
-    // 分区键阻断
+    // 未发布的新建分区表使用已发布枚举作为分区键时，不应误报 blocked_partition_key（与 pg/plan.ts 一致）
+    const draftUnpubPart = structuredClone(pubModel);
+    const tNewPart = createTable(draftUnpubPart, ps, 'new_events', 't_new_part');
+    const cNewPart = addColumn(draftUnpubPart, tNewPart, {
+      id: 'c_new_part',
+      name: 'st',
+      type: '',
+      typeRef: e1,
+      notNull: true,
+    });
+    setPartitionBy(draftUnpubPart, tNewPart, {
+      strategy: 'list',
+      keys: [{ column: cNewPart, expr: null, opclass: null, collation: null }],
+    });
+    setEnumValues(draftUnpubPart, e1, ['c', 'a']);
+    expect(
+      analyzePublishedEnumValuesChange(pubModel, draftUnpubPart, draftUnpubPart.objects[e1] as Enum).kind,
+    ).toBe('rebuild');
+
+    // 已发布的分区表分区键阻断
     const pubPart = structuredClone(pubModel);
     setPartitionBy(pubPart, t, {
       strategy: 'list',

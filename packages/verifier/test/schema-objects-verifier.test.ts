@@ -20,6 +20,7 @@ import {
   dropExtension,
   dropSchema,
   emptyModel,
+  type Extension,
   moveToSchema,
   PlanError,
   plan,
@@ -31,6 +32,7 @@ import {
   validate,
 } from '@dowel/core';
 import { getEngine, type Snapshot } from '@dowel/engines';
+import { diffAgainst } from '@dowel/executor';
 import { beforeAll, describe, expect, test } from 'vitest';
 
 import { createTestMssqlDb, getMssqlAdminUrl, MSSQL_VERSION } from '../../../test/mssql.ts';
@@ -79,6 +81,72 @@ describe('Schema 级对象真实引擎闭环验证（Issue #226）', () => {
         expect(r2.downDiff).toEqual([]);
         expect(r2.readback?.up.total).toBe(0);
         expect(r2.readback?.down.total).toBe(0);
+
+        // 3) 原始 SQL CREATE EXTENSION 导入不锁定 version（为 null），且对不同 extVersion 快照零差异
+        await resetShadow(db());
+        await db().exec(`CREATE SCHEMA public; CREATE EXTENSION ${first.name} WITH SCHEMA public;`);
+        const pgEng = getEngine('pg');
+        const rawSnap = await pgEng.readSnapshot(db());
+        const snapPayload = rawSnap.payload as Snapshot;
+        expect(snapPayload.extensions[first.name]?.extVersion).toBe(first.default_version);
+        const rawImported = pgEng.importSnapshot(rawSnap);
+        const impExt = Object.values(rawImported.objects).find(
+          (o): o is Extension => o.kind === 'extension' && o.name === first.name,
+        )!;
+        expect(impExt.version).toBeNull();
+        // 模拟目标库运行不同扩展版本（如 0.1），未锁版本模型仍零差异
+        const otherVerSnap: Snapshot = {
+          ...snapPayload,
+          extensions: {
+            ...snapPayload.extensions,
+            [first.name]: { ...snapPayload.extensions[first.name]!, extVersion: '0.1' },
+          },
+        };
+        expect(diffAgainst(otherVerSnap, rawImported).total).toBe(0);
+
+        // 4) B2：dropExtension + createExtension 同名扩展配对（同 schema / 跨 schema / 锁定版本）真实 PG 18 双向零差异
+        const baseExt = emptyModel('pg');
+        const sPub = createSchema(baseExt, 'public', 's_pub');
+        const sAlt = createSchema(baseExt, 'alt_ext', 's_alt');
+        const oldId = createExtension(baseExt, sPub, first.name, null, 'ext_orig');
+
+        // 4a) 同 schema 重建 → 0 SQL、0 差异
+        const mSame = clonePlain(baseExt);
+        dropExtension(mSame, oldId);
+        createExtension(mSame, sPub, first.name, null, 'ext_same');
+        const rSame = await verify(db(), baseExt, mSame);
+        expect(rSame.up).toEqual([]);
+        expect(rSame.down).toEqual([]);
+        expect(rSame.upDiff).toEqual([]);
+        expect(rSame.downDiff).toEqual([]);
+        expect(rSame.readback?.up.total).toBe(0);
+        expect(rSame.readback?.down.total).toBe(0);
+
+        // 4b) 换 schema 重建 → ALTER EXTENSION ... SET SCHEMA ...，双向零差异
+        const mOtherSch = clonePlain(baseExt);
+        dropExtension(mOtherSch, oldId);
+        createExtension(mOtherSch, sAlt, first.name, null, 'ext_moved');
+        const rMoved = await verify(db(), baseExt, mOtherSch);
+        expect(rMoved.up.map((s) => s.sql)).toEqual([`ALTER EXTENSION ${first.name} SET SCHEMA alt_ext`]);
+        expect(rMoved.down.map((s) => s.sql)).toEqual([`ALTER EXTENSION ${first.name} SET SCHEMA public`]);
+        expect(rMoved.upDiff).toEqual([]);
+        expect(rMoved.downDiff).toEqual([]);
+        expect(rMoved.readback?.up.total).toBe(0);
+        expect(rMoved.readback?.down.total).toBe(0);
+
+        // 4c) 同 schema 锁定当前默认版本 → ALTER EXTENSION ... UPDATE TO '...'（反向取消锁定 0 SQL），双向零差异
+        const mPinned = clonePlain(baseExt);
+        dropExtension(mPinned, oldId);
+        createExtension(mPinned, sPub, first.name, first.default_version, 'ext_pinned');
+        const rPinned = await verify(db(), baseExt, mPinned);
+        expect(rPinned.up.map((s) => s.sql)).toEqual([
+          `ALTER EXTENSION ${first.name} UPDATE TO '${first.default_version}'`,
+        ]);
+        expect(rPinned.down).toEqual([]);
+        expect(rPinned.upDiff).toEqual([]);
+        expect(rPinned.downDiff).toEqual([]);
+        expect(rPinned.readback?.up.total).toBe(0);
+        expect(rPinned.readback?.down.total).toBe(0);
       }, 120_000);
 
       test('PG Enum：setEnumValues（重排、删未使用值、替换值）含依赖列/CHECK/DEFAULT/VIEW 双向零差异，且分区键/早期不透明对象仍抛 PlanError', async () => {

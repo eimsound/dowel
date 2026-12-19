@@ -1284,4 +1284,35 @@ describe('pendingRefreshIds：分区键签名的保守规则（PR #138 评审补
       expect(pendingRefreshIds(cur, structuredClone(cur))).toEqual([]);
     }
   });
+
+  test('表级触发器/策略在 moveToSchema / renameTable 或 drop 变更时均标记为待规范化', () => {
+    const good = base();
+    runMutator(good, 'createSchema', { id: 's2', name: 'app' });
+    good.objects.tg = {
+      id: 'tg',
+      kind: 'opaque',
+      objType: 'trigger',
+      parent: 't',
+      name: 'tg_orders',
+      ddl: [
+        'CREATE TRIGGER tg_orders BEFORE INSERT ON public.orders FOR EACH ROW EXECUTE FUNCTION public.f()',
+      ],
+      drop: 'DROP TRIGGER tg_orders ON public.orders',
+      deps: [],
+      order: 1,
+      comment: null,
+    } as Obj;
+
+    const moved = structuredClone(good);
+    runMutator(moved, 'moveToSchema', { id: 't', schema: 's2' });
+    expect(pendingRefreshIds(good, moved)).toEqual(['tg']);
+
+    const renamed = structuredClone(good);
+    runMutator(renamed, 'renameTable', { id: 't', name: 'orders2' });
+    expect(pendingRefreshIds(good, renamed)).toEqual(['tg']);
+
+    const dropChanged = structuredClone(good);
+    (dropChanged.objects.tg as { drop: string }).drop = 'DROP TRIGGER tg_orders ON app.orders';
+    expect(pendingRefreshIds(good, dropChanged)).toEqual(['tg']);
+  });
 });

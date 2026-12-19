@@ -264,6 +264,16 @@ export const dropSchema = (m: Model, id: string) => {
       const eName = get(m, usedOutside.typeRef!, 'enum').name;
       throw new EditError(`schema ${sch.name} 中的枚举 ${eName} 仍被其他 schema 的列使用，无法删除`);
     }
+    const opaqueOutside = all(m, 'opaque').find(
+      (o) => o.parent !== id && !droppedTableIds.has(o.parent) && o.deps.some((d) => enumsInSchema.has(d)),
+    );
+    if (opaqueOutside) {
+      const enumId = opaqueOutside.deps.find((d) => enumsInSchema.has(d))!;
+      const eName = get(m, enumId, 'enum').name;
+      throw new EditError(
+        `schema ${sch.name} 中的枚举 ${eName} 仍被其他 schema 的对象 ${opaqueOutside.name} 依赖，无法删除`,
+      );
+    }
   }
   for (const t of tablesInSchema) {
     if (Object.hasOwn(m.objects, t.id)) dropTable(m, t.id);
@@ -271,14 +281,15 @@ export const dropSchema = (m: Model, id: string) => {
   for (const s of childrenOf(m, id, 'sequence')) {
     if (Object.hasOwn(m.objects, s.id)) dropSequence(m, s.id);
   }
+  const extIds = childrenOf(m, id, 'extension').map((x) => x.id);
+  for (const xId of extIds) {
+    delete m.objects[xId];
+  }
+  const schemaOpaques = childrenOf(m, id, 'opaque').map((o) => o.id);
+  dropDependentOpaques(m, new Set([id, ...schemaOpaques, ...extIds]));
   for (const e of childrenOf(m, id, 'enum')) {
     if (Object.hasOwn(m.objects, e.id)) dropEnum(m, e.id);
   }
-  for (const x of childrenOf(m, id, 'extension')) {
-    delete m.objects[x.id];
-  }
-  const schemaOpaques = childrenOf(m, id, 'opaque').map((o) => o.id);
-  dropDependentOpaques(m, new Set([id, ...schemaOpaques]));
   delete m.objects[id];
 };
 
@@ -319,6 +330,7 @@ export const dropExtension = (m: Model, id: string) => {
   if (m.dialect !== 'pg') throw new EditError('当前方言不支持扩展（Extension）');
   get(m, id, 'extension');
   delete m.objects[id];
+  dropDependentOpaques(m, new Set([id]));
 };
 
 // ───── 枚举、序列 ─────
@@ -389,6 +401,7 @@ export const dropEnum = (m: Model, id: string) => {
   if (!getDialect(m.dialect).capabilities.enums) throw new EditError('当前方言不支持独立枚举类型');
   get(m, id, 'enum');
   if (all(m, 'column').some((c) => c.typeRef === id)) throw new EditError('枚举仍被列使用');
+  if (all(m, 'opaque').some((o) => o.deps.includes(id))) throw new EditError('枚举仍被其他对象依赖');
   delete m.objects[id];
 };
 
@@ -470,17 +483,25 @@ export const moveToSchema = (m: Model, id: string, schema: string) => {
       }
     }
     o.parent = schema;
-    if (ownedSeqs.length > 0) {
-      const relEntries = new Map<string, { schema: string; name: string }>();
-      for (const s of ownedSeqs) {
-        s.parent = schema;
-        relEntries.set(s.name, { schema: targetSchema.name, name: s.name });
+    const relEntries = new Map<string, { schema: string; name: string }>([
+      [o.name, { schema: targetSchema.name, name: o.name }],
+    ]);
+    for (const c of cols) {
+      if (c.identity) {
+        relEntries.set(c.identity.sequenceName, {
+          schema: targetSchema.name,
+          name: c.identity.sequenceName,
+        });
       }
-      const relMap = new Map([[oldSchemaName, relEntries]]);
-      rewriteExprs(m, (e) =>
-        remapQualifiedInExpr(e, { schemas: new Map(), types: new Map(), relations: relMap }),
-      );
     }
+    for (const s of ownedSeqs) {
+      s.parent = schema;
+      relEntries.set(s.name, { schema: targetSchema.name, name: s.name });
+    }
+    const relMap = new Map([[oldSchemaName, relEntries]]);
+    rewriteExprs(m, (e) =>
+      remapQualifiedInExpr(e, { schemas: new Map(), types: new Map(), relations: relMap }),
+    );
     refreshDerivedNames(m, o.id);
     return;
   }
@@ -581,8 +602,16 @@ export const renameSequence = (m: Model, id: string, name: string) => {
   assertIdent(m, name, 'sequence');
   const s = get(m, id, 'sequence');
   if (relTaken(m, s.parent, name, id)) throw new EditError(`名字 ${name} 已被占用`);
+  const old = s.name;
   s.name = name;
   s.nameMode = 'explicit';
+  if (old !== name && m.dialect === 'pg') {
+    const schema = get(m, s.parent, 'schema').name;
+    const relMap = new Map([[schema, new Map([[old, { schema, name }]])]]);
+    rewriteExprs(m, (e) =>
+      remapQualifiedInExpr(e, { schemas: new Map(), types: new Map(), relations: relMap }),
+    );
+  }
 };
 
 export const dropSequence = (m: Model, id: string) => {
@@ -596,6 +625,7 @@ export const dropSequence = (m: Model, id: string) => {
     }
   }
   delete m.objects[id];
+  dropDependentOpaques(m, new Set([id]));
   for (const tid of affectedTables) refreshDerivedNames(m, tid);
 };
 
@@ -729,8 +759,48 @@ export const renameTable = (m: Model, id: string, name: string) => {
   normalizePartitionFamily(m, id);
   if (relTaken(m, t.parent, name, id) || typeTaken(m, t.parent, name, id))
     throw new EditError(`名字 ${name} 已被占用`);
+  const old = t.name;
+  const oldIdentitySeqs =
+    m.dialect === 'pg'
+      ? columnsOf(m, id)
+          .filter((c) => c.identity)
+          .map((c) => [c.id, c.identity!.sequenceName] as const)
+      : [];
+  const oldOwnedSeqs =
+    m.dialect === 'pg'
+      ? all(m, 'sequence')
+          .filter((s) => {
+            if (s.ownedBy === null) return false;
+            const owner = find(m, s.ownedBy);
+            return owner?.kind === 'column' && owner.parent === id;
+          })
+          .map((s) => [s.id, s.name] as const)
+      : [];
   t.name = name;
   refreshDerivedNames(m, id);
+  if (m.dialect === 'pg') {
+    const schema = get(m, t.parent, 'schema').name;
+    const relEntries = new Map<string, { schema: string; name: string }>();
+    if (old !== name) relEntries.set(old, { schema, name });
+    for (const [cid, oldSeq] of oldIdentitySeqs) {
+      const col = find(m, cid);
+      if (col?.kind === 'column' && col.identity && col.identity.sequenceName !== oldSeq) {
+        relEntries.set(oldSeq, { schema, name: col.identity.sequenceName });
+      }
+    }
+    for (const [sid, oldSeq] of oldOwnedSeqs) {
+      const seq = find(m, sid);
+      if (seq?.kind === 'sequence' && seq.name !== oldSeq) {
+        relEntries.set(oldSeq, { schema, name: seq.name });
+      }
+    }
+    if (relEntries.size > 0) {
+      const relMap = new Map([[schema, relEntries]]);
+      rewriteExprs(m, (e) =>
+        remapQualifiedInExpr(e, { schemas: new Map(), types: new Map(), relations: relMap }),
+      );
+    }
+  }
 };
 
 /** 删除依赖这些对象的不透明对象（视图、触发器等），与 PG 的 CASCADE 一致 */
@@ -753,7 +823,12 @@ export const dropTable = (m: Model, id: string, seen = new Set<string>()) => {
   get(m, id, 'table');
   // 级联删除其下所有子分区（支持多级），带环保护，不留悬空 partitionOf
   for (const child of partitionsOf(m, id)) dropTable(m, child.id, seen);
-  dropDependentOpaques(m, new Set([id, ...childrenOf(m, id, 'column').map((c) => c.id)]));
+  const colIds = childrenOf(m, id, 'column').map((c) => c.id);
+  const colIdSet = new Set(colIds);
+  const ownedSeqIds = all(m, 'sequence')
+    .filter((s) => s.ownedBy !== null && colIdSet.has(s.ownedBy))
+    .map((s) => s.id);
+  dropDependentOpaques(m, new Set([id, ...colIds, ...ownedSeqIds]));
   for (const fk of all(m, 'foreignKey')) if (fk.refTable === id && fk.parent !== id) delete m.objects[fk.id];
   for (const c of childrenOf(m, id, 'column')) {
     for (const s of all(m, 'sequence')) if (s.ownedBy === c.id) delete m.objects[s.id];

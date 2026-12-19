@@ -14,8 +14,11 @@ import {
   createSchema,
   createSequence,
   createTable,
+  dropEnum,
   dropExtension,
   dropSchema,
+  dropSequence,
+  dropTable,
   EditError,
   emptyModel,
   type Enum,
@@ -27,6 +30,8 @@ import {
   PlanError,
   plan,
   renameSchema,
+  renameSequence,
+  renameTable,
   runMutator,
   type Sequence,
   setComment,
@@ -80,10 +85,33 @@ describe('PostgreSQL Extensions (createExtension / dropExtension)', () => {
     // 不存在的 schema 拒绝
     expect(() => createExtension(pg, 'missing', 'hstore')).toThrow(EditError);
 
-    // 修改扩展 version 在规划期抛 PlanError
-    const pgMod = clonePlain(pg);
-    (Object.values(pgMod.objects).find((o) => o.kind === 'extension') as Extension).version = '1.6';
-    expect(() => plan(pg, pgMod)).toThrow(PlanError);
+    // 修改扩展 version / parent / comment 支持原地规划；重命名扩展在规划期抛 PlanError
+    const pgPin = clonePlain(pg);
+    const extPin = Object.values(pgPin.objects).find((o) => o.kind === 'extension') as Extension;
+    extPin.version = '1.6';
+    expect(plan(pg, pgPin).map((s) => s.sql)).toEqual([`ALTER EXTENSION pg_trgm UPDATE TO '1.6'`]);
+    // 取消版本锁定（'1.6' → null）不发射 SQL
+    expect(plan(pgPin, pg)).toEqual([]);
+
+    // 修改扩展 schema（支持新建目标 schema 后 SET SCHEMA）与注释
+    const pgMove = clonePlain(pgPin);
+    const s3 = createSchema(pgMove, 'ext_new', 's3');
+    const extMove = Object.values(pgMove.objects).find((o) => o.kind === 'extension') as Extension;
+    extMove.parent = s3;
+    extMove.version = '1.7';
+    extMove.comment = 'moved ext';
+    const moveSql = plan(pgPin, pgMove).map((s) => s.sql);
+    expect(moveSql).toEqual([
+      'CREATE SCHEMA ext_new',
+      'ALTER EXTENSION pg_trgm SET SCHEMA ext_new',
+      `ALTER EXTENSION pg_trgm UPDATE TO '1.7'`,
+      `COMMENT ON EXTENSION pg_trgm IS 'moved ext'`,
+    ]);
+
+    // PG 不支持重命名扩展
+    const pgRename = clonePlain(pg);
+    (Object.values(pgRename.objects).find((o) => o.kind === 'extension') as Extension).name = 'citext';
+    expect(() => plan(pg, pgRename)).toThrow(PlanError);
 
     for (const d of ['sqlite', 'mysql', 'mssql'] as const) {
       const m = emptyModel(d);
@@ -91,6 +119,46 @@ describe('PostgreSQL Extensions (createExtension / dropExtension)', () => {
       expect(() => createExtension(m, s, 'pg_trgm')).toThrow(EditError);
       expect(() => dropExtension(m, 'x')).toThrow(EditError);
     }
+  });
+
+  test('同名扩展删建配对（dropExtension + createExtension）：不发射 DROP/CREATE，仅按需发射 SET SCHEMA / UPDATE TO / COMMENT', () => {
+    const m0 = emptyModel('pg');
+    const s1 = createSchema(m0, 'public', 's1');
+    const s2 = createSchema(m0, 'ext_ns', 's2');
+    const eOld = createExtension(m0, s1, 'citext', null, 'ext_old');
+    setComment(m0, eOld, 'old comment');
+
+    // 1) 同 schema、未锁版本、同注释：0 SQL
+    const mSame = clonePlain(m0);
+    dropExtension(mSame, eOld);
+    const eSame = createExtension(mSame, s1, 'citext', null, 'ext_new_same');
+    setComment(mSame, eSame, 'old comment');
+    expect(plan(m0, mSame)).toEqual([]);
+
+    // 2) 换 schema：仅 SET SCHEMA（加注释清空）
+    const mOther = clonePlain(m0);
+    dropExtension(mOther, eOld);
+    createExtension(mOther, s2, 'citext', null, 'ext_new_other');
+    expect(plan(m0, mOther).map((s) => s.sql)).toEqual([
+      'ALTER EXTENSION citext SET SCHEMA ext_ns',
+      'COMMENT ON EXTENSION citext IS NULL',
+    ]);
+
+    // 3) 锁定版本：仅 UPDATE TO（不发射 DROP/CREATE）
+    const mVer = clonePlain(m0);
+    dropExtension(mVer, eOld);
+    const eVer = createExtension(mVer, s1, 'citext', '1.8', 'ext_new_ver');
+    setComment(mVer, eVer, 'old comment');
+    expect(plan(m0, mVer).map((s) => s.sql)).toEqual([`ALTER EXTENSION citext UPDATE TO '1.8'`]);
+    // 反向取消版本锁定（配对且同 schema 同注释）：0 SQL
+    expect(plan(mVer, m0)).toEqual([]);
+
+    // 4) 同版本配对：0 SQL
+    const mVerSame = clonePlain(mVer);
+    dropExtension(mVerSame, eVer);
+    const eVer2 = createExtension(mVerSame, s1, 'citext', '1.8', 'ext_new_ver_2');
+    setComment(mVerSame, eVer2, 'old comment');
+    expect(plan(mVer, mVerSame)).toEqual([]);
   });
 });
 
@@ -197,6 +265,116 @@ describe('dropSchema & renameSchema 守卫', () => {
     expect(validate(m)).toEqual([]);
   });
 
+  test('PG：dropEnum 与 dropSchema 守卫不透明对象枚举依赖，且 dropSchema / dropSequence / dropTable 级联清理跨 schema 依赖视图', () => {
+    const m = emptyModel('pg');
+    const a = createSchema(m, 'a', 's_a');
+    const b = createSchema(m, 'b', 's_b');
+    const en = createEnum(m, b, 'e', ['x', 'y'], 'en_b');
+    const q = createSequence(m, b, 'q', {}, 'seq_b');
+    const tb = createTable(m, b, 'k', 't_b');
+    addColumn(m, tb, { id: 'c_tb', name: 'id', type: 'serial' });
+    const ownedSeq = Object.values(m.objects).find(
+      (o): o is Sequence => o.kind === 'sequence' && o.ownedBy === 'c_tb',
+    )!;
+
+    // 1) 跨 schema 函数 / 域依赖枚举 b.e：dropEnum 与 dropSchema(b) 均原子拒绝，validate 保持干净
+    m.objects.fn_a = {
+      id: 'fn_a',
+      kind: 'opaque',
+      objType: 'function',
+      parent: a,
+      name: 'f(b.e)',
+      ddl: ['CREATE FUNCTION a.f(p b.e) RETURNS integer LANGUAGE sql AS $$SELECT 1$$'],
+      drop: 'DROP FUNCTION a.f(b.e)',
+      deps: [en],
+      order: 1,
+      comment: null,
+    };
+    const before = clonePlain(m);
+    expect(() => dropEnum(m, en)).toThrow(EditError);
+    expect(() => dropSchema(m, b)).toThrow(EditError);
+    expect(m).toEqual(before);
+    expect(validate(m)).toEqual([]);
+
+    // 换作跨 schema domain 依赖同样拒绝
+    delete m.objects.fn_a;
+    m.objects.dom_a = {
+      id: 'dom_a',
+      kind: 'opaque',
+      objType: 'domain',
+      parent: a,
+      name: 'd_e',
+      ddl: ['CREATE DOMAIN a.d_e AS b.e'],
+      drop: 'DROP DOMAIN a.d_e',
+      deps: [en],
+      order: 1,
+      comment: null,
+    };
+    const beforeDom = clonePlain(m);
+    expect(() => dropEnum(m, en)).toThrow(EditError);
+    expect(() => dropSchema(m, b)).toThrow(EditError);
+    expect(m).toEqual(beforeDom);
+    delete m.objects.dom_a;
+
+    // 2) 同 schema 内的函数 b.f(b.e) 与跨 schema 依赖序列的视图 a.v：dropSchema(b) 正常成功且级联清理 a.v，validate 为 []
+    m.objects.fn_b = {
+      id: 'fn_b',
+      kind: 'opaque',
+      objType: 'function',
+      parent: b,
+      name: 'f(b.e)',
+      ddl: ['CREATE FUNCTION b.f(p b.e) RETURNS integer LANGUAGE sql AS $$SELECT 1$$'],
+      drop: 'DROP FUNCTION b.f(b.e)',
+      deps: [en],
+      order: 1,
+      comment: null,
+    };
+    m.objects.v_seq = {
+      id: 'v_seq',
+      kind: 'opaque',
+      objType: 'view',
+      parent: a,
+      name: 'v_seq',
+      ddl: [`CREATE VIEW a.v_seq AS SELECT nextval('b.q'::regclass)`],
+      drop: 'DROP VIEW a.v_seq',
+      deps: [q],
+      order: 2,
+      comment: null,
+    };
+    m.objects.v_owned = {
+      id: 'v_owned',
+      kind: 'opaque',
+      objType: 'view',
+      parent: a,
+      name: 'v_owned',
+      ddl: [`CREATE VIEW a.v_owned AS SELECT currval('b.k_id_seq'::regclass)`],
+      drop: 'DROP VIEW a.v_owned',
+      deps: [ownedSeq.id],
+      order: 3,
+      comment: null,
+    };
+
+    // 单独测试 dropSequence 与 dropTable 也会清理依赖不透明对象
+    const mSeqOnly = clonePlain(m);
+    dropSequence(mSeqOnly, q);
+    expect(mSeqOnly.objects.v_seq).toBeUndefined();
+    expect(validate(mSeqOnly)).toEqual([]);
+
+    const mTblOnly = clonePlain(m);
+    dropTable(mTblOnly, tb);
+    expect(mTblOnly.objects.v_owned).toBeUndefined();
+    expect(validate(mTblOnly)).toEqual([]);
+
+    // dropSchema(b) 清理 b 自身全部对象（含同 schema 的 fn_b(b.e)）及跨 schema 依赖序列的视图
+    dropSchema(m, b);
+    expect(m.objects[b]).toBeUndefined();
+    expect(m.objects[en]).toBeUndefined();
+    expect(m.objects.fn_b).toBeUndefined();
+    expect(m.objects.v_seq).toBeUndefined();
+    expect(m.objects.v_owned).toBeUndefined();
+    expect(validate(m)).toEqual([]);
+  });
+
   test('MSSQL：禁止删除或重命名内置 dbo，且禁止删除最后一个 schema', () => {
     const m = emptyModel('mssql');
     const dbo = createSchema(m, 'dbo', 's_dbo');
@@ -300,6 +478,55 @@ describe('moveToSchema（PG & MSSQL）与 OverlayNameTracker 一致性', () => {
     // 反向迁移也干净
     const down = plan(m1, m0);
     expect(down.filter((s) => s.kind === 'setSchema')).toHaveLength(3);
+  });
+
+  test('PG ::regclass 映射：moveToSchema / renameTable / renameSequence 同步改写表、identity 序列与独立序列的 ::regclass 引用且规划无多余重建', () => {
+    const m0 = emptyModel('pg');
+    const sa = createSchema(m0, 'a', 'sa');
+    const sb = createSchema(m0, 'b', 'sb');
+    const seq = createSequence(m0, sa, 'q', {}, 'q1');
+    const t = createTable(m0, sa, 'k', 't1');
+    addColumn(m0, t, { id: 'c_i', name: 'i', type: 'integer', identity: { always: false } });
+    const cRef = addColumn(m0, t, {
+      id: 'c_ref',
+      name: 'last_i',
+      type: 'bigint',
+      default: { expr: `currval('a.k_i_seq'::regclass)` },
+    });
+    const cSeqRef = addColumn(m0, t, {
+      id: 'c_seq_ref',
+      name: 'last_q',
+      type: 'bigint',
+      default: { expr: `currval('a.q'::regclass)` },
+    });
+    addCheck(m0, t, `pg_relation_size('a.k'::regclass) >= 0`, 'ck_rel');
+
+    // 1) moveToSchema(t, sb) 改写表与 identity 序列的 ::regclass
+    const mMoved = clonePlain(m0);
+    moveToSchema(mMoved, t, sb);
+    expect((mMoved.objects[cRef] as Column).default).toEqual({ expr: `currval('b.k_i_seq'::regclass)` });
+    expect((mMoved.objects.ck_rel as { expr: string }).expr).toBe(`pg_relation_size('b.k'::regclass) >= 0`);
+    expect(plan(m0, mMoved).map((s) => s.sql)).toEqual(['ALTER TABLE a.k SET SCHEMA b']);
+
+    // 2) renameSequence 改写独立序列 ::regclass
+    const mSeqRen = clonePlain(m0);
+    renameSequence(mSeqRen, seq, 'q2');
+    expect((mSeqRen.objects[cSeqRef] as Column).default).toEqual({ expr: `currval('a.q2'::regclass)` });
+    expect(plan(m0, mSeqRen).map((s) => s.sql)).toEqual(['ALTER SEQUENCE a.q RENAME TO q2']);
+
+    // 3) renameTable 改写表与派生 identity 序列 ::regclass
+    const mTblRen = clonePlain(m0);
+    renameTable(mTblRen, t, 'k2');
+    expect((mTblRen.objects[cRef] as Column).default).toEqual({ expr: `currval('a.k2_i_seq'::regclass)` });
+    expect((mTblRen.objects.ck_rel as { expr: string }).expr).toBe(`pg_relation_size('a.k2'::regclass) >= 0`);
+    const tblRenSteps = plan(m0, mTblRen);
+    expect(tblRenSteps.every((s) => s.kind === 'rename')).toBe(true);
+    expect(tblRenSteps.map((s) => s.sql)).toEqual([
+      'ALTER TABLE a.k RENAME TO k2',
+      'ALTER TABLE a.k2 RENAME CONSTRAINT k_i_not_null TO k2_i_not_null',
+      'ALTER SEQUENCE a.k_i_seq RENAME TO k2_i_seq',
+      'ALTER TABLE a.k2 RENAME CONSTRAINT k_check TO k2_check',
+    ]);
   });
 
   test('PG 跨 schema 同名互换与迁移到新建 schema', () => {

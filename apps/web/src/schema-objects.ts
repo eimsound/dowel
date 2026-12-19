@@ -65,6 +65,11 @@ export const schemaDeleteBlockReason = (model: Model, schema: Schema): SchemaDel
       (c) => c.typeRef !== null && enumsInSchema.has(c.typeRef) && !droppedTables.has(c.parent),
     );
     if (usedOutside) return 'enum_referenced_outside';
+    const opaqueOutside = all(model, 'opaque').some(
+      (o) =>
+        o.parent !== schema.id && !droppedTables.has(o.parent) && o.deps.some((d) => enumsInSchema.has(d)),
+    );
+    if (opaqueOutside) return 'enum_referenced_outside';
   }
   return null;
 };
@@ -113,6 +118,24 @@ export const enumReferencingColumns = (model: Model, enumId: string): EnumColumn
     (a, b) => a.tableName.localeCompare(b.tableName) || a.columnName.localeCompare(b.columnName),
   );
 };
+
+export interface EnumOpaqueRef {
+  opaqueId: string;
+  objType: Opaque['objType'];
+  name: string;
+}
+
+export const enumReferencingOpaques = (model: Model, enumId: string): EnumOpaqueRef[] => {
+  const out: EnumOpaqueRef[] = [];
+  for (const o of all(model, 'opaque')) {
+    if (!o.deps.includes(enumId)) continue;
+    out.push({ opaqueId: o.id, objType: o.objType, name: o.name });
+  }
+  return out.sort((a, b) => a.name.localeCompare(b.name) || a.opaqueId.localeCompare(b.opaqueId));
+};
+
+export const canDeleteEnum = (model: Model, enumId: string): boolean =>
+  enumReferencingColumns(model, enumId).length === 0 && enumReferencingOpaques(model, enumId).length === 0;
 
 export type EnumLabelError = 'empty' | 'too_long' | 'duplicate';
 
@@ -187,23 +210,20 @@ export const analyzePublishedEnumValuesChange = (
   const isAddOnly = kept.length === oldVals.length && kept.every((v, i) => oldVals[i] === v);
   if (isAddOnly) return { kind: 'add_only', blockingNames: [] };
 
-  // 触发 enumRebuild：检查分区键与早期不透明对象拦截
+  // 触发 enumRebuild：检查分区键与早期不透明对象拦截（跳过尚未发布的新建分区表，与 pg/plan.ts 一致）
   const enumColIds = new Set<string>();
-  for (const m of [publishedHeadModel!, currentModel]) {
-    for (const c of all(m, 'column')) {
-      if (c.typeRef === enumObj.id) enumColIds.add(c.id);
-    }
+  for (const c of all(publishedHeadModel!, 'column')) {
+    if (c.typeRef === enumObj.id) enumColIds.add(c.id);
   }
   const blockingTables: string[] = [];
   if (enumColIds.size > 0) {
     for (const t of all(currentModel, 'table')) {
       if (!t.partitionBy) continue;
       const pubT = publishedHeadModel!.objects[t.id];
+      if (pubT?.kind !== 'table') continue;
       const refIds = new Set<string>([
         ...partitionKeyColumns(currentModel, t).all,
-        ...(pubT?.kind === 'table' && pubT.partitionBy
-          ? partitionKeyColumns(publishedHeadModel!, pubT).all
-          : []),
+        ...(pubT.partitionBy ? partitionKeyColumns(publishedHeadModel!, pubT).all : []),
       ]);
       if ([...refIds].some((cid) => enumColIds.has(cid))) {
         blockingTables.push(t.name);

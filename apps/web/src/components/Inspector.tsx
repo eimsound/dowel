@@ -95,6 +95,7 @@ import {
   availableSchemas,
   canMoveObjectToSchema,
   enumReferencingColumns,
+  enumReferencingOpaques,
   schemaChildCounts,
   schemaDeleteBlockReason,
 } from '../schema-objects.ts';
@@ -3617,6 +3618,8 @@ const InspectorContent = ({
   const schemaBlockReason = o.kind === 'schema' ? schemaDeleteBlockReason(model, o) : null;
   const showSchemaMenu = o.kind === 'schema' && !readOnly;
   const enumRefCols = o.kind === 'enum' ? enumReferencingColumns(model, o.id) : [];
+  const enumRefOpaques = o.kind === 'enum' ? enumReferencingOpaques(model, o.id) : [];
+  const enumBlocked = enumRefCols.length > 0 || enumRefOpaques.length > 0;
   const showEnumMenu = o.kind === 'enum' && !readOnly;
   const schemaBlockTitle =
     schemaBlockReason === 'mssql_dbo'
@@ -3627,7 +3630,13 @@ const InspectorContent = ({
           ? t('insp.schemaDeleteBlockedEnumRef')
           : undefined;
   const enumBlockTitle =
-    enumRefCols.length > 0 ? t('insp.enumDeleteBlocked', { count: enumRefCols.length }) : undefined;
+    enumRefCols.length > 0 && enumRefOpaques.length > 0
+      ? t('insp.enumDeleteBlockedMixed', { cols: enumRefCols.length, objects: enumRefOpaques.length })
+      : enumRefCols.length > 0
+        ? t('insp.enumDeleteBlocked', { count: enumRefCols.length })
+        : enumRefOpaques.length > 0
+          ? t('insp.enumDeleteBlockedOpaque', { count: enumRefOpaques.length })
+          : undefined;
   const focusTargetId = o.kind === 'table' ? (resolveTopLevelTableId(model, o.id) ?? o.id) : null;
   const isFocusedTable = focusTargetId !== null && focusedTableId === focusTargetId;
 
@@ -3670,7 +3679,7 @@ const InspectorContent = ({
       label: t('insp.deleteEnum'),
       icon: <Trash2 size={16} aria-hidden="true" />,
       danger: true,
-      disabled: enumRefCols.length > 0,
+      disabled: enumBlocked,
       title: enumBlockTitle,
       onSelect: () => setConfirm(true),
     });
@@ -3814,7 +3823,7 @@ const InspectorContent = ({
           </p>
         </Modal>
       )}
-      {o.kind === 'enum' && confirm && !readOnly && enumRefCols.length === 0 && (
+      {o.kind === 'enum' && confirm && !readOnly && !enumBlocked && (
         <Modal
           open
           onClose={() => setConfirm(false)}
