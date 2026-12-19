@@ -292,8 +292,8 @@ const constraintDef = (o: PrimaryKey | Unique | ForeignKey | Check, renames: [st
         refColumns: o.refColumns,
         onDelete: o.onDelete,
         onUpdate: o.onUpdate,
-        deferrable: o.deferrable,
-        initiallyDeferred: o.initiallyDeferred,
+        deferrable: Boolean(o.deferrable),
+        initiallyDeferred: Boolean(o.initiallyDeferred),
       };
   }
 };

@@ -7,7 +7,6 @@ import {
   ClipboardNamespace,
   type DerivedNameInput,
   hasInSetMap,
-  isExactUniqueBacked,
   normalizedTypeLabel,
   type PastedColumnInput,
   type PreparedItemColumn,
@@ -272,7 +271,6 @@ export const pgClipboard: ClipboardDialect = {
   explicitPrimaryKeyNames: true,
   createNamespace: (target, targetIdx, rules) => new PgClipboardNamespace(target, targetIdx, rules),
   typeLabel: (col) => normalizedTypeLabel(normalizeType, col),
-  isUniqueBacked: isExactUniqueBacked,
   rewriteQualifiedTypeRefs,
   partitionSpecOf: (m, table) => resolvePartitionBy(m, table),
 };

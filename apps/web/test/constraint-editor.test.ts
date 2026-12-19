@@ -500,4 +500,87 @@ describe('ConstraintSection 组件渲染与 E2E 兼容性', () => {
     expect(msHtml).toContain('UNIQUE NONCLUSTERED (c)');
     expect(msHtml).toContain('pkClustered');
   });
+
+  test('B2 / B1 / B5 / B6: 单列与复合 FK 摘要格式、存量 PG/MSSQL 约束草稿归一化与 PG/SQLite 重复子列放行', () => {
+    // B2: 单列 FK 不加括号（兼容 e2e/copy-paste.spec.ts），复合 FK 保留括号
+    const sq = makeTwoTables('sqlite');
+    const uqSingle = addUnique(sq.m, sq.parent.id, [sq.pA], false, 'uq_a');
+    expect(uqSingle).toBe('uq_a');
+    const fkSingle = addForeignKey(sq.m, sq.child.id, [sq.cA], sq.parent.id, [sq.pA], {}, 'fk_single');
+    const fkComposite = addForeignKey(
+      sq.m,
+      sq.child.id,
+      [sq.cA, sq.cB],
+      sq.parent.id,
+      [sq.pA, sq.pB],
+      {},
+      'fk_composite',
+    );
+    expect(formatForeignKeySummary(sq.m, sq.m.objects[fkSingle] as ForeignKey).primary).toBe(
+      'pa → parents.a',
+    );
+    expect(formatForeignKeySummary(sq.m, sq.m.objects[fkComposite] as ForeignKey).primary).toBe(
+      '(pa, pb) → parents.(a, b)',
+    );
+
+    // B1: 存量 PG Unique 缺失 deferrable / initiallyDeferred 时，草稿安全归一化为 false
+    const pg = makeTwoTables('pg');
+    const uqLegacyId = addUnique(pg.m, pg.parent.id, [pg.pC], false, 'uq_legacy');
+    const legacyUqObj = pg.m.objects[uqLegacyId] as unknown as Record<string, unknown>;
+    delete legacyUqObj.deferrable;
+    delete legacyUqObj.initiallyDeferred;
+    const legacyUqDraft = draftFromUnique(pg.m.objects[uqLegacyId] as Unique);
+    expect(legacyUqDraft.deferrable).toBe(false);
+    expect(legacyUqDraft.initiallyDeferred).toBe(false);
+
+    // B5: 存量 MSSQL 外键含 restrict 时，编辑草稿归一化为 noAction 并可正常保存
+    const ms = makeTwoTables('mssql');
+    const msFkId = addForeignKey(ms.m, ms.child.id, [ms.cA, ms.cB], ms.parent.id, [ms.pA, ms.pB]);
+    const msFk = ms.m.objects[msFkId] as ForeignKey;
+    msFk.onDelete = 'restrict';
+    msFk.onUpdate = 'restrict';
+    const msEditDraft = draftFromForeignKey(ms.m, msFk);
+    expect(msEditDraft.onDelete).toBe('noAction');
+    expect(msEditDraft.onUpdate).toBe('noAction');
+    expect(validateAndBuildForeignKeyPayload(ms.m, ms.child, msEditDraft, { mode: 'edit' }).ok).toBe(true);
+
+    // B6: PG / SQLite 放行重复子列 (a, a) -> (a, b)，MySQL / MSSQL 拒绝为 duplicate_columns
+    for (const d of ['pg', 'sqlite'] as const) {
+      const m = emptyModel(d);
+      const s = createSchema(m, getDialect(d).capabilities.defaultSchema);
+      const p = createTable(m, s, 'p', 't_p');
+      const px = addColumn(m, p, {
+        id: 'px',
+        name: 'x',
+        type: d === 'sqlite' ? 'INTEGER' : 'integer',
+        notNull: true,
+      });
+      const py = addColumn(m, p, {
+        id: 'py',
+        name: 'y',
+        type: d === 'sqlite' ? 'INTEGER' : 'integer',
+        notNull: true,
+      });
+      addPrimaryKey(m, p, [px, py], 'pk_p');
+      const c = createTable(m, s, 'c', 't_c');
+      const ca = addColumn(m, c, { id: 'ca', name: 'a', type: d === 'sqlite' ? 'INTEGER' : 'integer' });
+      let fkDraft = selectForeignKeyRefTable(m, emptyForeignKeyDraft(), p);
+      fkDraft = updateForeignKeyPair(fkDraft, 0, { column: ca });
+      fkDraft = updateForeignKeyPair(fkDraft, 1, { column: ca });
+      expect(validateAndBuildForeignKeyPayload(m, m.objects[c] as Table, fkDraft, { mode: 'add' }).ok).toBe(
+        true,
+      );
+    }
+
+    for (const d of ['mysql', 'mssql'] as const) {
+      const t = makeTwoTables(d);
+      let fkDraft = selectForeignKeyRefTable(t.m, emptyForeignKeyDraft(), t.parent.id);
+      fkDraft = updateForeignKeyPair(fkDraft, 0, { column: t.cA });
+      fkDraft = updateForeignKeyPair(fkDraft, 1, { column: t.cA });
+      expect(validateAndBuildForeignKeyPayload(t.m, t.child, fkDraft, { mode: 'add' })).toMatchObject({
+        ok: false,
+        code: 'duplicate_columns',
+      });
+    }
+  });
 });

@@ -1,6 +1,6 @@
 // 索引选项、元素、外键引用支撑与聚集约束冲突的校验/能力判定（跨四方言唯一事实源：core edit.ts 与 Web index-editor.ts / IndexSection.tsx / Inspector.tsx 共用）。
 import type { Dialect, ForeignKey, Index, Model, Unique } from './ir.ts';
-import { all, childrenOf } from './model.ts';
+import { all, childrenOf, partitionAncestors, partitionDescendants } from './model.ts';
 
 export const PG_INDEX_METHODS = ['btree', 'hash', 'gin', 'gist', 'brin', 'spgist'] as const;
 export type PgBuiltinIndexMethod = (typeof PG_INDEX_METHODS)[number];
@@ -242,22 +242,38 @@ export const uniqueSupportsForeignKeyRef = (
   return keyColumnsSupportForeignKeyRef(dialect, u.columns, refColumns);
 };
 
-/** 检查表上排除 excludeId 后，是否仍有主键、唯一约束或唯一索引能支撑指定外键引用列 */
+/** 获取表（含 PG 分区祖先表）用于解析外键支撑键的表 ID 列表 */
+export const fkTargetKeyTables = (m: Model, tableId: string): string[] =>
+  m.dialect === 'pg' ? [tableId, ...partitionAncestors(m, tableId).map((a) => a.id)] : [tableId];
+
+/** 获取受表上键变更/删除影响的被引用表 ID 集合（含 PG 后代子分区） */
+export const affectedFkRefTables = (m: Model, tableId: string): Set<string> =>
+  new Set(m.dialect === 'pg' ? [tableId, ...partitionDescendants(m, tableId).map((d) => d.id)] : [tableId]);
+
+/** 检查表（含 PG 分区祖先）上排除 excludeId 后，是否仍有主键、唯一约束或唯一索引能支撑指定外键引用列 */
 export const hasOtherSupportingKeyForForeignKey = (
   m: Model,
   tableId: string,
   refColumns: readonly string[],
   excludeId: string,
-): boolean =>
-  childrenOf(m, tableId, 'primaryKey').some(
-    (pk) => pk.id !== excludeId && keyColumnsSupportForeignKeyRef(m.dialect, pk.columns, refColumns),
-  ) ||
-  childrenOf(m, tableId, 'unique').some(
-    (u) => u.id !== excludeId && uniqueSupportsForeignKeyRef(m.dialect, u, refColumns),
-  ) ||
-  childrenOf(m, tableId, 'index').some(
-    (other) => other.id !== excludeId && indexSupportsForeignKeyRef(m, other, refColumns),
-  );
+): boolean => {
+  for (const tid of fkTargetKeyTables(m, tableId)) {
+    if (
+      childrenOf(m, tid, 'primaryKey').some(
+        (pk) => pk.id !== excludeId && keyColumnsSupportForeignKeyRef(m.dialect, pk.columns, refColumns),
+      ) ||
+      childrenOf(m, tid, 'unique').some(
+        (u) => u.id !== excludeId && uniqueSupportsForeignKeyRef(m.dialect, u, refColumns),
+      ) ||
+      childrenOf(m, tid, 'index').some(
+        (other) => other.id !== excludeId && indexSupportsForeignKeyRef(m, other, refColumns),
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+};
 
 /** 查找把既有索引原地更新为 candidate 后会被破坏且无其他唯一键兜底的第一个外键 */
 export const findBlockingForeignKeyForIndexUpdate = (
@@ -268,11 +284,12 @@ export const findBlockingForeignKeyForIndexUpdate = (
   if (!idx.unique || idx.where !== null || !idx.elements.every((e) => e.column && e.expr === null)) {
     return undefined;
   }
+  const affected = affectedFkRefTables(m, idx.parent);
   for (const fk of all(m, 'foreignKey')) {
-    if (fk.refTable !== idx.parent) continue;
+    if (!affected.has(fk.refTable)) continue;
     if (!indexSupportsForeignKeyRef(m, idx, fk.refColumns)) continue;
     if (indexSupportsForeignKeyRef(m, candidate, fk.refColumns)) continue;
-    if (!hasOtherSupportingKeyForForeignKey(m, idx.parent, fk.refColumns, idx.id)) {
+    if (!hasOtherSupportingKeyForForeignKey(m, fk.refTable, fk.refColumns, idx.id)) {
       return fk;
     }
   }

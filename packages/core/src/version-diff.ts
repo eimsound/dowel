@@ -41,6 +41,21 @@ export interface VersionEngineDiffEntry {
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
 
+/**
+ * 存量历史模型可能缺失后期新增的布尔默认字段（如 Unique.deferrable / initiallyDeferred）；
+ * 统一按缺省 false 参与差异计算，避免存量模型与规范读回产生虚假 patch/unset。
+ */
+const normalizeLegacyDefaultField = (
+  kind: ObjType['kind'],
+  key: string,
+  val: unknown,
+): { normalized: boolean; value: unknown } => {
+  if ((kind === 'unique' || kind === 'foreignKey') && (key === 'deferrable' || key === 'initiallyDeferred')) {
+    return { normalized: true, value: Boolean(val) };
+  }
+  return { normalized: false, value: val };
+};
+
 /** 差异是否为空（null / undefined 或三个分桶都为空） */
 export const isVersionEngineDiffEmpty = (diff: VersionEngineDiff | null | undefined): boolean => {
   if (!diff) return true;
@@ -86,13 +101,20 @@ export const computeVersionEngineDiff = (base: Model, actual: Model): VersionEng
     const unset: string[] = [];
     for (const key of keys) {
       if (key === 'id') continue;
-      const bv = Object.hasOwn(baseRec, key) ? baseRec[key] : undefined;
-      const av = Object.hasOwn(actualRec, key) ? actualRec[key] : undefined;
-      if (bv === undefined && av === undefined) continue;
-      if (av === undefined) {
+      const rawBv = Object.hasOwn(baseRec, key) ? baseRec[key] : undefined;
+      const rawAv = Object.hasOwn(actualRec, key) ? actualRec[key] : undefined;
+      const normB = normalizeLegacyDefaultField(baseObj.kind, key, rawBv);
+      const normA = normalizeLegacyDefaultField(actualObj.kind, key, rawAv);
+      if (normB.normalized) {
+        if (normB.value === normA.value) continue;
+        set[key] = normA.value;
+        continue;
+      }
+      if (rawBv === undefined && rawAv === undefined) continue;
+      if (rawAv === undefined) {
         unset.push(key);
-      } else if (!deepEqual(bv, av)) {
-        set[key] = clonePlain(av);
+      } else if (!deepEqual(rawBv, rawAv)) {
+        set[key] = clonePlain(rawAv);
       }
     }
     if (Object.keys(set).length > 0 || unset.length > 0) {

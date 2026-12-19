@@ -220,9 +220,9 @@ const sameDef = (a: Obj, b: Obj, mA?: Model, mB?: Model, fallbackA?: Model): boo
     case 'unique': {
       const ub = b as Unique;
       return (
-        a.nullsNotDistinct === ub.nullsNotDistinct &&
-        a.deferrable === ub.deferrable &&
-        a.initiallyDeferred === ub.initiallyDeferred &&
+        Boolean(a.nullsNotDistinct) === Boolean(ub.nullsNotDistinct) &&
+        Boolean(a.deferrable) === Boolean(ub.deferrable) &&
+        Boolean(a.initiallyDeferred) === Boolean(ub.initiallyDeferred) &&
         sameStrArr(a.columns, ub.columns)
       );
     }
@@ -233,8 +233,8 @@ const sameDef = (a: Obj, b: Obj, mA?: Model, mB?: Model, fallbackA?: Model): boo
         a.onDelete === fb.onDelete &&
         a.onUpdate === fb.onUpdate &&
         a.match === fb.match &&
-        a.deferrable === fb.deferrable &&
-        a.initiallyDeferred === fb.initiallyDeferred &&
+        Boolean(a.deferrable) === Boolean(fb.deferrable) &&
+        Boolean(a.initiallyDeferred) === Boolean(fb.initiallyDeferred) &&
         sameStrArr(a.columns, fb.columns) &&
         sameStrArr(a.refColumns, fb.refColumns)
       );
@@ -1300,14 +1300,20 @@ const planWithIndexes = (
   const isKey = (o: Obj): o is Constraint | Index =>
     o.kind === 'primaryKey' || o.kind === 'unique' || o.kind === 'check' || o.kind === 'index';
   const refTablesWithGoneKey = new Set<string>();
+  const markRefTableWithGoneKey = (tableId: string) => {
+    refTablesWithGoneKey.add(tableId);
+    for (const desc of fromIdx.partitionDescendants(tableId)) {
+      refTablesWithGoneKey.add(desc.id);
+    }
+  };
   for (const pk of fromIdx.allRef('primaryKey')) {
-    if (isRemoved(pk.id)) refTablesWithGoneKey.add(pk.parent);
+    if (isRemoved(pk.id)) markRefTableWithGoneKey(pk.parent);
   }
   for (const u of fromIdx.allRef('unique')) {
-    if (isRemoved(u.id)) refTablesWithGoneKey.add(u.parent);
+    if (isRemoved(u.id)) markRefTableWithGoneKey(u.parent);
   }
   for (const ix of fromIdx.allRef('index')) {
-    if (ix.unique && isRemoved(ix.id)) refTablesWithGoneKey.add(ix.parent);
+    if (ix.unique && isRemoved(ix.id)) markRefTableWithGoneKey(ix.parent);
   }
   for (const kind of ['primaryKey', 'unique', 'check', 'index'] as const) {
     for (const o of toIdx.allRef(kind)) {
@@ -1345,7 +1351,7 @@ const planWithIndexes = (
       ) {
         rebuild.add(o.id);
         if (o.kind === 'primaryKey' || o.kind === 'unique' || (w.kind === 'index' && w.unique)) {
-          refTablesWithGoneKey.add(o.parent);
+          markRefTableWithGoneKey(o.parent);
         }
       }
     }
@@ -1821,7 +1827,7 @@ const planWithIndexes = (
               placed.kind === 'unique' ||
               (placed.kind === 'index' && placed.unique)
             ) {
-              refTablesWithGoneKey.add(placed.parent);
+              markRefTableWithGoneKey(placed.parent);
             }
           }
           return;
@@ -1914,9 +1920,9 @@ const planWithIndexes = (
           name: detName,
           nameMode: 'derived',
           columns: mappedCols,
-          nullsNotDistinct: u.nullsNotDistinct,
-          deferrable: u.deferrable,
-          initiallyDeferred: u.initiallyDeferred,
+          nullsNotDistinct: Boolean(u.nullsNotDistinct),
+          deferrable: Boolean(u.deferrable),
+          initiallyDeferred: Boolean(u.initiallyDeferred),
           comment: null,
         },
         'con',
@@ -1956,8 +1962,8 @@ const planWithIndexes = (
             onDelete: fk.onDelete,
             onUpdate: fk.onUpdate,
             match: fk.match,
-            deferrable: fk.deferrable,
-            initiallyDeferred: fk.initiallyDeferred,
+            deferrable: Boolean(fk.deferrable),
+            initiallyDeferred: Boolean(fk.initiallyDeferred),
             comment: null,
           },
           'con',

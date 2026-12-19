@@ -119,9 +119,9 @@ export const emptyUniqueDraft = (): UniqueFormDraft => ({
 export const draftFromUnique = (u: Unique): UniqueFormDraft => ({
   name: u.name,
   columns: [...u.columns],
-  nullsNotDistinct: u.nullsNotDistinct,
-  deferrable: u.deferrable,
-  initiallyDeferred: u.initiallyDeferred,
+  nullsNotDistinct: Boolean(u.nullsNotDistinct),
+  deferrable: Boolean(u.deferrable),
+  initiallyDeferred: Boolean(u.initiallyDeferred),
   mssqlClustered: u.ext?.mssql?.clustered === true,
 });
 
@@ -185,6 +185,9 @@ const findMatchingTargetKey = (
   return keys.find((k) => keyColumnsSupportForeignKeyRef(dialect, k.columns, refColumns));
 };
 
+const normalizeFkActionForDraft = (dialect: Dialect, action: FkAction): FkAction =>
+  dialect === 'mssql' && action === 'restrict' ? 'noAction' : action;
+
 export const draftFromForeignKey = (
   model: Model,
   fk: ForeignKey,
@@ -202,11 +205,11 @@ export const draftFromForeignKey = (
     refTable: fk.refTable,
     targetKeyId: matched?.id ?? '',
     pairs,
-    onDelete: fk.onDelete,
-    onUpdate: fk.onUpdate,
+    onDelete: normalizeFkActionForDraft(model.dialect, fk.onDelete),
+    onUpdate: normalizeFkActionForDraft(model.dialect, fk.onUpdate),
     match: fk.match,
-    deferrable: fk.deferrable,
-    initiallyDeferred: fk.initiallyDeferred,
+    deferrable: Boolean(fk.deferrable),
+    initiallyDeferred: Boolean(fk.initiallyDeferred),
   };
 };
 
@@ -509,7 +512,9 @@ export const validateAndBuildForeignKeyPayload = (
     columns.push(p.column);
     refColumns.push(p.refColumn);
   }
-  if (hasDuplicateIds(columns)) return { ok: false, code: 'duplicate_columns', field: 'pairs' };
+  if (!caps.fkAllowDuplicateChildColumns && hasDuplicateIds(columns)) {
+    return { ok: false, code: 'duplicate_columns', field: 'pairs' };
+  }
   if (hasDuplicateIds(refColumns)) return { ok: false, code: 'fk_duplicate_ref_columns', field: 'pairs' };
 
   if (!isValidFkAction(dialect, draft.onDelete)) {
@@ -672,9 +677,10 @@ export const formatForeignKeySummary = (
   fk: ForeignKey,
 ): { primary: string; badges: string[] } => {
   const name = (id: string) => model.objects[id]?.name ?? '?';
-  const cols = fk.columns.map(name).join(', ');
-  const refCols = fk.refColumns.map(name).join(', ');
-  const primary = `${cols} → ${name(fk.refTable)}.(${refCols})`;
+  const cols = fk.columns.length === 1 ? name(fk.columns[0]!) : `(${fk.columns.map(name).join(', ')})`;
+  const refCols =
+    fk.refColumns.length === 1 ? name(fk.refColumns[0]!) : `(${fk.refColumns.map(name).join(', ')})`;
+  const primary = `${cols} → ${name(fk.refTable)}.${refCols}`;
   const badges: string[] = [];
   if (fk.onDelete !== 'noAction') badges.push(`ON DELETE ${FK_ACTION_SQL[fk.onDelete]}`);
   if (fk.onUpdate !== 'noAction') badges.push(`ON UPDATE ${FK_ACTION_SQL[fk.onUpdate]}`);

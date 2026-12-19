@@ -250,12 +250,18 @@ const propertyDiffs = (model: Model, live: Model): ReadbackDetail[] => {
       continue;
     }
     for (const key of [...new Set([...Object.keys(a), ...Object.keys(b)])]) {
-      if (key === 'id' || deepEqual(a[key], b[key])) continue;
+      if (key === 'id') continue;
+      const isLegacyBool =
+        (a.kind === 'unique' || a.kind === 'foreignKey') &&
+        (key === 'deferrable' || key === 'initiallyDeferred');
+      const av = isLegacyBool ? Boolean(a[key]) : a[key];
+      const bv = isLegacyBool ? Boolean(b[key]) : b[key];
+      if (deepEqual(av, bv)) continue;
       out.push({
         object: objectName(model, id),
         property: key,
-        modelValue: shown(a[key]),
-        liveValue: shown(b[key]),
+        modelValue: shown(av),
+        liveValue: shown(bv),
       });
       if (out.length >= MAX_DIFF) break;
     }

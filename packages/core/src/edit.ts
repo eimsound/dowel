@@ -4,6 +4,7 @@ import { generateKeyBetween } from 'fractional-indexing';
 
 import { columnTypeSupportsCollation, validateCollation } from './collation.ts';
 import {
+  allowsDuplicateFkChildColumns,
   findBlockingForeignKeyForPkUpdate,
   findBlockingForeignKeyForUniqueUpdate,
   hasDuplicateIds,
@@ -25,6 +26,7 @@ import {
 } from './generated.ts';
 import { isReservedId, newId } from './ids.ts';
 import {
+  affectedFkRefTables,
   findBlockingForeignKeyForIndexUpdate,
   hasOtherMssqlClustered,
   hasOtherSupportingKeyForForeignKey,
@@ -1240,7 +1242,13 @@ export const attachPartition = (m: Model, parentId: string, childId: string, bou
   for (const u of childrenOf(m, childId, 'unique')) {
     const mappedCols = u.columns.map(mapCol);
     if (
-      ancUniques.some((au) => au.nullsNotDistinct === u.nullsNotDistinct && deepEqual(au.columns, mappedCols))
+      ancUniques.some(
+        (au) =>
+          Boolean(au.nullsNotDistinct) === Boolean(u.nullsNotDistinct) &&
+          Boolean(au.deferrable) === Boolean(u.deferrable) &&
+          Boolean(au.initiallyDeferred) === Boolean(u.initiallyDeferred) &&
+          deepEqual(au.columns, mappedCols),
+      )
     ) {
       absorbedIds.add(u.id);
     }
@@ -1264,8 +1272,8 @@ export const attachPartition = (m: Model, parentId: string, childId: string, bou
           af.onDelete === fk.onDelete &&
           af.onUpdate === fk.onUpdate &&
           af.match === fk.match &&
-          af.deferrable === fk.deferrable &&
-          af.initiallyDeferred === fk.initiallyDeferred,
+          Boolean(af.deferrable) === Boolean(fk.deferrable) &&
+          Boolean(af.initiallyDeferred) === Boolean(fk.initiallyDeferred),
       )
     ) {
       absorbedIds.add(fk.id);
@@ -1428,9 +1436,9 @@ export const detachPartition = (m: Model, childId: string) => {
         name: '',
         nameMode: 'derived',
         columns: u.columns.map(mapCol),
-        nullsNotDistinct: u.nullsNotDistinct,
-        deferrable: u.deferrable,
-        initiallyDeferred: u.initiallyDeferred,
+        nullsNotDistinct: Boolean(u.nullsNotDistinct),
+        deferrable: Boolean(u.deferrable),
+        initiallyDeferred: Boolean(u.initiallyDeferred),
         comment: null,
       };
     }
@@ -1463,8 +1471,8 @@ export const detachPartition = (m: Model, childId: string) => {
         onDelete: fk.onDelete,
         onUpdate: fk.onUpdate,
         match: fk.match,
-        deferrable: fk.deferrable,
-        initiallyDeferred: fk.initiallyDeferred,
+        deferrable: Boolean(fk.deferrable),
+        initiallyDeferred: Boolean(fk.initiallyDeferred),
         comment: null,
       };
     }
@@ -2716,7 +2724,9 @@ const prepareForeignKeySpec = (m: Model, table: string, spec: ForeignKeySpec): P
   checkCols(m, table, spec.columns);
   checkCols(m, spec.refTable, spec.refColumns);
   if (spec.columns.length !== spec.refColumns.length) throw new EditError('两边列数必须相同');
-  if (hasDuplicateIds(spec.columns)) throw new EditError('外键列不能重复');
+  if (!allowsDuplicateFkChildColumns(m.dialect) && hasDuplicateIds(spec.columns)) {
+    throw new EditError('外键列不能重复');
+  }
   if (hasDuplicateIds(spec.refColumns)) throw new EditError('被引用列不能重复');
 
   const onDelete = spec.onDelete ?? 'noAction';
@@ -3132,15 +3142,16 @@ export const dropKey = (m: Model, id: string) => {
     }
   }
   if (o.kind === 'primaryKey' || o.kind === 'unique' || o.kind === 'index') {
+    const affected = affectedFkRefTables(m, o.parent);
     for (const fk of all(m, 'foreignKey')) {
-      if (fk.refTable !== o.parent) continue;
+      if (!affected.has(fk.refTable)) continue;
       const supported =
         o.kind === 'index'
           ? indexSupportsForeignKeyRef(m, o, fk.refColumns)
           : o.kind === 'unique'
             ? uniqueSupportsForeignKeyRef(m.dialect, o, fk.refColumns)
             : keyColumnsSupportForeignKeyRef(m.dialect, o.columns, fk.refColumns);
-      if (supported && !hasOtherSupportingKeyForForeignKey(m, o.parent, fk.refColumns, o.id)) {
+      if (supported && !hasOtherSupportingKeyForForeignKey(m, fk.refTable, fk.refColumns, o.id)) {
         delete m.objects[fk.id];
       }
     }

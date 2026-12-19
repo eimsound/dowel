@@ -12,7 +12,12 @@ import {
   type QualifiedTypeRename,
   utf8ByteLen,
 } from './clipboard-dialect.ts';
-import { keyColumnsSupportForeignKeyRef, uniqueSupportsForeignKeyRef } from './constraint-validation.ts';
+import {
+  hasDuplicateIds,
+  keyColumnsSupportForeignKeyRef,
+  tableSupportsForeignKeyRef,
+  uniqueSupportsForeignKeyRef,
+} from './constraint-validation.ts';
 import { exprRefNames, singleReferencedColumn } from './derived-names.ts';
 import type { DialectSpec } from './dialect.ts';
 import { newId } from './ids.ts';
@@ -24,6 +29,7 @@ import {
   Dialect,
   Enum,
   Extension,
+  type FkAction,
   ForeignKey,
   Index,
   type IndexElement,
@@ -46,7 +52,6 @@ import {
   columnsOf,
   effectiveColumnsOf,
   type ModelIndex,
-  partitionAncestors,
   rootTableId,
   withModelIndex,
 } from './model.ts';
@@ -1094,16 +1099,16 @@ const columnTypeLabel = (cb: ClipboardDialect, col: Column, lookupObjects: Recor
   return cb.typeLabel(col);
 };
 
+const normalizePastedFkAction = (dialect: Dialect, action: FkAction): FkAction =>
+  dialect === 'mssql' && action === 'restrict' ? 'noAction' : action;
+
 const isTargetColsUniqueBacked = (
   ctx: PasteContext,
   refTableId: string,
   refColIds: readonly string[],
 ): boolean => {
-  const refSet = new Set(refColIds);
-  if (refSet.size !== refColIds.length) return false;
-
-  const tablesToCheck = [refTableId, ...partitionAncestors(ctx.target, refTableId).map((a) => a.id)];
-  return ctx.cb.isUniqueBacked(ctx.targetIdx, tablesToCheck, refSet);
+  if (refColIds.length === 0 || hasDuplicateIds(refColIds)) return false;
+  return tableSupportsForeignKeyRef(ctx.target, refTableId, refColIds);
 };
 
 const reconnectExternalFk = (
@@ -1247,9 +1252,19 @@ const planTablesPaste = (ctx: PasteContext, payload: ClipboardPayload): PastePla
     list.push(key);
   };
   const pastedColCollation = new Map<string, string | null>();
+  const pastedPartitionParent = new Map<string, string>();
   const pastedSupportsFkRef = (refTableId: string, refCols: readonly string[]): boolean => {
-    const keys = pastedKeysByTable.get(refTableId);
-    if (!keys || keys.length === 0) return false;
+    if (refCols.length === 0 || hasDuplicateIds(refCols)) return false;
+    const keys: PastedKeyCandidate[] = [];
+    const seen = new Set<string>();
+    let cur: string | undefined = refTableId;
+    while (cur && !seen.has(cur)) {
+      seen.add(cur);
+      const list = pastedKeysByTable.get(cur);
+      if (list) keys.push(...list);
+      cur = pastedPartitionParent.get(cur);
+    }
+    if (keys.length === 0) return false;
     if (ctx.target.dialect === 'mysql') {
       return keys.some((k) => {
         if (k.kind === 'primaryKey' || k.kind === 'unique') {
@@ -1644,6 +1659,7 @@ const planTablesPaste = (ctx: PasteContext, payload: ClipboardPayload): PastePla
             ctx.report.renamed.push({ kind: 'table', table: null, from: srcDesc.name, to: newDescName });
           }
           tableMap[srcDesc.id] = newDescId;
+          pastedPartitionParent.set(newDescId, descParentNewId);
 
           ctx.ops.push({
             name: 'createPartition',
@@ -1982,11 +1998,11 @@ const planTablesPaste = (ctx: PasteContext, payload: ClipboardPayload): PastePla
         columns: mappedCols,
         refTable,
         refColumns,
-        onDelete: fk.onDelete,
-        onUpdate: fk.onUpdate,
+        onDelete: normalizePastedFkAction(ctx.target.dialect, fk.onDelete),
+        onUpdate: normalizePastedFkAction(ctx.target.dialect, fk.onUpdate),
         match: fk.match,
-        deferrable: fk.deferrable,
-        initiallyDeferred: fk.initiallyDeferred,
+        deferrable: Boolean(fk.deferrable),
+        initiallyDeferred: Boolean(fk.initiallyDeferred),
       },
     });
     if (fk.nameMode === 'explicit') {
@@ -2507,7 +2523,11 @@ const planItemsPaste = (ctx: PasteContext, payload: ClipboardPayload, tgtTbl: Ta
         continue;
       }
       const isDup = childrenOf(scratch, tgtTbl.id, 'unique').some(
-        (u) => deepEqual(u.columns, mapped) && u.nullsNotDistinct === item.nullsNotDistinct,
+        (u) =>
+          deepEqual(u.columns, mapped) &&
+          Boolean(u.nullsNotDistinct) === Boolean(item.nullsNotDistinct) &&
+          Boolean(u.deferrable) === Boolean(item.deferrable) &&
+          Boolean(u.initiallyDeferred) === Boolean(item.initiallyDeferred),
       );
       if (isDup) {
         ctx.report.skipped.push({
@@ -2862,11 +2882,11 @@ const planItemsPaste = (ctx: PasteContext, payload: ClipboardPayload, tgtTbl: Ta
             columns: mapped,
             refTable,
             refColumns,
-            onDelete: item.onDelete,
-            onUpdate: item.onUpdate,
+            onDelete: normalizePastedFkAction(ctx.target.dialect, item.onDelete),
+            onUpdate: normalizePastedFkAction(ctx.target.dialect, item.onUpdate),
             match: item.match,
-            deferrable: item.deferrable,
-            initiallyDeferred: item.initiallyDeferred,
+            deferrable: Boolean(item.deferrable),
+            initiallyDeferred: Boolean(item.initiallyDeferred),
           },
         },
       ];

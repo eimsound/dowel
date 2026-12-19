@@ -15,13 +15,17 @@ import {
   addPrimaryKey,
   addUnique,
   type Check,
+  computeVersionEngineDiff,
+  createPartition,
   createSchema,
   createTable,
   emptyModel,
   type ForeignKey,
+  plan,
   type PrimaryKey,
   renameKey,
   setComment,
+  setPartitionBy,
   setPrimaryKey,
   type Unique,
   updateCheck,
@@ -29,7 +33,8 @@ import {
   updateUnique,
   validate,
 } from '@dowel/core';
-import { openSqliteDb } from '@dowel/engines';
+import { getEngine, openSqliteDb, stepsChecksum } from '@dowel/engines';
+import { type ChainVersion, checkDrift, execute, readbackCheck } from '@dowel/executor';
 import { beforeAll, describe, expect, test } from 'vitest';
 
 import { createTestMssqlDb, getMssqlAdminUrl, MSSQL_VERSION } from '../../../test/mssql.ts';
@@ -97,6 +102,35 @@ describe('四方言真实引擎约束高级选项与原地编辑闭环验证（#
         initiallyDeferred: false,
       });
       expect((m1.objects[fkId] as ForeignKey).name).toBe('fk_members_tenant');
+      expect(validate(m1)).toEqual([]);
+
+      const r = await verify(conn.db, m0, m1);
+      expect(r.upDiff).toEqual([]);
+      expect(r.downDiff).toEqual([]);
+      expect(r.readback?.up.total).toBe(0);
+      expect(r.readback?.down.total).toBe(0);
+    } finally {
+      conn.close();
+    }
+  });
+
+  test('B6 SQLite（node:sqlite）：重复子列外键 FOREIGN KEY (a, a) REFERENCES p(x, y) 闭环验证零读回差异', async () => {
+    const conn = openSqliteDb(':memory:');
+    try {
+      const m0 = emptyModel('sqlite');
+      const s = createSchema(m0, 'main');
+      const p = createTable(m0, s, 'p', 't_p');
+      const px = addColumn(m0, p, { id: 'p_x', name: 'x', type: 'INTEGER', notNull: true });
+      const py = addColumn(m0, p, { id: 'p_y', name: 'y', type: 'INTEGER', notNull: true });
+      addPrimaryKey(m0, p, [px, py], 'pk_p');
+
+      const c = createTable(m0, s, 'c', 't_c');
+      const cid = addColumn(m0, c, { id: 'c_id', name: 'id', type: 'INTEGER', notNull: true });
+      const ca = addColumn(m0, c, { id: 'c_a', name: 'a', type: 'INTEGER' });
+      addPrimaryKey(m0, c, [cid], 'pk_c');
+
+      const m1 = structuredClone(m0);
+      addForeignKey(m1, c, [ca, ca], p, [px, py], { onDelete: 'cascade' }, 'fk_dup_sq');
       expect(validate(m1)).toEqual([]);
 
       const r = await verify(conn.db, m0, m1);
@@ -254,6 +288,222 @@ describe('四方言真实引擎约束高级选项与原地编辑闭环验证（#
       const r2 = await verify(db(), v1, v2);
       expect(r2.upDiff).toEqual([]);
       expect(r2.downDiff).toEqual([]);
+    }, 60_000);
+
+    test('B1: 存量 PG 模型（Unique 缺失 deferrable/initiallyDeferred）顺序执行 v1 -> v2 与漂移检测零 readback_mismatch、零虚假重建', async () => {
+      const conn = db();
+      const empty = emptyModel('pg');
+      createSchema(empty, 'public');
+
+      const v1 = emptyModel('pg');
+      const s = createSchema(v1, 'public');
+      const t = createTable(v1, s, 'legacy_items', 't_leg');
+      const id = addColumn(v1, t, { id: 'c_id', name: 'id', type: 'integer', notNull: true });
+      const code = addColumn(v1, t, { id: 'c_code', name: 'code', type: 'text', notNull: true });
+      addPrimaryKey(v1, t, [id], 'pk_leg');
+      const uqId = addUnique(v1, t, [code], false, 'uq_leg');
+      // 模拟历史持久化模型缺失新增字段
+      const legacyUq = v1.objects[uqId] as unknown as Record<string, unknown>;
+      delete legacyUq.deferrable;
+      delete legacyUq.initiallyDeferred;
+      expect(validate(v1)).toEqual([]);
+
+      const v2 = structuredClone(v1);
+      addColumn(v2, t, { id: 'c_note', name: 'note', type: 'text' });
+      const v1ToV2 = plan(v1, v2);
+      expect(v1ToV2.some((st) => st.kind === 'dropUnique' || st.kind === 'addUnique')).toBe(false);
+
+      const mkSteps = (from: typeof v1, to: typeof v1) =>
+        plan(from, to).map((st) => ({ sql: st.sql, transactional: st.transactional !== false }));
+      const up1 = mkSteps(empty, v1);
+      const down1 = mkSteps(v1, empty);
+      const up2 = mkSteps(v1, v2);
+      const down2 = mkSteps(v2, v1);
+
+      const cv1: ChainVersion = {
+        id: 'v1',
+        number: 1,
+        parentId: null,
+        name: 'legacy-v1',
+        model: v1,
+        upSteps: up1,
+        downSteps: down1,
+        checksum: stepsChecksum(up1, down1),
+        verified: true,
+        publishedAt: '2026-01-01T00:00:00.000Z',
+        publishedBy: null,
+        scope: ['public'],
+      };
+      const cv2: ChainVersion = {
+        id: 'v2',
+        number: 2,
+        parentId: 'v1',
+        name: 'v2',
+        model: v2,
+        upSteps: up2,
+        downSteps: down2,
+        checksum: stepsChecksum(up2, down2),
+        verified: true,
+        publishedAt: '2026-01-02T00:00:00.000Z',
+        publishedBy: null,
+        scope: ['public'],
+      };
+
+      const engine = getEngine('pg');
+      await engine.resetShadow(conn);
+      await conn.exec('CREATE SCHEMA IF NOT EXISTS public');
+
+      const r1 = await execute({
+        db: conn,
+        dialect: 'pg',
+        projectId: 'p-b1-legacy',
+        projectName: 'b1-legacy',
+        instanceId: 'inst-1',
+        chain: [cv1],
+        to: 'v1',
+        executedBy: 'u1',
+      });
+      expect(r1.current).toBe('v1');
+      const snap1 = await engine.readSnapshot(conn, ['public']);
+      const rb1 = readbackCheck(snap1, v1);
+      expect(rb1.readback.total).toBe(0);
+      expect(rb1.versionDiff).toBeNull();
+      expect(computeVersionEngineDiff(v1, v1)).toBeNull();
+
+      const drift1 = await checkDrift({
+        db: conn,
+        dialect: 'pg',
+        projectId: 'p-b1-legacy',
+        chain: [cv1],
+      });
+      expect(drift1.status).toBe('ok');
+
+      const r2 = await execute({
+        db: conn,
+        dialect: 'pg',
+        projectId: 'p-b1-legacy',
+        projectName: 'b1-legacy',
+        instanceId: 'inst-1',
+        chain: [cv1, cv2],
+        to: 'v2',
+        executedBy: 'u1',
+      });
+      expect(r2.current).toBe('v2');
+      const drift2 = await checkDrift({
+        db: conn,
+        dialect: 'pg',
+        projectId: 'p-b1-legacy',
+        chain: [cv1, cv2],
+      });
+      expect(drift2.status).toBe('ok');
+    }, 60_000);
+
+    test('B4 & B6: PG 子分区外键引用父表 UNIQUE（切换 nullsNotDistinct 顺序执行零漂移 + 移除列拦截）与重复子列外键闭环零差异', async () => {
+      const conn = db();
+      const empty = emptyModel('pg');
+      createSchema(empty, 'public');
+
+      const v1 = emptyModel('pg');
+      const s = createSchema(v1, 'public');
+      const pt = createTable(v1, s, 'pt', 't_pt');
+      const pA = addColumn(v1, pt, { id: 'pt_a', name: 'a', type: 'integer', notNull: true });
+      const pB = addColumn(v1, pt, { id: 'pt_b', name: 'b', type: 'integer', notNull: true });
+      setPartitionBy(v1, pt, {
+        strategy: 'range',
+        keys: [{ column: pA, expr: null, opclass: null, collation: null }],
+      });
+      const pt1 = createPartition(v1, pt, 'pt1', 'FOR VALUES FROM (0) TO (100)', 't_pt1', s);
+      const uqPt = addUnique(v1, pt, [pA, pB], false, 'uq_pt_ab');
+
+      const child = createTable(v1, s, 'pt_refs', 't_refs');
+      const cId = addColumn(v1, child, { id: 'r_id', name: 'id', type: 'integer', notNull: true });
+      const cA = addColumn(v1, child, { id: 'r_a', name: 'a', type: 'integer' });
+      const cB = addColumn(v1, child, { id: 'r_b', name: 'b', type: 'integer' });
+      addPrimaryKey(v1, child, [cId], 'pk_refs');
+      addForeignKey(v1, child, [cA, cB], pt1, [pA, pB], {}, 'fk_refs_pt1');
+      // B6: 重复子列外键 (a, a) REFERENCES pt1(a, b)
+      addForeignKey(v1, child, [cA, cA], pt1, [pA, pB], { name: 'fk_refs_dup_child' }, 'fk_dup_pg');
+      expect(validate(v1)).toEqual([]);
+
+      // 移除列 b 无兜底键必须被拒绝
+      expect(() => updateUnique(v1, uqPt, { columns: [pA] })).toThrow(/外键/);
+
+      // 切换父表 UNIQUE 的 nullsNotDistinct：规划器需同步拆建指向子分区 pt1 的外键
+      const v2 = structuredClone(v1);
+      updateUnique(v2, uqPt, { columns: [pA, pB], nullsNotDistinct: true });
+      expect(validate(v2)).toEqual([]);
+
+      const ver = await verify(conn, v1, v2);
+      expect(ver.upDiff).toEqual([]);
+      expect(ver.downDiff).toEqual([]);
+
+      // 并在干净库上顺序执行 v1 -> v2 + 漂移检测确认零差异
+      const engine = getEngine('pg');
+      await engine.resetShadow(conn);
+      await conn.exec('CREATE SCHEMA IF NOT EXISTS public');
+      const mkSteps = (from: typeof v1, to: typeof v1) =>
+        plan(from, to).map((st) => ({ sql: st.sql, transactional: st.transactional !== false }));
+      const up1 = mkSteps(empty, v1);
+      const down1 = mkSteps(v1, empty);
+      const up2 = mkSteps(v1, v2);
+      const down2 = mkSteps(v2, v1);
+      const cv1: ChainVersion = {
+        id: 'v1',
+        number: 1,
+        parentId: null,
+        name: 'subpart-v1',
+        model: v1,
+        upSteps: up1,
+        downSteps: down1,
+        checksum: stepsChecksum(up1, down1),
+        verified: true,
+        publishedAt: '2026-01-01T00:00:00.000Z',
+        publishedBy: null,
+        scope: ['public'],
+      };
+      const cv2: ChainVersion = {
+        id: 'v2',
+        number: 2,
+        parentId: 'v1',
+        name: 'subpart-v2',
+        model: v2,
+        upSteps: up2,
+        downSteps: down2,
+        checksum: stepsChecksum(up2, down2),
+        verified: true,
+        publishedAt: '2026-01-02T00:00:00.000Z',
+        publishedBy: null,
+        scope: ['public'],
+      };
+      const ex1 = await execute({
+        db: conn,
+        dialect: 'pg',
+        projectId: 'p-b4-subpart',
+        projectName: 'b4-subpart',
+        instanceId: 'inst-1',
+        chain: [cv1],
+        to: 'v1',
+        executedBy: 'u1',
+      });
+      expect(ex1.current).toBe('v1');
+      const ex2 = await execute({
+        db: conn,
+        dialect: 'pg',
+        projectId: 'p-b4-subpart',
+        projectName: 'b4-subpart',
+        instanceId: 'inst-1',
+        chain: [cv1, cv2],
+        to: 'v2',
+        executedBy: 'u1',
+      });
+      expect(ex2.current).toBe('v2');
+      const dr = await checkDrift({
+        db: conn,
+        dialect: 'pg',
+        projectId: 'p-b4-subpart',
+        chain: [cv1, cv2],
+      });
+      expect(dr.status).toBe('ok');
     }, 60_000);
   });
 

@@ -1,12 +1,14 @@
 // 四方言约束能力表、外键目标键发现与更新守门校验（跨 core edit.ts 与 Web constraint-editor.ts 唯一事实源）。
 import {
+  affectedFkRefTables,
+  fkTargetKeyTables,
   hasOtherSupportingKeyForForeignKey,
   indexSupportsForeignKeyRef,
   keyColumnsSupportForeignKeyRef,
   uniqueSupportsForeignKeyRef,
 } from './index-validation.ts';
 import type { Dialect, FkAction, ForeignKey, Model, PrimaryKey, Unique } from './ir.ts';
-import { all, childrenOf, partitionAncestors } from './model.ts';
+import { all, childrenOf } from './model.ts';
 
 export {
   hasOtherSupportingKeyForForeignKey,
@@ -38,6 +40,7 @@ export const dialectConstraintCapabilities = (dialect: Dialect) => ({
   fkActions: (dialect === 'mssql' ? MSSQL_FK_ACTIONS : ALL_FK_ACTIONS) as readonly FkAction[],
   fkMatch: dialect === 'pg',
   fkDeferrable: dialect === 'pg' || dialect === 'sqlite',
+  fkAllowDuplicateChildColumns: dialect === 'pg' || dialect === 'sqlite',
   uniqueNullsNotDistinct: dialect === 'pg',
   uniqueDeferrable: dialect === 'pg',
   uniqueClustered: dialect === 'mssql',
@@ -50,14 +53,12 @@ export const dialectConstraintCapabilities = (dialect: Dialect) => ({
 export const isValidFkAction = (dialect: Dialect, action: FkAction): boolean =>
   !(dialect === 'mssql' && action === 'restrict');
 
+/** 当前方言是否允许外键子表列列表包含重复列（PostgreSQL 与 SQLite 允许，MySQL 与 SQL Server 拒绝） */
+export const allowsDuplicateFkChildColumns = (dialect: Dialect): boolean =>
+  dialect === 'pg' || dialect === 'sqlite';
+
 /** 检查数组是否包含重复元素 */
 export const hasDuplicateIds = (ids: readonly string[]): boolean => new Set(ids).size !== ids.length;
-
-/** 获取表（含 PG 分区祖先表）用于解析外键目标键的表 ID 列表 */
-const refTablesForFkTarget = (m: Model, tableId: string): string[] => {
-  if (m.dialect !== 'pg') return [tableId];
-  return [tableId, ...partitionAncestors(m, tableId).map((a) => a.id)];
-};
 
 const mysqlPrefixMatches = (keyCols: readonly string[], refColumns: readonly string[]): boolean => {
   if (keyCols.length < refColumns.length) return false;
@@ -99,7 +100,7 @@ export const tableSupportsForeignKeyRef = (
       return true;
     });
   }
-  for (const tid of refTablesForFkTarget(m, refTableId)) {
+  for (const tid of fkTargetKeyTables(m, refTableId)) {
     if (
       childrenOf(m, tid, 'primaryKey').some((pk) =>
         keyColumnsSupportForeignKeyRef(m.dialect, pk.columns, refColumns),
@@ -128,7 +129,7 @@ export interface TargetForeignKeyKey {
 export const listTargetForeignKeyKeys = (m: Model, refTableId: string): TargetForeignKeyKey[] => {
   const out: TargetForeignKeyKey[] = [];
   const seenIds = new Set<string>();
-  for (const tid of refTablesForFkTarget(m, refTableId)) {
+  for (const tid of fkTargetKeyTables(m, refTableId)) {
     for (const pk of childrenOf(m, tid, 'primaryKey')) {
       if (seenIds.has(pk.id)) continue;
       seenIds.add(pk.id);
@@ -166,11 +167,12 @@ export const findBlockingForeignKeyForPkUpdate = (
   pk: PrimaryKey,
   candidateColumns: readonly string[],
 ): ForeignKey | undefined => {
+  const affected = affectedFkRefTables(m, pk.parent);
   for (const fk of all(m, 'foreignKey')) {
-    if (fk.refTable !== pk.parent) continue;
+    if (!affected.has(fk.refTable)) continue;
     if (!keyColumnsSupportForeignKeyRef(m.dialect, pk.columns, fk.refColumns)) continue;
     if (keyColumnsSupportForeignKeyRef(m.dialect, candidateColumns, fk.refColumns)) continue;
-    if (!hasOtherSupportingKeyForForeignKey(m, pk.parent, fk.refColumns, pk.id)) {
+    if (!hasOtherSupportingKeyForForeignKey(m, fk.refTable, fk.refColumns, pk.id)) {
       return fk;
     }
   }
@@ -184,11 +186,12 @@ export const findBlockingForeignKeyForUniqueUpdate = (
   candidate: Pick<Unique, 'columns' | 'deferrable'>,
 ): ForeignKey | undefined => {
   if (m.dialect === 'pg' && u.deferrable) return undefined;
+  const affected = affectedFkRefTables(m, u.parent);
   for (const fk of all(m, 'foreignKey')) {
-    if (fk.refTable !== u.parent) continue;
+    if (!affected.has(fk.refTable)) continue;
     if (!uniqueSupportsForeignKeyRef(m.dialect, u, fk.refColumns)) continue;
     if (uniqueSupportsForeignKeyRef(m.dialect, candidate, fk.refColumns)) continue;
-    if (!hasOtherSupportingKeyForForeignKey(m, u.parent, fk.refColumns, u.id)) {
+    if (!hasOtherSupportingKeyForForeignKey(m, fk.refTable, fk.refColumns, u.id)) {
       return fk;
     }
   }

@@ -358,12 +358,8 @@ const validateMssqlModel = (m: Model): string[] => {
       case 'foreignKey': {
         const t = m.objects[o.parent];
         if (t?.kind === 'table') claim(`obj:${t.parent}`, o.name, o.id);
-        if (o.onDelete === 'restrict') {
-          errs.push(`外键 ${o.name}：SQL Server 不支持 ON DELETE RESTRICT`);
-        }
-        if (o.onUpdate === 'restrict') {
-          errs.push(`外键 ${o.name}：SQL Server 不支持 ON UPDATE RESTRICT`);
-        }
+        // 存量 SQL Server 模型可能含 restrict（mssql/plan.ts 映射到 NO ACTION），验证期放行以保持向后兼容；
+        // 新建/编辑仍由 edit.ts 拒绝 restrict。
         if (o.deferrable || o.initiallyDeferred) {
           errs.push(`外键 ${o.name}：SQL Server 不支持 DEFERRABLE 外键约束`);
         }
