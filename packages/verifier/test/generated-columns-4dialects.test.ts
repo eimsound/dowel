@@ -450,21 +450,42 @@ describe('四方言真实引擎生成列闭环验证（#189）', () => {
       const model = eng.importSnapshot(snap);
       expect(validate(model)).toEqual([]);
 
-      // PG 17+ 普通列 quotes 改名为 dt 时不破坏 JSON_QUERY(... WITHOUT WRAPPER KEEP QUOTES)
+      // PG 17+ 源列（passing / key / value）与普通列 quotes 改名均不破坏 SQL/JSON 读回表达式且双向零漂移
       if (pgMajor >= 17) {
-        const mJq0 = structuredClone(model);
-        const tblJq = Object.values(mJq0.objects).find(
-          (o) => o.kind === 'table' && o.name === 't_json_value',
+        await resetShadow(conn, 'pg');
+        await conn.exec(`
+          CREATE SCHEMA public;
+          CREATE TABLE public.t_json_src (
+            id integer PRIMARY KEY,
+            doc jsonb NOT NULL,
+            passing integer NOT NULL,
+            key text NOT NULL,
+            value text NOT NULL,
+            quotes text NOT NULL,
+            g_q jsonb GENERATED ALWAYS AS (JSON_QUERY(doc, '$ ? (@.a == $x)' PASSING passing AS x)) STORED,
+            g_obj1 jsonb GENERATED ALWAYS AS (JSON_OBJECT('k' : passing RETURNING jsonb)) STORED,
+            g_obj2 jsonb GENERATED ALWAYS AS (JSON_OBJECT(key : value RETURNING jsonb)) STORED,
+            g_keep jsonb GENERATED ALWAYS AS (JSON_QUERY(doc, '$.quotes')) STORED
+          );
+        `);
+        const mSrc0 = eng.importSnapshot(await eng.readSnapshot(conn));
+        expect(validate(mSrc0)).toEqual([]);
+        const tblSrc = Object.values(mSrc0.objects).find(
+          (o) => o.kind === 'table' && o.name === 't_json_src',
         )!;
-        const quotesCol = Object.values(mJq0.objects).find(
-          (o): o is Column => o.kind === 'column' && o.parent === tblJq.id && o.name === 'quotes',
-        )!;
-        const mJq1 = structuredClone(mJq0);
-        renameColumn(mJq1, quotesCol.id, 'q_out');
-        expect(validate(mJq1)).toEqual([]);
-        const rJq = await verify(conn, mJq0, mJq1);
-        expect(rJq.upDiff).toEqual([]);
-        expect(rJq.downDiff).toEqual([]);
+        const colOf = (name: string) =>
+          Object.values(mSrc0.objects).find(
+            (o): o is Column => o.kind === 'column' && o.parent === tblSrc.id && o.name === name,
+          )!.id;
+        const mSrc1 = structuredClone(mSrc0);
+        renameColumn(mSrc1, colOf('passing'), 'passing_new');
+        renameColumn(mSrc1, colOf('key'), 'key_new');
+        renameColumn(mSrc1, colOf('value'), 'value_new');
+        renameColumn(mSrc1, colOf('quotes'), 'quotes_new');
+        expect(validate(mSrc1)).toEqual([]);
+        const rSrc = await verify(conn, mSrc0, mSrc1);
+        expect(rSrc.upDiff).toEqual([]);
+        expect(rSrc.downDiff).toEqual([]);
       }
     }, 60_000);
 

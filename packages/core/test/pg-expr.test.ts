@@ -989,6 +989,26 @@ describe('PG 表达式列引用提取：保留字、EXTRACT、AT TIME ZONE 与�
     expect(
       columnRefs("JSON_EXISTS(passing, '$.a' PASSING empty AS y UNKNOWN ON ERROR)").map((t) => t.text),
     ).toEqual(['passing', 'empty']);
+    // R7-B1 / R7-B2 / 非阻塞: passing / key / value 作为真实列引用不被误吞
+    expect(columnRefs("JSON_OBJECT('k' : passing RETURNING jsonb)").map((t) => t.text)).toEqual(['passing']);
+    expect(
+      columnRefs(
+        "JSON_QUERY(doc, '$ ? (@.a == $x)' PASSING passing AS x RETURNING jsonb WITHOUT WRAPPER KEEP QUOTES)",
+      ).map((t) => t.text),
+    ).toEqual(['doc', 'passing']);
+    expect(columnRefs('JSON_OBJECT(key : value RETURNING jsonb)').map((t) => t.text)).toEqual([
+      'key',
+      'value',
+    ]);
+    expect(columnRefs('JSON_OBJECT(key VALUE value, k2 : v2 RETURNING jsonb)').map((t) => t.text)).toEqual([
+      'key',
+      'value',
+      'k2',
+      'v2',
+    ]);
+    expect(columnRefs("JSON_OBJECT('k' VALUE value FORMAT JSON)").map((t) => t.text)).toEqual(['value']);
+    expect(columnRefs("JSON_OBJECT('k' VALUE value::text)").map((t) => t.text)).toEqual(['value']);
+    expect(columnRefs("JSON_OBJECT('k' VALUE value || 'a')").map((t) => t.text)).toEqual(['value']);
     expect(renameInExpr("JSON_VALUE(doc, '$.date' RETURNING date)", 'date', 'dt')).toBe(
       "JSON_VALUE(doc, '$.date' RETURNING date)",
     );

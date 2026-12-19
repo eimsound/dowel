@@ -236,7 +236,7 @@ export const columnRefs = (expr: string): Token[] => {
   const sig = tokenize(expr).filter((x) => !isTrivia(x));
   const out: Token[] = [];
   const castDepths: number[] = [];
-  const jsonFnStack: { depth: number; fn: string }[] = [];
+  const jsonFnStack: { depth: number; fn: string; seenPassing: boolean; seenValue: boolean }[] = [];
   const skipIndices = new Set<number>();
   let parenDepth = 0;
 
@@ -258,13 +258,24 @@ export const columnRefs = (expr: string): Token[] => {
       i = endIdx >= i + 2 ? endIdx : i + 1;
       continue;
     }
+    const curJsonEntry = jsonFnStack.at(-1)?.depth === parenDepth ? jsonFnStack.at(-1)! : null;
+    if (curJsonEntry && curJsonEntry.fn === 'json_object') {
+      if (isPunct(x, ',')) {
+        curJsonEntry.seenValue = false;
+        continue;
+      }
+      if (isPunct(x, ':')) {
+        curJsonEntry.seenValue = true;
+        continue;
+      }
+    }
     if (
       x.kind === 'ident' &&
       PG_SQL_JSON_FNS.has(x.text) &&
       !isPunct(sig[i - 1], '.') &&
       isPunct(sig[i + 1], '(')
     ) {
-      jsonFnStack.push({ depth: parenDepth + 1, fn: x.text });
+      jsonFnStack.push({ depth: parenDepth + 1, fn: x.text, seenPassing: false, seenValue: false });
       continue;
     }
     if (x.kind === 'ident' && x.text === 'returning' && !isPunct(sig[i - 1], '.')) {
@@ -272,10 +283,19 @@ export const columnRefs = (expr: string): Token[] => {
       if (endIdx >= i + 1) i = endIdx;
       continue;
     }
-    const curJsonFn = jsonFnStack.at(-1)?.depth === parenDepth ? jsonFnStack.at(-1)!.fn : null;
-    if (curJsonFn && x.kind === 'ident' && !isPunct(sig[i - 1], '.')) {
-      // PASSING <expr> AS <varname>
-      if (x.text === 'passing' && !isPunct(sig[i - 1], '(') && !isPunct(sig[i - 1], ',')) {
+    if (curJsonEntry && x.kind === 'ident' && !isPunct(sig[i - 1], '.')) {
+      // PASSING <expr> AS <varname>（仅存在于 json_value / json_query / json_exists，且每个调用只出现一次）
+      if (
+        x.text === 'passing' &&
+        !curJsonEntry.seenPassing &&
+        (curJsonEntry.fn === 'json_value' ||
+          curJsonEntry.fn === 'json_query' ||
+          curJsonEntry.fn === 'json_exists') &&
+        !isPunct(sig[i - 1], '(') &&
+        !isPunct(sig[i - 1], ',') &&
+        !isPunct(sig[i - 1], ':')
+      ) {
+        curJsonEntry.seenPassing = true;
         continue;
       }
       if (x.text === 'as' && isIdent(sig[i + 1])) {
@@ -356,42 +376,37 @@ export const columnRefs = (expr: string): Token[] => {
       ) {
         continue;
       }
-      // JSON_OBJECT([KEY] <k> VALUE <v>)
-      if (curJsonFn === 'json_object') {
+      // JSON_OBJECT(<k> VALUE <v>)：每个键值对只跳过一次 VALUE 分隔关键字，值部分的同名列 value 保留
+      if (
+        curJsonEntry.fn === 'json_object' &&
+        x.text === 'value' &&
+        !curJsonEntry.seenValue &&
+        !isPunct(sig[i - 1], '(') &&
+        !isPunct(sig[i - 1], ',') &&
+        !isPunct(sig[i - 1], ':')
+      ) {
+        const nxt = sig[i + 1];
+        const nxt2 = sig[i + 2];
         if (
-          x.text === 'value' &&
-          !isPunct(sig[i - 1], '(') &&
-          !isPunct(sig[i - 1], ',') &&
-          !isPunct(sig[i - 1], ':')
+          nxt &&
+          !isPunct(nxt, ',') &&
+          !isPunct(nxt, ')') &&
+          !(nxt.kind === 'ident' && nxt.text === 'returning') &&
+          !(
+            nxt.kind === 'ident' &&
+            (nxt.text === 'absent' || nxt.text === 'null') &&
+            nxt2?.kind === 'ident' &&
+            nxt2.text === 'on'
+          ) &&
+          !(
+            nxt.kind === 'ident' &&
+            (nxt.text === 'with' || nxt.text === 'without') &&
+            nxt2?.kind === 'ident' &&
+            nxt2.text === 'unique'
+          )
         ) {
-          const nxt = sig[i + 1];
-          const nxt2 = sig[i + 2];
-          if (
-            nxt &&
-            !isPunct(nxt, ',') &&
-            !isPunct(nxt, ')') &&
-            !(nxt.kind === 'ident' && nxt.text === 'returning') &&
-            !(
-              nxt.kind === 'ident' &&
-              (nxt.text === 'absent' || nxt.text === 'null') &&
-              nxt2?.kind === 'ident' &&
-              nxt2.text === 'on'
-            ) &&
-            !(
-              nxt.kind === 'ident' &&
-              (nxt.text === 'with' || nxt.text === 'without') &&
-              nxt2?.kind === 'ident' &&
-              nxt2.text === 'unique'
-            )
-          ) {
-            continue;
-          }
-        }
-        if (x.text === 'key' && (isPunct(sig[i - 1], '(') || isPunct(sig[i - 1], ','))) {
-          const after = sig[i + 2];
-          if (after && (isPunct(after, ':') || (after.kind === 'ident' && after.text === 'value'))) {
-            continue;
-          }
+          curJsonEntry.seenValue = true;
+          continue;
         }
       }
     }
