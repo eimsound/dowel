@@ -1,4 +1,3 @@
-import type { VersionInfo } from '@dowel/api';
 import {
   all,
   analyzeSequenceMigrationGuard,
@@ -17,6 +16,8 @@ import {
   type SequenceOptions,
   validateSequenceOptions,
 } from '@dowel/core';
+
+export { activePublishedHeadVersionId } from './published-head.ts';
 
 export type SequenceTranslator = (key: string, params?: Record<string, string>) => string;
 
@@ -181,6 +182,7 @@ export const eligibleSequenceOwnerColumns = (
 ): SequenceOwnerOption[] => {
   const out: SequenceOwnerOption[] = [];
   for (const col of all(model, 'column')) {
+    if (col.generated !== null) continue;
     const table = get(model, col.parent, 'table');
     if (table.parent !== sequence.parent) continue;
     out.push({
@@ -193,21 +195,6 @@ export const eligibleSequenceOwnerColumns = (
   return out.sort(
     (a, b) => a.tableName.localeCompare(b.tableName) || a.columnName.localeCompare(b.columnName),
   );
-};
-
-/** 从项目版本列表中找出当前活跃主链链头版本 ID（排除已作废版本；无活跃版本返回 null） */
-export const activePublishedHeadVersionId = (
-  versions: readonly Pick<VersionInfo, 'id' | 'number' | 'latest' | 'retiredAt'>[] | undefined,
-): string | null => {
-  if (!versions?.length) return null;
-  const latestActive = versions.find((v) => v.latest && v.retiredAt === null);
-  if (latestActive) return latestActive.id;
-  let best: Pick<VersionInfo, 'id' | 'number'> | null = null;
-  for (const v of versions) {
-    if (v.retiredAt !== null) continue;
-    if (!best || v.number > best.number) best = v;
-  }
-  return best?.id ?? null;
 };
 
 /**

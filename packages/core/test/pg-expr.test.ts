@@ -113,7 +113,7 @@ describe('PG 表达式词法分析：SQL 注释（-- 与嵌套 /* ... */）', ()
     ].join('\n');
 
     expect(refPairs(expr)).toEqual(['public.mood']);
-    expect(columnRefs(expr).map((t) => t.text)).toEqual(['col', 'and', 'is', 'not', 'null']);
+    expect(columnRefs(expr).map((t) => t.text)).toEqual(['col']);
 
     const renamedCol = renameInExpr(expr, 'col_in_line', 'x');
     expect(renamedCol).toBe(expr);
@@ -162,7 +162,7 @@ describe('PG 表达式词法分析：限定名 `.` 两侧的空白与注释', ()
   test('空白与注释围绕 `.` 时，qualifiedRefs / renameQualifiedInExpr / remapQualifiedInExpr / columnRefs 一致处理', () => {
     const spaced = "('ok'::public . mood IS NOT NULL)";
     expect(refPairs(spaced)).toEqual(['public.mood']);
-    expect(columnRefs(spaced).map((t) => t.text)).toEqual(['is', 'not', 'null']);
+    expect(columnRefs(spaced)).toEqual([]);
     expect(renameQualifiedInExpr(spaced, 'public', 'mood', { schema: 'public', name: 'tone' })).toBe(
       "('ok'::public . tone IS NOT NULL)",
     );
@@ -869,5 +869,155 @@ describe('PG 不透明对象类型位置枚举改写 remapOpaqueEnumTypeRefs', (
       'CREATE TYPE public.ct AS (a public.b, b public.a[])',
     );
     expect(remapOpaqueEnumTypeRefs('DROP TYPE public.a', swap)).toBe('DROP TYPE public.a');
+  });
+});
+
+describe('PG 表达式列引用提取：保留字、EXTRACT、AT TIME ZONE 与多词类型强转（B1）', () => {
+  test('跳过 EXTRACT 字段、AT TIME ZONE、多词 :: / CAST 类型名与未加引号保留字，但保留真实列引用与带引号同名列', () => {
+    expect(columnRefs('extract(year from d)').map((t) => t.text)).toEqual(['d']);
+    expect(columnRefs("((ts at time zone 'UTC'))::time").map((t) => t.text)).toEqual(['ts']);
+    expect(columnRefs("((ts AT TIME ZONE 'UTC'::text))::time without time zone").map((t) => t.text)).toEqual([
+      'ts',
+    ]);
+    expect(
+      columnRefs('a::double precision + b::character varying(20) + c::bit varying').map((t) => t.text),
+    ).toEqual(['a', 'b', 'c']);
+    expect(
+      columnRefs(
+        'CAST(a AS double precision) + CAST(b AS timestamp(6) with time zone) + CAST(c AS national character varying(10))',
+      ).map((t) => t.text),
+    ).toEqual(['a', 'b', 'c']);
+    expect(
+      columnRefs("d + INTERVAL '1 day' + INTERVAL '1' DAY + DATE '2020-01-01'").map((t) => t.text),
+    ).toEqual(['d']);
+    expect(columnRefs('CASE WHEN a > 0 THEN 1 ELSE 0 END').map((t) => t.text)).toEqual(['a']);
+    expect(columnRefs('CASE WHEN a > 0 THEN "end" ELSE 0 END').map((t) => t.text)).toEqual(['a', 'end']);
+    expect(columnRefs('a COLLATE "C" = b COLLATE pg_catalog."default"').map((t) => t.text)).toEqual([
+      'a',
+      'b',
+    ]);
+
+    // 正向：非保留词作为真实列引用仍必须被识别
+    expect(columnRefs('year + 1').map((t) => t.text)).toEqual(['year']);
+    expect(columnRefs('precision + time + zone').map((t) => t.text)).toEqual(['precision', 'time', 'zone']);
+    expect(columnRefs('extract(year from year)').map((t) => t.text)).toEqual(['year']);
+    expect(columnRefs('a BETWEEN 1 AND 10').map((t) => t.text)).toEqual(['a']);
+    expect(columnRefs('between + 1').map((t) => t.text)).toEqual(['between']);
+
+    // renameInExpr 不破坏关键字/日期单位/多词类型，同时准确改写同名真实列
+    expect(renameInExpr('extract(year from d) + year', 'year', 'yr')).toBe('extract(year from d) + yr');
+    expect(renameInExpr('extract(year from year)', 'year', 'dt')).toBe('extract(year from dt)');
+    expect(renameInExpr('((ts at time zone \'UTC\')::time) + "time"', 'time', 'tm')).toBe(
+      "((ts at time zone 'UTC')::time) + tm",
+    );
+    expect(renameInExpr('a::double precision + precision', 'precision', 'prec')).toBe(
+      'a::double precision + prec',
+    );
+    expect(renameInExpr('CASE WHEN a > 0 THEN "end" ELSE 0 END', 'end', 'end_at')).toBe(
+      'CASE WHEN a > 0 THEN end_at ELSE 0 END',
+    );
+  });
+
+  test('上下文跳过 IS [NOT] JSON / DOCUMENT / NORMALIZED 谓词关键字，同时保留同名真实列引用', () => {
+    expect(columnRefs('s IS JSON').map((t) => t.text)).toEqual(['s']);
+    expect(columnRefs('s IS NOT JSON').map((t) => t.text)).toEqual(['s']);
+    expect(columnRefs('s IS JSON VALUE').map((t) => t.text)).toEqual(['s']);
+    expect(columnRefs('s IS JSON ARRAY').map((t) => t.text)).toEqual(['s']);
+    expect(columnRefs('s IS JSON SCALAR').map((t) => t.text)).toEqual(['s']);
+    expect(columnRefs('s IS JSON OBJECT WITH UNIQUE KEYS').map((t) => t.text)).toEqual(['s']);
+    expect(columnRefs('s IS NOT JSON OBJECT WITHOUT UNIQUE KEYS').map((t) => t.text)).toEqual(['s']);
+    expect(columnRefs('s IS JSON WITH UNIQUE').map((t) => t.text)).toEqual(['s']);
+    expect(columnRefs('x IS DOCUMENT').map((t) => t.text)).toEqual(['x']);
+    expect(columnRefs('x IS NOT DOCUMENT').map((t) => t.text)).toEqual(['x']);
+    expect(columnRefs('s IS NORMALIZED').map((t) => t.text)).toEqual(['s']);
+    expect(columnRefs('s IS NOT NORMALIZED').map((t) => t.text)).toEqual(['s']);
+    expect(columnRefs('s IS NFC NORMALIZED').map((t) => t.text)).toEqual(['s']);
+    expect(columnRefs('s IS NOT NFKD NORMALIZED').map((t) => t.text)).toEqual(['s']);
+
+    // 正向：非谓词位置的 json / document / normalized / nfc / object / keys 仍是真实列引用
+    expect(columnRefs('json + document + normalized + nfc + object + keys').map((t) => t.text)).toEqual([
+      'json',
+      'document',
+      'normalized',
+      'nfc',
+      'object',
+      'keys',
+    ]);
+    expect(columnRefs('json IS JSON OBJECT WITH UNIQUE KEYS').map((t) => t.text)).toEqual(['json']);
+    expect(columnRefs('document IS DOCUMENT').map((t) => t.text)).toEqual(['document']);
+    expect(columnRefs('normalized IS NFC NORMALIZED').map((t) => t.text)).toEqual(['normalized']);
+
+    expect(renameInExpr('json IS JSON OBJECT WITH UNIQUE KEYS', 'json', 'payload')).toBe(
+      'payload IS JSON OBJECT WITH UNIQUE KEYS',
+    );
+    expect(renameInExpr('s IS JSON OBJECT WITH UNIQUE KEYS', 'object', 'obj')).toBe(
+      's IS JSON OBJECT WITH UNIQUE KEYS',
+    );
+    expect(renameInExpr('document IS DOCUMENT', 'document', 'doc')).toBe('doc IS DOCUMENT');
+    expect(renameInExpr('normalized IS NFC NORMALIZED', 'normalized', 'norm_txt')).toBe(
+      'norm_txt IS NFC NORMALIZED',
+    );
+
+    // JSON_VALUE / JSON_QUERY / JSON_EXISTS / JSON_OBJECT SQL/JSON 子句
+    expect(columnRefs("JSON_VALUE(doc, '$.date' RETURNING date)").map((t) => t.text)).toEqual(['doc']);
+    expect(
+      columnRefs(
+        "JSON_VALUE(doc, '$.ts' RETURNING timestamp(6) with time zone DEFAULT fallback ON EMPTY)",
+      ).map((t) => t.text),
+    ).toEqual(['doc', 'fallback']);
+    expect(columnRefs("JSON_QUERY(doc, '$.tags' RETURNING text[])").map((t) => t.text)).toEqual(['doc']);
+    expect(
+      columnRefs('JSON_QUERY(doc, \'$."quotes"\' RETURNING jsonb WITHOUT WRAPPER KEEP QUOTES)').map(
+        (t) => t.text,
+      ),
+    ).toEqual(['doc']);
+    expect(
+      columnRefs(
+        "JSON_QUERY(doc, '$.a' RETURNING jsonb WITH CONDITIONAL ARRAY WRAPPER OMIT QUOTES ON SCALAR STRING EMPTY ARRAY ON EMPTY EMPTY OBJECT ON ERROR)",
+      ).map((t) => t.text),
+    ).toEqual(['doc']);
+    expect(
+      columnRefs(
+        "JSON_QUERY(doc, '$ ? (@.x == $y)' PASSING id AS y, other AS z RETURNING jsonb WITHOUT WRAPPER KEEP QUOTES)",
+      ).map((t) => t.text),
+    ).toEqual(['doc', 'id', 'other']);
+    expect(
+      columnRefs("JSON_OBJECT('k' VALUE absent ABSENT ON NULL WITH UNIQUE KEYS RETURNING jsonb)").map(
+        (t) => t.text,
+      ),
+    ).toEqual(['absent']);
+    expect(
+      columnRefs("JSON_EXISTS(passing, '$.a' PASSING empty AS y UNKNOWN ON ERROR)").map((t) => t.text),
+    ).toEqual(['passing', 'empty']);
+    // R7-B1 / R7-B2 / 非阻塞: passing / key / value 作为真实列引用不被误吞
+    expect(columnRefs("JSON_OBJECT('k' : passing RETURNING jsonb)").map((t) => t.text)).toEqual(['passing']);
+    expect(
+      columnRefs(
+        "JSON_QUERY(doc, '$ ? (@.a == $x)' PASSING passing AS x RETURNING jsonb WITHOUT WRAPPER KEEP QUOTES)",
+      ).map((t) => t.text),
+    ).toEqual(['doc', 'passing']);
+    expect(columnRefs('JSON_OBJECT(key : value RETURNING jsonb)').map((t) => t.text)).toEqual([
+      'key',
+      'value',
+    ]);
+    expect(columnRefs('JSON_OBJECT(key VALUE value, k2 : v2 RETURNING jsonb)').map((t) => t.text)).toEqual([
+      'key',
+      'value',
+      'k2',
+      'v2',
+    ]);
+    expect(columnRefs("JSON_OBJECT('k' VALUE value FORMAT JSON)").map((t) => t.text)).toEqual(['value']);
+    expect(columnRefs("JSON_OBJECT('k' VALUE value::text)").map((t) => t.text)).toEqual(['value']);
+    expect(columnRefs("JSON_OBJECT('k' VALUE value || 'a')").map((t) => t.text)).toEqual(['value']);
+    expect(renameInExpr("JSON_VALUE(doc, '$.date' RETURNING date)", 'date', 'dt')).toBe(
+      "JSON_VALUE(doc, '$.date' RETURNING date)",
+    );
+    expect(
+      renameInExpr(
+        'JSON_QUERY(doc, \'$."quotes"\' RETURNING jsonb WITHOUT WRAPPER KEEP QUOTES)',
+        'quotes',
+        'dt',
+      ),
+    ).toBe('JSON_QUERY(doc, \'$."quotes"\' RETURNING jsonb WITHOUT WRAPPER KEEP QUOTES)');
   });
 });

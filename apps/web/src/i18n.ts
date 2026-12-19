@@ -1173,10 +1173,34 @@ const zh = {
     },
     collation: '排序规则',
     collationReadonlyHint: '当前仅展示既有排序规则（暂不支持原地修改）',
-    generated: '计算 / 生成列',
+    generated: '生成列',
+    generatedExpr: '生成表达式',
+    generatedExprPlaceholder: '例如 price * qty',
+    generatedExprRequired: '生成列表达式不能为空',
+    generatedStorage: '存储方式',
+    generatedApply: '设为生成列',
     generatedPersisted: 'PERSISTED',
     generatedStored: 'STORED',
     generatedVirtual: 'VIRTUAL',
+    generatedVirtualRequiresPg18:
+      '当前目标版本为 PG {{target}}，虚拟生成列（VIRTUAL）需要 PostgreSQL 18+，请改为 STORED',
+    generatedMssqlVirtualNotNull:
+      'SQL Server 非 PERSISTED 计算列不能声明 NOT NULL 或作为主键，请先取消非空约束',
+    generatedClearPkNotNull: '主键列必须显式启用非空约束后才能取消计算列',
+    generatedBlockedDefault: '请先清空默认值再设为生成列',
+    generatedBlockedIdentity: '请先取消 IDENTITY 再设为生成列',
+    generatedBlockedPartKey: '分区键列不能设为生成列',
+    generatedBlockedAutoincrement: '请先取消自增再设为生成列',
+    generatedBlockedOnUpdate: '请先取消 ON UPDATE CURRENT_TIMESTAMP 再设为生成列',
+    generatedBlockedSparse: '请先取消 SPARSE 再设为计算列',
+    generatedBlockedRowguidcol: '请先取消 ROWGUIDCOL 再设为计算列',
+    generatedBlockedSqlitePk: 'SQLite 主键列不能设为生成列',
+    generatedBlockedSqliteOnlyGenerated: 'SQLite 表至少需要保留一个非生成列',
+    generatedBlockedReferencedByGenerated: '已有其他生成列引用此列，不能设为生成列',
+    generatedBlockedFkAction: '此列所在外键的级联或置空动作不支持生成列',
+    generatedBlockedPgVirtualConstraint: 'PostgreSQL 虚拟生成列不能用于主键、唯一约束、索引或外键',
+    generatedBlockedMysqlVirtualConstraint: 'MySQL 虚拟生成列不能用于主键或外键',
+    generatedBlockedMssqlVirtualConstraint: 'SQL Server 非 PERSISTED 计算列不能用于 CHECK 或外键约束',
     mysqlTableOptions: 'MySQL 表选项',
     mysqlEngine: '存储引擎',
     mysqlCharset: '字符集',
@@ -2369,6 +2393,7 @@ const zh = {
       setNotNull: '修改非空约束',
       setDefault: '修改默认值',
       setIdentity: '修改自增属性',
+      setGenerated: '修改生成列',
       setColumnExt: '修改列扩展选项',
       moveColumn: '调整列顺序',
       addPrimaryKey: '添加主键',
@@ -2416,6 +2441,12 @@ const zh = {
     listSingleKey: 'LIST 分区只能有 1 个分区键。',
     publishedHint: '表已存在于已发布版本中；PostgreSQL 不支持原地修改分区策略或将普通表与分区表互转。',
     publishedChecking: '正在校验已发布版本，暂不可修改分区策略。',
+    guard: {
+      keyChanged:
+        '已发布分区表的分区策略或分区键已相对当前已发布版本发生变更；PostgreSQL 不支持原地修改分区键，迁移规划将直接拦截。请新建目标分区表并迁移数据，或将分区定义恢复与已发布版本一致。',
+      toggled:
+        '已发布表在普通表与分区表之间发生了切换；PostgreSQL 不支持原地互转，迁移规划将直接拦截。请新建目标表并迁移数据，或恢复与已发布版本一致的分区状态。',
+    },
     identity: '自增（IDENTITY）',
     identityRequiresPg17: '目标环境为 PG {{target}}，分区表列 IDENTITY 需要 PostgreSQL 17+，请改用独立序列。',
     identityRequiresPg17Banner:
@@ -3764,10 +3795,38 @@ const en: typeof zh = {
     },
     collation: 'Collation',
     collationReadonlyHint: 'Read-only display of existing collation (in-place edit not yet supported)',
-    generated: 'Generated / computed column',
+    generated: 'Generated',
+    generatedExpr: 'Generated expression',
+    generatedExprPlaceholder: 'e.g. price * qty',
+    generatedExprRequired: 'Generated expression cannot be empty',
+    generatedStorage: 'Storage mode',
+    generatedApply: 'Set generated',
     generatedPersisted: 'PERSISTED',
     generatedStored: 'STORED',
     generatedVirtual: 'VIRTUAL',
+    generatedVirtualRequiresPg18:
+      'Target version is PG {{target}}; VIRTUAL generated columns require PostgreSQL 18+. Switch to STORED.',
+    generatedMssqlVirtualNotNull:
+      'SQL Server non-PERSISTED computed columns cannot be NOT NULL or part of a primary key. Uncheck NOT NULL first.',
+    generatedClearPkNotNull:
+      'Enable explicit NOT NULL on this primary key column before clearing the computed definition.',
+    generatedBlockedDefault: 'Clear the default value before making this a generated column',
+    generatedBlockedIdentity: 'Disable IDENTITY before making this a generated column',
+    generatedBlockedPartKey: 'Partition key columns cannot be generated columns',
+    generatedBlockedAutoincrement: 'Disable auto-increment before making this a generated column',
+    generatedBlockedOnUpdate: 'Disable ON UPDATE CURRENT_TIMESTAMP before making this a generated column',
+    generatedBlockedSparse: 'Disable SPARSE before making this a computed column',
+    generatedBlockedRowguidcol: 'Disable ROWGUIDCOL before making this a computed column',
+    generatedBlockedSqlitePk: 'SQLite primary key columns cannot be generated columns',
+    generatedBlockedSqliteOnlyGenerated: 'SQLite tables must keep at least one non-generated column',
+    generatedBlockedReferencedByGenerated: 'Another generated column already references this column',
+    generatedBlockedFkAction: 'A foreign key action on this column is not allowed for generated columns',
+    generatedBlockedPgVirtualConstraint:
+      'PostgreSQL VIRTUAL generated columns cannot participate in primary keys, unique constraints, indexes, or foreign keys',
+    generatedBlockedMysqlVirtualConstraint:
+      'MySQL VIRTUAL generated columns cannot participate in primary keys or foreign keys',
+    generatedBlockedMssqlVirtualConstraint:
+      'SQL Server non-PERSISTED computed columns cannot participate in CHECK or foreign key constraints',
     mysqlTableOptions: 'MySQL table options',
     mysqlEngine: 'Engine',
     mysqlCharset: 'Charset',
@@ -5016,6 +5075,7 @@ const en: typeof zh = {
       setNotNull: 'Change NOT NULL',
       setDefault: 'Change default',
       setIdentity: 'Change identity',
+      setGenerated: 'Edit generated column',
       setColumnExt: 'Edit column options',
       moveColumn: 'Reorder column',
       addPrimaryKey: 'Add primary key',
@@ -5064,6 +5124,12 @@ const en: typeof zh = {
     publishedHint:
       'This table exists in a published version; PostgreSQL does not support changing partitioning strategy in place.',
     publishedChecking: 'Checking published versions; partitioning strategy editing is locked.',
+    guard: {
+      keyChanged:
+        'This published partitioned table’s partitioning strategy or partition key differs from the active published version. PostgreSQL cannot alter a partition key in place, so migration planning will reject this change. Create a new partitioned table and migrate data, or restore the published partitioning definition.',
+      toggled:
+        'This published table was switched between a regular table and a partitioned table. PostgreSQL cannot convert tables in place, so migration planning will reject this change. Create a new table and migrate data, or restore the published partitioning state.',
+    },
     identity: 'Identity',
     identityRequiresPg17:
       'Target environment is PG {{target}}; IDENTITY on partitioned tables requires PostgreSQL 17+. Use an independent sequence instead.',

@@ -779,4 +779,141 @@ describe('defineTable / alterColumn：MSSQL', () => {
     expect(dropped.names).toEqual(['setDefault', 'setColumnExt']);
     expect(get(dropped.m, 'ca', 'column')).toMatchObject({ default: null, ext: { mssql: { sparse: true } } });
   });
+
+  test('alterColumn.generated：安全展开顺序、幂等跳过与编译期互斥校验（#189）', () => {
+    // 1. PG：清 default → 设 generated；清 generated → 设 default / identity / serial；幂等跳过
+    const pg = emptyModel('pg');
+    const pub = createSchema(pg, 'public', 's1');
+    const t = createTable(pg, pub, 'orders', 't1');
+    addColumn(pg, t, { id: 'c_price', name: 'price', type: 'integer', notNull: true });
+    addColumn(pg, t, { id: 'c_qty', name: 'qty', type: 'integer', notNull: true });
+    addColumn(pg, t, { id: 'c_val', name: 'val', type: 'integer', default: { expr: '0' } });
+
+    const toGen = expand(pg, 'alterColumn', {
+      id: 'c_val',
+      default: null,
+      generated: { expr: 'price * qty', stored: true },
+    });
+    expect(toGen.names).toEqual(['setDefault', 'setGenerated']);
+    expect(get(toGen.m, 'c_val', 'column')).toMatchObject({
+      default: null,
+      generated: { expr: 'price * qty', stored: true },
+    });
+
+    // 幂等：值未变化不产生 op
+    expect(
+      expand(toGen.m, 'alterColumn', { id: 'c_val', generated: { expr: 'price * qty', stored: true } }).ops,
+    ).toEqual([]);
+
+    // 清除 generated 同时恢复 default
+    const toDef = expand(toGen.m, 'alterColumn', {
+      id: 'c_val',
+      generated: null,
+      default: { expr: '10' },
+    });
+    expect(toDef.names).toEqual(['setGenerated', 'setDefault']);
+    expect(get(toDef.m, 'c_val', 'column')).toMatchObject({
+      generated: null,
+      default: { expr: '10' },
+    });
+    // 已是普通列再传 generated: null 幂等跳过
+    expect(expand(toDef.m, 'alterColumn', { id: 'c_val', generated: null }).ops).toEqual([]);
+
+    // 清除 generated 同时改为 serial / identity
+    const toSer = expand(toGen.m, 'alterColumn', { id: 'c_val', generated: null, type: 'serial' });
+    expect(toSer.names).toEqual(['setGenerated', 'setColumnType']);
+    const toId = expand(toGen.m, 'alterColumn', {
+      id: 'c_val',
+      generated: null,
+      identity: { always: false },
+    });
+    expect(toId.names).toEqual(['setGenerated', 'setIdentity']);
+    // 取消 identity 同时转为 generated
+    const idToGen = expand(toId.m, 'alterColumn', {
+      id: 'c_val',
+      identity: null,
+      generated: { expr: 'price + qty', stored: true },
+    });
+    expect(idToGen.names).toEqual(['setIdentity', 'setGenerated']);
+
+    // 编译期互斥拒绝
+    expect(() =>
+      expand(pg, 'alterColumn', {
+        id: 'c_val',
+        default: { expr: '1' },
+        generated: { expr: 'price', stored: true },
+      }),
+    ).toThrow(/默认值/);
+    expect(() =>
+      expand(pg, 'alterColumn', {
+        id: 'c_val',
+        identity: { always: false },
+        generated: { expr: 'price', stored: true },
+      }),
+    ).toThrow(/identity/);
+    expect(() =>
+      expand(pg, 'alterColumn', {
+        id: 'c_val',
+        type: 'serial',
+        generated: { expr: 'price', stored: true },
+      }),
+    ).toThrow(/serial/);
+
+    // 2. MySQL：同时清除 AUTO_INCREMENT ext 并设为 generated，以及反向清除 generated 并开启 AUTO_INCREMENT
+    const my = emptyModel('mysql');
+    const ds = createSchema(my, 'default', 's_my');
+    const mt = createTable(my, ds, 'items', 't_my');
+    addColumn(my, mt, { id: 'm_a', name: 'a', type: 'int', notNull: true });
+    addColumn(my, mt, {
+      id: 'm_id',
+      name: 'id',
+      type: 'int',
+      notNull: true,
+      ext: { mysql: { autoIncrement: true } },
+    });
+    const myToGen = expand(my, 'alterColumn', {
+      id: 'm_id',
+      ext: null,
+      generated: { expr: 'a * 2', stored: true },
+    });
+    expect(myToGen.names).toEqual(['setColumnExt', 'setGenerated']);
+    const myToAi = expand(myToGen.m, 'alterColumn', {
+      id: 'm_id',
+      generated: null,
+      ext: { mysql: { autoIncrement: true } },
+    });
+    expect(myToAi.names).toEqual(['setGenerated', 'setColumnExt']);
+
+    // 3. SQL Server：PERSISTED NOT NULL <-> 非 PERSISTED（与 notNull 安全互换顺序）
+    const ms = emptyModel('mssql');
+    const dbo = createSchema(ms, 'dbo', 's_ms');
+    const mst = createTable(ms, dbo, 'calc', 't_ms');
+    addColumn(ms, mst, { id: 'ms_a', name: 'a', type: 'int', notNull: true });
+    addColumn(ms, mst, {
+      id: 'ms_g',
+      name: 'g',
+      type: 'int',
+      notNull: true,
+      generated: { expr: 'a * 2', stored: true },
+    });
+    const toVirtual = expand(ms, 'alterColumn', {
+      id: 'ms_g',
+      notNull: false,
+      generated: { expr: 'a * 2', stored: false },
+    });
+    expect(toVirtual.names).toEqual(['setNotNull', 'setGenerated']);
+    const backPersisted = expand(toVirtual.m, 'alterColumn', {
+      id: 'ms_g',
+      notNull: true,
+      generated: { expr: 'a * 2', stored: true },
+    });
+    expect(backPersisted.names).toEqual(['setGenerated', 'setNotNull']);
+    expect(() =>
+      expand(ms, 'alterColumn', {
+        id: 'ms_g',
+        notNull: true,
+        generated: { expr: 'a * 2', stored: false },
+      }),
+    ).toThrow(/非 PERSISTED/);
+  });
 });

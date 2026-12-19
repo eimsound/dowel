@@ -1,5 +1,6 @@
 // 在扁平模型上查询对象的工具函数，以及模型的一致性校验。
 import { EditError } from './errors.ts';
+import { validateModelGeneratedColumns } from './generated.ts';
 import {
   type Column,
   type Enum,
@@ -387,5 +388,6 @@ export const validate = (m: Model): string[] =>
       if (pks.length > 1) errs.push(`表 ${t.name}：主键不止一个`);
     }
     errs.push(...getDialect(m.dialect).validateModel(m));
+    errs.push(...validateModelGeneratedColumns(m));
     return errs;
   });

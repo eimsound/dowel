@@ -91,6 +91,25 @@ describe('mutator 自由文本字段上限', () => {
     runMutator(m, 'setDefault', { id: 'c1', default: { expr: atLimit("'v2'") } });
   });
 
+  test('setGenerated.expr 受限于 MAX_TEXT_ARG_LENGTH', () => {
+    const { m, t } = setup('pg');
+    runMutator(m, 'addColumn', { table: t, column: { id: 'c_a', name: 'a', type: 'integer' } });
+    runMutator(m, 'addColumn', { table: t, column: { id: 'c_g', name: 'g', type: 'integer' } });
+    const before = structuredClone(m);
+    expect(() =>
+      runMutator(m, 'setGenerated', {
+        id: 'c_g',
+        generated: { expr: overLimit('a + 1'), stored: true },
+      }),
+    ).toThrow(tooLongMsg);
+    expect(m).toEqual(before);
+
+    runMutator(m, 'setGenerated', {
+      id: 'c_g',
+      generated: { expr: atLimit('a + 1'), stored: true },
+    });
+  });
+
   test('IndexElement 的 expr / opclass / collation 受限于 MAX_TEXT_ARG_LENGTH', () => {
     const { m, t } = setup('pg');
     runMutator(m, 'addColumn', { table: t, column: { id: 'c1', name: 'name', type: 'text' } });

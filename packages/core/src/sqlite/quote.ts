@@ -130,6 +130,23 @@ export const sqliteTokenize = (s: string): Token[] => {
       while (i < s.length && !(s[i] === '*' && s[i + 1] === '/')) i++;
       i = Math.min(s.length, i + 2);
       out.push({ text: s.slice(start, i), kind: 'other', start, end: i });
+    } else if (ch >= '0' && ch <= '9') {
+      if (ch === '0' && (s[i + 1] === 'x' || s[i + 1] === 'X') && /[0-9a-fA-F]/.test(s[i + 2] ?? '')) {
+        i += 2;
+        while (i < s.length && /[0-9a-fA-F]/.test(s[i]!)) i++;
+      } else {
+        while (i < s.length && s[i]! >= '0' && s[i]! <= '9') i++;
+        if (s[i] === '.' && s[i + 1] !== '.') {
+          i++;
+          while (i < s.length && s[i]! >= '0' && s[i]! <= '9') i++;
+        }
+        if ((s[i] === 'e' || s[i] === 'E') && /^[+-]?[0-9]/.test(s.slice(i + 1, i + 3))) {
+          i++;
+          if (s[i] === '+' || s[i] === '-') i++;
+          while (i < s.length && s[i]! >= '0' && s[i]! <= '9') i++;
+        }
+      }
+      out.push({ text: s.slice(start, i), kind: 'other', start, end: i });
     } else if (/[A-Za-z_\u0080-\uFFFD]/.test(ch)) {
       while (i < s.length && /[A-Za-z0-9_$\u0080-\uFFFD]/.test(s[i]!)) i++;
       out.push({ text: s.slice(start, i).toLowerCase(), kind: 'ident', start, end: i });
@@ -141,25 +158,74 @@ export const sqliteTokenize = (s: string): Token[] => {
   return out;
 };
 
-/** 表达式中出现的列引用（跳过函数名、限定名前缀、CAST(... AS type) 中的类型名、COLLATE 后的排序规则名） */
+/** SQLite 表达式中不可作为未加引号列引用的严格保留关键字（不含 end/true/false，这三者在存在同名列时会被 SQLite 解析为列；含 current_date/time/timestamp，SQLite 在表达式中永远将其解析为时间字面量而非列） */
+export const SQLITE_EXPR_RESERVED_KEYWORDS: ReadonlySet<string> = new Set(
+  'add all alter and as autoincrement between case check collate commit constraint create current_date current_time current_timestamp default deferrable delete distinct drop else escape except exists foreign from group having in index insert intersect into is isnull join limit not notnull null on or order primary references returning select set table then to transaction union unique update using values when where'.split(
+    ' ',
+  ),
+);
+
+const SQLITE_INFIX_OPS = new Set(['like', 'glob', 'regexp', 'match']);
+
+const isSqliteExprEnd = (t: Token | undefined, prev2?: Token): boolean => {
+  if (!t) return false;
+  if (prev2?.kind === 'ident' && prev2.text === 'collate') return true;
+  if (t.kind === 'qident') return true;
+  if (t.kind === 'ident') {
+    return (
+      !SQLITE_EXPR_RESERVED_KEYWORDS.has(t.text) ||
+      t.text === 'null' ||
+      t.text === 'isnull' ||
+      t.text === 'notnull' ||
+      t.text === 'current_date' ||
+      t.text === 'current_time' ||
+      t.text === 'current_timestamp'
+    );
+  }
+  return t.text === ')' || t.text.startsWith("'") || /^[0-9]/.test(t.text);
+};
+
+/** 表达式中出现的列引用（跳过未加引号的严格保留关键字、配对 `CASE ... END` 的闭合 `END`、函数名、限定名前缀、`CAST(... AS <type>)` 中的多词类型名、`COLLATE` 后的排序规则名） */
 export const sqliteColumnRefs = (expr: string): Token[] => {
   const sig = sqliteTokenize(expr).filter(
     (x) => !/^\s+$/.test(x.text) && !x.text.startsWith('--') && !x.text.startsWith('/*'),
   );
   const out: Token[] = [];
-  let inCastAs = 0;
+  const castDepths: number[] = [];
+  const caseDepths: number[] = [];
+  let parenDepth = 0;
+  let prevWasInfixOp = false;
+
   for (let i = 0; i < sig.length; i++) {
     const x = sig[i]!;
-    if (x.kind === 'ident' && x.text === 'collate') {
+    const prevInfix = prevWasInfixOp;
+    prevWasInfixOp = false;
+    if (x.kind === 'other' && x.text === '(') {
+      parenDepth++;
+      continue;
+    }
+    if (x.kind === 'other' && x.text === ')') {
+      if (castDepths.at(-1) === parenDepth) castDepths.pop();
+      parenDepth = Math.max(0, parenDepth - 1);
+      while (caseDepths.length > 0 && caseDepths.at(-1)! > parenDepth) caseDepths.pop();
+      continue;
+    }
+    if (
+      x.kind === 'ident' &&
+      x.text === 'collate' &&
+      sig[i - 1]?.text !== '.' &&
+      sig[i + 1] &&
+      sig[i + 1]!.kind !== 'other'
+    ) {
       i++; // 跳过排序规则名
       continue;
     }
-    if (x.kind === 'ident' && x.text === 'cast' && sig[i + 1]?.text === '(') {
-      inCastAs++;
+    if (x.kind === 'ident' && x.text === 'cast' && sig[i - 1]?.text !== '.' && sig[i + 1]?.text === '(') {
+      castDepths.push(parenDepth + 1);
       continue;
     }
-    if (inCastAs > 0 && x.kind === 'ident' && x.text === 'as') {
-      // 跳过 CAST(... AS <type>) 里的类型词直至 ')'
+    if (castDepths.at(-1) === parenDepth && x.kind === 'ident' && x.text === 'as') {
+      // 跳过 CAST(... AS <type>) 里的类型词直至匹配的 ')'
       let depth = 0;
       while (i + 1 < sig.length) {
         const nxt = sig[i + 1]!;
@@ -170,11 +236,39 @@ export const sqliteColumnRefs = (expr: string): Token[] => {
         }
         i++;
       }
-      inCastAs = Math.max(0, inCastAs - 1);
       continue;
     }
     if (x.kind === 'other') continue;
+    const prev = sig[i - 1];
     const next = sig[i + 1]?.text;
+    if (x.kind === 'ident' && prev?.text !== '.' && next !== '(' && next !== '.') {
+      if (x.text === 'case') {
+        caseDepths.push(parenDepth);
+        continue;
+      }
+      if (
+        x.text === 'end' &&
+        caseDepths.at(-1) === parenDepth &&
+        !prevInfix &&
+        isSqliteExprEnd(prev, sig[i - 2])
+      ) {
+        caseDepths.pop();
+        continue;
+      }
+    }
+    if (x.kind === 'ident' && SQLITE_EXPR_RESERVED_KEYWORDS.has(x.text)) continue;
+    if (
+      x.kind === 'ident' &&
+      SQLITE_INFIX_OPS.has(x.text) &&
+      prev?.text !== '.' &&
+      next !== '(' &&
+      next !== '.' &&
+      ((!prevInfix && isSqliteExprEnd(prev, sig[i - 2])) ||
+        (prev?.kind === 'ident' && prev.text === 'not' && isSqliteExprEnd(sig[i - 2], sig[i - 3])))
+    ) {
+      prevWasInfixOp = true;
+      continue;
+    }
     if (next === '(' || next === '.') continue;
     out.push(x);
   }

@@ -155,6 +155,24 @@ export const mysqlTokenize = (s: string): Token[] => {
       inConditional = false;
       i += 2;
       out.push({ text: '*/', kind: 'other', start, end: i });
+    } else if (ch === '\\' && s[i + 1] === "'") {
+      // MySQL information_schema（GENERATION_EXPRESSION / CHECK_CLAUSE）回读的转义字符串字面量，如 DATE\'2020-01-01\'、_utf8mb4\'it\\\'s\'
+      i += 2;
+      while (i < n) {
+        if (s[i] === '\\') {
+          let bs = 0;
+          while (i + bs < n && s[i + bs] === '\\') bs++;
+          if (s[i + bs] === "'") {
+            i += bs + 1;
+            if (bs % 4 === 1) break;
+          } else {
+            i += bs;
+          }
+        } else {
+          i++;
+        }
+      }
+      out.push({ text: s.slice(start, i), kind: 'other', start, end: i });
     } else if (ch === "'" || ch === '"') {
       const q = ch;
       i++;
@@ -202,6 +220,23 @@ export const mysqlTokenize = (s: string): Token[] => {
         i = Math.min(n, i + 2);
         out.push({ text: s.slice(start, i), kind: 'other', start, end: i });
       }
+    } else if (ch >= '0' && ch <= '9') {
+      if (ch === '0' && (s[i + 1] === 'x' || s[i + 1] === 'X') && /[0-9a-fA-F]/.test(s[i + 2] ?? '')) {
+        i += 2;
+        while (i < n && /[0-9a-fA-F]/.test(s[i]!)) i++;
+      } else {
+        while (i < n && s[i]! >= '0' && s[i]! <= '9') i++;
+        if (s[i] === '.' && s[i + 1] !== '.') {
+          i++;
+          while (i < n && s[i]! >= '0' && s[i]! <= '9') i++;
+        }
+        if ((s[i] === 'e' || s[i] === 'E') && /^[+-]?[0-9]/.test(s.slice(i + 1, i + 3))) {
+          i++;
+          if (s[i] === '+' || s[i] === '-') i++;
+          while (i < n && s[i]! >= '0' && s[i]! <= '9') i++;
+        }
+      }
+      out.push({ text: s.slice(start, i), kind: 'other', start, end: i });
     } else if (/[A-Za-z_\u0080-\uFFFD]/.test(ch)) {
       while (i < n && /[A-Za-z0-9_$\u0080-\uFFFD]/.test(s[i]!)) i++;
       out.push({ text: s.slice(start, i).toLowerCase(), kind: 'ident', start, end: i });
@@ -221,44 +256,234 @@ const isTriviaToken = (t: Token): boolean =>
   t.text === '*/';
 
 const isStringLiteralToken = (t: Token | undefined): boolean =>
-  !!t && t.kind === 'other' && (t.text.startsWith("'") || t.text.startsWith('"'));
+  !!t && t.kind === 'other' && (t.text.startsWith("'") || t.text.startsWith('"') || t.text.startsWith("\\'"));
+
+/** MySQL 8.4 中不可作为未加引号列名的严格保留关键字（不含 end/master_bind/master_ssl_verify_server_cert 与 year/day/month/time 等非保留词） */
+export const MYSQL_EXPR_RESERVED_KEYWORDS: ReadonlySet<string> = new Set(
+  'accessible add all alter analyze and as asc asensitive before between bigint binary blob both by call cascade case change char character check collate column condition constraint continue convert create cross cube cume_dist current_date current_time current_timestamp current_user cursor database databases day_hour day_microsecond day_minute day_second dec decimal declare default delayed delete dense_rank desc describe deterministic distinct distinctrow div double drop dual each else elseif empty enclosed escaped except exists exit explain false fetch first_value float float4 float8 for force foreign from fulltext function generated get grant group grouping groups having high_priority hour_microsecond hour_minute hour_second if ignore in index infile inner inout insensitive insert int int1 int2 int3 int4 int8 integer intersect interval into io_after_gtids io_before_gtids is iterate join json_table key keys kill lag last_value lateral lead leading leave left like limit linear lines load localtime localtimestamp lock long longblob longtext loop low_priority match maxvalue mediumblob mediumint mediumtext middleint minute_microsecond minute_second mod modifies natural not no_write_to_binlog nth_value ntile null numeric of on optimize optimizer_costs option optionally or order out outer outfile over partition percent_rank precision primary procedure purge range rank read reads read_write real recursive references regexp release rename repeat replace require resignal restrict return revoke right rlike row rows row_number schema schemas second_microsecond select sensitive separator set show signal smallint spatial specific sql sqlexception sqlstate sqlwarning sql_big_result sql_calc_found_rows sql_small_result ssl starting stored straight_join system table terminated then tinyblob tinyint tinytext to trailing trigger true undo union unique unlock unsigned update usage use using utc_date utc_time utc_timestamp values varbinary varchar varcharacter varying virtual when where while window with write xor year_month zerofill'.split(
+    ' ',
+  ),
+);
+
+/** MySQL 标准 INTERVAL 单位关键字（仅在 `INTERVAL <expr> <unit>` 位置跳过） */
+const MYSQL_INTERVAL_UNITS: ReadonlySet<string> = new Set([
+  'microsecond',
+  'second',
+  'minute',
+  'hour',
+  'day',
+  'week',
+  'month',
+  'quarter',
+  'year',
+  'second_microsecond',
+  'minute_microsecond',
+  'minute_second',
+  'hour_microsecond',
+  'hour_second',
+  'hour_minute',
+  'day_microsecond',
+  'day_second',
+  'day_minute',
+  'day_hour',
+  'year_month',
+]);
+
+const MYSQL_INTERVAL_STOP_WORDS: ReadonlySet<string> = new Set([
+  'and',
+  'or',
+  'xor',
+  'when',
+  'then',
+  'else',
+  'end',
+  'from',
+  'where',
+  'having',
+  'order',
+  'group',
+  'limit',
+  'as',
+  'is',
+  'in',
+  'between',
+  'like',
+  'regexp',
+  'rlike',
+  'collate',
+]);
+
+const isMysqlExprEnd = (t: Token | undefined, prev2?: Token): boolean => {
+  if (!t) return false;
+  if (prev2?.kind === 'ident' && prev2.text === 'collate') return true;
+  if (t.kind === 'qident') return true;
+  if (t.kind === 'ident') {
+    return (
+      !MYSQL_EXPR_RESERVED_KEYWORDS.has(t.text) ||
+      MYSQL_INTERVAL_UNITS.has(t.text) ||
+      t.text === 'true' ||
+      t.text === 'false' ||
+      t.text === 'null' ||
+      t.text === 'current_date' ||
+      t.text === 'current_time' ||
+      t.text === 'current_timestamp' ||
+      t.text === 'localtime' ||
+      t.text === 'localtimestamp' ||
+      t.text === 'utc_date' ||
+      t.text === 'utc_time' ||
+      t.text === 'utc_timestamp' ||
+      t.text === 'current_user'
+    );
+  }
+  return t.text === ')' || isStringLiteralToken(t) || /^[0-9]/.test(t.text);
+};
+
+/** 判断 `sig[openIdx]`（`(`）对应的括号内顶层是否含逗号（用于区分 `INTERVAL(n, n1, ...)` 函数与 `INTERVAL (expr) unit`） */
+const hasTopLevelCommaInParens = (sig: readonly Token[], openIdx: number): boolean => {
+  if (sig[openIdx]?.text !== '(') return false;
+  let depth = 0;
+  for (let j = openIdx; j < sig.length; j++) {
+    const t = sig[j]!;
+    if (t.text === '(') depth++;
+    else if (t.text === ')') {
+      depth--;
+      if (depth === 0) return false;
+    } else if (t.text === ',' && depth === 1) {
+      return true;
+    }
+  }
+  return false;
+};
 
 /**
- * 表达式中出现的列引用（跳过函数名、限定前缀、字符集前导如 `_utf8mb4'x'`、
- * `COLLATE`、`CHARACTER SET`、`CAST(... AS type)`、`CONVERT(... USING charset)`）。
+ * 表达式中出现的列引用（跳过未加引号的严格保留关键字、函数名、限定前缀、字符集前导如 `_utf8mb4'x'`、
+ * `COLLATE`、`CHARACTER SET`、`EXTRACT(<unit> FROM ...)`、`TIMESTAMPDIFF/TIMESTAMPADD(<unit>, ...)`、
+ * `INTERVAL <expr> <unit>`、`CAST(... AS <type>)`、`CONVERT(..., <type> | ... USING <charset>)`）。
  */
 export const mysqlColumnRefs = (expr: string): Token[] => {
   const sig = mysqlTokenize(expr).filter((x) => !isTriviaToken(x));
   const out: Token[] = [];
-  let inCastAs = 0;
+  const castDepths: number[] = [];
+  const convertDepths: number[] = [];
+  const jsonValueDepths: number[] = [];
+  const caseDepths: number[] = [];
+  const skipIndices = new Set<number>();
+  let parenDepth = 0;
+
   for (let i = 0; i < sig.length; i++) {
+    if (skipIndices.has(i)) continue;
     const x = sig[i]!;
-    if (x.kind === 'ident' && x.text === 'collate') {
+    if (x.kind === 'other' && x.text === '(') {
+      parenDepth++;
+      continue;
+    }
+    if (x.kind === 'other' && x.text === ')') {
+      if (castDepths.at(-1) === parenDepth) castDepths.pop();
+      if (convertDepths.at(-1) === parenDepth) convertDepths.pop();
+      if (jsonValueDepths.at(-1) === parenDepth) jsonValueDepths.pop();
+      parenDepth = Math.max(0, parenDepth - 1);
+      while (caseDepths.length > 0 && caseDepths.at(-1)! > parenDepth) caseDepths.pop();
+      continue;
+    }
+    if (
+      x.kind === 'ident' &&
+      x.text === 'collate' &&
+      sig[i - 1]?.text !== '.' &&
+      sig[i + 1] &&
+      sig[i + 1]!.kind !== 'other'
+    ) {
       i++;
       continue;
     }
     if (
       x.kind === 'ident' &&
       x.text === 'character' &&
+      sig[i - 1]?.text !== '.' &&
       sig[i + 1]?.kind === 'ident' &&
-      sig[i + 1]!.text === 'set'
+      sig[i + 1]!.text === 'set' &&
+      sig[i + 2] &&
+      sig[i + 2]!.kind !== 'other'
     ) {
       i += 2;
       continue;
     }
-    if (x.kind === 'ident' && x.text === 'charset') {
+    if (
+      x.kind === 'ident' &&
+      x.text === 'using' &&
+      sig[i - 1]?.text !== '.' &&
+      sig[i + 1] &&
+      sig[i + 1]!.kind !== 'other'
+    ) {
       i++;
       continue;
     }
-    if (x.kind === 'ident' && x.text === 'using') {
-      i++;
+    if (
+      x.kind === 'ident' &&
+      x.text === 'extract' &&
+      sig[i - 1]?.text !== '.' &&
+      sig[i + 1]?.text === '(' &&
+      sig[i + 2]?.kind === 'ident' &&
+      sig[i + 3]?.kind === 'ident' &&
+      sig[i + 3]!.text === 'from'
+    ) {
+      skipIndices.add(i + 2);
       continue;
     }
-    if (x.kind === 'ident' && x.text === 'cast' && sig[i + 1]?.text === '(') {
-      inCastAs++;
+    if (
+      x.kind === 'ident' &&
+      (x.text === 'timestampdiff' || x.text === 'timestampadd') &&
+      sig[i - 1]?.text !== '.' &&
+      sig[i + 1]?.text === '(' &&
+      sig[i + 2]?.kind === 'ident' &&
+      sig[i + 3]?.text === ','
+    ) {
+      skipIndices.add(i + 2);
       continue;
     }
-    if (inCastAs > 0 && x.kind === 'ident' && x.text === 'as') {
+    if (x.kind === 'ident' && x.text === 'interval' && sig[i - 1]?.text !== '.') {
+      if (!(sig[i + 1]?.text === '(' && hasTopLevelCommaInParens(sig, i + 1))) {
+        let depth = 0;
+        for (let j = i + 1; j < sig.length; j++) {
+          const cur = sig[j]!;
+          if (cur.text === '(') {
+            depth++;
+          } else if (cur.text === ')') {
+            if (depth === 0) break;
+            depth--;
+          } else if (depth === 0) {
+            if (
+              j > i + 1 &&
+              cur.kind === 'ident' &&
+              MYSQL_INTERVAL_UNITS.has(cur.text) &&
+              isMysqlExprEnd(sig[j - 1])
+            ) {
+              skipIndices.add(j);
+              break;
+            }
+            if (
+              (cur.kind === 'other' &&
+                (cur.text === ',' ||
+                  cur.text === ';' ||
+                  cur.text === '=' ||
+                  cur.text === '<' ||
+                  cur.text === '>' ||
+                  cur.text === '!')) ||
+              (cur.kind === 'ident' &&
+                MYSQL_INTERVAL_STOP_WORDS.has(cur.text) &&
+                (cur.text !== 'end' || isMysqlExprEnd(sig[j - 1], sig[j - 2])))
+            ) {
+              break;
+            }
+          }
+        }
+      }
+      continue;
+    }
+    if (x.kind === 'ident' && x.text === 'cast' && sig[i - 1]?.text !== '.' && sig[i + 1]?.text === '(') {
+      castDepths.push(parenDepth + 1);
+      continue;
+    }
+    if (castDepths.at(-1) === parenDepth && x.kind === 'ident' && x.text === 'as') {
       let depth = 0;
       while (i + 1 < sig.length) {
         const nxt = sig[i + 1]!;
@@ -269,19 +494,128 @@ export const mysqlColumnRefs = (expr: string): Token[] => {
         }
         i++;
       }
-      inCastAs = Math.max(0, inCastAs - 1);
+      continue;
+    }
+    if (x.kind === 'ident' && x.text === 'convert' && sig[i - 1]?.text !== '.' && sig[i + 1]?.text === '(') {
+      convertDepths.push(parenDepth + 1);
+      continue;
+    }
+    if (
+      x.kind === 'ident' &&
+      x.text === 'json_value' &&
+      sig[i - 1]?.text !== '.' &&
+      sig[i + 1]?.text === '('
+    ) {
+      jsonValueDepths.push(parenDepth + 1);
+      continue;
+    }
+    if (
+      jsonValueDepths.at(-1) === parenDepth &&
+      x.kind === 'ident' &&
+      x.text === 'returning' &&
+      sig[i - 1]?.text !== '.' &&
+      sig[i - 1]?.text !== '(' &&
+      sig[i - 1]?.text !== ','
+    ) {
+      // 跳过 JSON_VALUE(..., path RETURNING <type> [CHARSET <cs> | CHARACTER SET <cs>])，遇到 ) 或 DEFAULT/NULL/ERROR/ON 时停止
+      let depth = 0;
+      while (i + 1 < sig.length) {
+        const nxt = sig[i + 1]!;
+        if (nxt.text === '(') {
+          depth++;
+          i++;
+          continue;
+        }
+        if (nxt.text === ')') {
+          if (depth === 0) break;
+          depth--;
+          i++;
+          continue;
+        }
+        if (
+          depth === 0 &&
+          (nxt.text === ',' ||
+            (nxt.kind === 'ident' &&
+              (nxt.text === 'default' || nxt.text === 'null' || nxt.text === 'error' || nxt.text === 'on')))
+        ) {
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (
+      jsonValueDepths.at(-1) === parenDepth &&
+      x.kind === 'ident' &&
+      x.text === 'error' &&
+      sig[i - 1]?.text !== '.' &&
+      ((sig[i - 1]?.kind === 'ident' && sig[i - 1]!.text === 'on') ||
+        (sig[i + 1]?.kind === 'ident' && sig[i + 1]!.text === 'on'))
+    ) {
+      continue;
+    }
+    if (convertDepths.at(-1) === parenDepth && x.kind === 'other' && x.text === ',') {
+      let depth = 0;
+      while (i + 1 < sig.length) {
+        const nxt = sig[i + 1]!;
+        if (nxt.text === '(') depth++;
+        else if (nxt.text === ')') {
+          if (depth === 0) break;
+          depth--;
+        }
+        i++;
+      }
       continue;
     }
     if (x.kind === 'other') continue;
-    // 跳过字符集前缀 introducer，例如 `_utf8mb4'abc'`、`x'01'`、`b'10'`
+    const prev = sig[i - 1];
+    const next = sig[i + 1]?.text;
+    // 跳过字符集前缀 introducer 与日期时间类型字面量，例如 `_utf8mb4'abc'`、`x'01'`、`b'10'`、`DATE '2020-01-01'`、`DATE\'2020-01-01\'`
     if (
       x.kind === 'ident' &&
-      (x.text.startsWith('_') || x.text === 'x' || x.text === 'b' || x.text === 'n') &&
+      prev?.text !== '.' &&
+      (x.text.startsWith('_') ||
+        x.text === 'x' ||
+        x.text === 'b' ||
+        x.text === 'n' ||
+        x.text === 'date' ||
+        x.text === 'time' ||
+        x.text === 'timestamp') &&
       isStringLiteralToken(sig[i + 1])
     ) {
       continue;
     }
-    const next = sig[i + 1]?.text;
+    if (x.kind === 'ident' && prev?.text !== '.' && next !== '(' && next !== '.') {
+      if (x.text === 'case') {
+        caseDepths.push(parenDepth);
+        continue;
+      }
+      if (x.text === 'end' && caseDepths.at(-1) === parenDepth && isMysqlExprEnd(prev, sig[i - 2])) {
+        caseDepths.pop();
+        continue;
+      }
+    }
+    if (
+      x.kind === 'ident' &&
+      x.text === 'unknown' &&
+      ((prev?.kind === 'ident' && prev.text === 'is') ||
+        (prev?.kind === 'ident' &&
+          prev.text === 'not' &&
+          sig[i - 2]?.kind === 'ident' &&
+          sig[i - 2]!.text === 'is'))
+    ) {
+      continue;
+    }
+    if (
+      x.kind === 'ident' &&
+      x.text === 'member' &&
+      sig[i + 1]?.kind === 'ident' &&
+      sig[i + 1]!.text === 'of' &&
+      sig[i + 2]?.text === '('
+    ) {
+      continue;
+    }
+    if (x.kind === 'ident' && MYSQL_EXPR_RESERVED_KEYWORDS.has(x.text)) continue;
     if (next === '(' || next === '.') continue;
     out.push(x);
   }

@@ -79,22 +79,456 @@ export const tokenize = (s: string): Token[] => {
   return out;
 };
 
+/** PG 中不能作为未加引号列名的严格保留关键字（pg_get_keywords() catcode IN ('R', 'T')） */
+export const PG_EXPR_RESERVED_KEYWORDS: ReadonlySet<string> = new Set(
+  (
+    'all analyse analyze and any array as asc asymmetric both case cast check collate column constraint create current_catalog current_date current_role current_schema current_time current_timestamp current_user default deferrable desc distinct do else end except false fetch for foreign from grant group having in initially intersect into lateral leading limit localtime localtimestamp not null offset on only or order placing primary references returning select session_user some symmetric system_user table then to trailing true union unique user using variadic when where window with ' +
+    'authorization binary collation concurrently cross freeze full ilike inner is isnull join left like natural notnull outer overlaps right similar tablesample verbose'
+  ).split(' '),
+);
+
+const PG_JSON_ITEM_TYPES: ReadonlySet<string> = new Set(['value', 'array', 'object', 'scalar']);
+const PG_UNICODE_NORMAL_FORMS: ReadonlySet<string> = new Set(['nfc', 'nfd', 'nfkc', 'nfkd']);
+
+const isAfterIsOrIsNot = (sig: readonly Token[], i: number): boolean => {
+  const p1 = sig[i - 1];
+  if (p1?.kind === 'ident' && p1.text === 'is' && !isPunct(sig[i - 2], '.')) return true;
+  const p2 = sig[i - 2];
+  return (
+    p1?.kind === 'ident' &&
+    p1.text === 'not' &&
+    p2?.kind === 'ident' &&
+    p2.text === 'is' &&
+    !isPunct(sig[i - 3], '.')
+  );
+};
+
+const INTERVAL_FIELDS: ReadonlySet<string> = new Set(['year', 'month', 'day', 'hour', 'minute', 'second']);
+
+const isPgExprEnd = (t: Token | undefined): boolean => {
+  if (!t) return false;
+  if (t.kind === 'qident') return true;
+  if (t.kind === 'ident') {
+    return (
+      !PG_EXPR_RESERVED_KEYWORDS.has(t.text) ||
+      t.text === 'true' ||
+      t.text === 'false' ||
+      t.text === 'null' ||
+      t.text === 'end' ||
+      t.text === 'current_date' ||
+      t.text === 'current_time' ||
+      t.text === 'current_timestamp' ||
+      t.text === 'localtime' ||
+      t.text === 'localtimestamp' ||
+      t.text === 'user' ||
+      t.text === 'current_user' ||
+      t.text === 'session_user' ||
+      t.text === 'current_role' ||
+      t.text === 'current_catalog' ||
+      t.text === 'current_schema'
+    );
+  }
+  return (
+    t.text === ')' ||
+    t.text === ']' ||
+    t.text.startsWith("'") ||
+    t.text.startsWith("E'") ||
+    t.text.startsWith("e'") ||
+    t.text.startsWith('$') ||
+    /^[0-9]$/.test(t.text)
+  );
+};
+
+const skipBalancedPair = (sig: readonly Token[], openIdx: number, open: string, close: string): number => {
+  if (!isPunct(sig[openIdx], open)) return openIdx;
+  let depth = 0;
+  for (let j = openIdx; j < sig.length; j++) {
+    if (isPunct(sig[j], open)) depth++;
+    else if (isPunct(sig[j], close)) {
+      depth--;
+      if (depth === 0) return j;
+    }
+  }
+  return sig.length - 1;
+};
+
+/** 跳过从 start 开始的 PG 类型名（含限定名、SQL 标准多词类型、类型修饰符与数组后缀），返回末尾 token 下标；未匹配返回 start - 1 */
+const skipPgTypeName = (sig: readonly Token[], start: number): number => {
+  const first = sig[start];
+  if (!isIdent(first)) return start - 1;
+  let j = start;
+  if (isPunct(sig[j + 1], '.') && isIdent(sig[j + 2])) {
+    j += 2;
+    while (isPunct(sig[j + 1], '.') && isIdent(sig[j + 2])) j += 2;
+    if (isPunct(sig[j + 1], '(')) j = skipBalancedPair(sig, j + 1, '(', ')');
+  } else if (first.kind === 'ident') {
+    const w0 = first.text;
+    const w1 = sig[j + 1]?.kind === 'ident' ? sig[j + 1]!.text : '';
+    if (w0 === 'double' && w1 === 'precision') {
+      j += 1;
+    } else if (w0 === 'national' && (w1 === 'character' || w1 === 'char')) {
+      j += 1;
+      if (sig[j + 1]?.kind === 'ident' && sig[j + 1]!.text === 'varying') j += 1;
+    } else if ((w0 === 'character' || w0 === 'char' || w0 === 'nchar' || w0 === 'bit') && w1 === 'varying') {
+      j += 1;
+    } else if (w0 === 'time' || w0 === 'timestamp') {
+      if (isPunct(sig[j + 1], '(')) j = skipBalancedPair(sig, j + 1, '(', ')');
+      if (
+        sig[j + 1]?.kind === 'ident' &&
+        (sig[j + 1]!.text === 'with' || sig[j + 1]!.text === 'without') &&
+        sig[j + 2]?.kind === 'ident' &&
+        sig[j + 2]!.text === 'time' &&
+        sig[j + 3]?.kind === 'ident' &&
+        sig[j + 3]!.text === 'zone'
+      ) {
+        j += 3;
+      }
+    } else if (w0 === 'interval') {
+      if (sig[j + 1]?.kind === 'ident' && INTERVAL_FIELDS.has(sig[j + 1]!.text)) {
+        j += 1;
+        if (
+          sig[j + 1]?.kind === 'ident' &&
+          sig[j + 1]!.text === 'to' &&
+          sig[j + 2]?.kind === 'ident' &&
+          INTERVAL_FIELDS.has(sig[j + 2]!.text)
+        ) {
+          j += 2;
+        }
+      }
+    }
+    if (isPunct(sig[j + 1], '(')) j = skipBalancedPair(sig, j + 1, '(', ')');
+  } else if (isPunct(sig[j + 1], '(')) {
+    j = skipBalancedPair(sig, j + 1, '(', ')');
+  }
+
+  for (;;) {
+    if (isPunct(sig[j + 1], '[')) {
+      j = skipBalancedPair(sig, j + 1, '[', ']');
+      continue;
+    }
+    if (sig[j + 1]?.kind === 'ident' && sig[j + 1]!.text === 'array') {
+      j += 1;
+      if (isPunct(sig[j + 1], '[')) j = skipBalancedPair(sig, j + 1, '[', ']');
+      continue;
+    }
+    break;
+  }
+  return j;
+};
+
+const PG_SQL_JSON_FNS: ReadonlySet<string> = new Set([
+  'json_value',
+  'json_query',
+  'json_exists',
+  'json_serialize',
+  'json_object',
+  'json_array',
+  'json',
+]);
+
 /**
- * 表达式里作为列引用出现的名字。跳过：注释、函数名（后面跟括号）、类型名（`::` 之后的整个限定名，如 `::public."user"`）、
- * 限定名中前面的部分（`t.col` 的 `t`）。
+ * 表达式里作为列引用出现的名字。跳过：注释、未加引号的严格保留关键字、函数名（后面跟括号）、
+ * 限定名中前面的部分（`t.col` 的 `t`）、`COLLATE` 排序规则名、`EXTRACT(<field> FROM ...)`、
+ * `AT TIME ZONE` / `AT LOCAL`、类型字面量（如 `INTERVAL '1 day'`）以及类型转换
+ * （`::` 后的多词/限定/数组类型名与 `CAST(... AS <type>)`、`RETURNING <type>`）。
  */
 export const columnRefs = (expr: string): Token[] => {
   const sig = tokenize(expr).filter((x) => !isTrivia(x));
   const out: Token[] = [];
+  const castDepths: number[] = [];
+  const jsonFnStack: { depth: number; fn: string; seenPassing: boolean; seenValue: boolean }[] = [];
+  const skipIndices = new Set<number>();
+  let parenDepth = 0;
+
   for (let i = 0; i < sig.length; i++) {
+    if (skipIndices.has(i)) continue;
     const x = sig[i]!;
-    if (isPunct(x, ':') && isPunct(sig[i + 1], ':') && x.end === sig[i + 1]!.start) {
-      // 跳过类型名：ident ( . ident )*
-      i += 2;
-      while (isPunct(sig[i + 1], '.') && isIdent(sig[i + 2])) i += 2;
+    if (isPunct(x, '(')) {
+      parenDepth++;
       continue;
     }
+    if (isPunct(x, ')')) {
+      if (castDepths.at(-1) === parenDepth) castDepths.pop();
+      if (jsonFnStack.at(-1)?.depth === parenDepth) jsonFnStack.pop();
+      parenDepth = Math.max(0, parenDepth - 1);
+      continue;
+    }
+    if (isPunct(x, ':') && isPunct(sig[i + 1], ':') && x.end === sig[i + 1]!.start) {
+      const endIdx = skipPgTypeName(sig, i + 2);
+      i = endIdx >= i + 2 ? endIdx : i + 1;
+      continue;
+    }
+    const curJsonEntry = jsonFnStack.at(-1)?.depth === parenDepth ? jsonFnStack.at(-1)! : null;
+    if (curJsonEntry && curJsonEntry.fn === 'json_object') {
+      if (isPunct(x, ',')) {
+        curJsonEntry.seenValue = false;
+        continue;
+      }
+      if (isPunct(x, ':')) {
+        curJsonEntry.seenValue = true;
+        continue;
+      }
+    }
+    if (
+      x.kind === 'ident' &&
+      PG_SQL_JSON_FNS.has(x.text) &&
+      !isPunct(sig[i - 1], '.') &&
+      isPunct(sig[i + 1], '(')
+    ) {
+      jsonFnStack.push({ depth: parenDepth + 1, fn: x.text, seenPassing: false, seenValue: false });
+      continue;
+    }
+    if (x.kind === 'ident' && x.text === 'returning' && !isPunct(sig[i - 1], '.')) {
+      const endIdx = skipPgTypeName(sig, i + 1);
+      if (endIdx >= i + 1) i = endIdx;
+      continue;
+    }
+    if (curJsonEntry && x.kind === 'ident' && !isPunct(sig[i - 1], '.')) {
+      // PASSING <expr> AS <varname>（仅存在于 json_value / json_query / json_exists，且每个调用只出现一次）
+      if (
+        x.text === 'passing' &&
+        !curJsonEntry.seenPassing &&
+        (curJsonEntry.fn === 'json_value' ||
+          curJsonEntry.fn === 'json_query' ||
+          curJsonEntry.fn === 'json_exists') &&
+        !isPunct(sig[i - 1], '(') &&
+        !isPunct(sig[i - 1], ',') &&
+        !isPunct(sig[i - 1], ':')
+      ) {
+        curJsonEntry.seenPassing = true;
+        continue;
+      }
+      if (x.text === 'as' && isIdent(sig[i + 1])) {
+        i++;
+        continue;
+      }
+      // WITH|WITHOUT [CONDITIONAL|UNCONDITIONAL] [ARRAY] WRAPPER / WITH|WITHOUT UNIQUE [KEYS]
+      if (x.text === 'with' || x.text === 'without') {
+        let j = i + 1;
+        if (
+          sig[j]?.kind === 'ident' &&
+          (sig[j]!.text === 'conditional' || sig[j]!.text === 'unconditional')
+        ) {
+          j++;
+        }
+        if (sig[j]?.kind === 'ident' && sig[j]!.text === 'array') j++;
+        if (sig[j]?.kind === 'ident' && sig[j]!.text === 'wrapper') {
+          i = j;
+          continue;
+        }
+        if (sig[i + 1]?.kind === 'ident' && sig[i + 1]!.text === 'unique') {
+          i += sig[i + 2]?.kind === 'ident' && sig[i + 2]!.text === 'keys' ? 2 : 1;
+          continue;
+        }
+      }
+      // KEEP|OMIT QUOTES [ON SCALAR STRING]
+      if (
+        (x.text === 'keep' || x.text === 'omit') &&
+        sig[i + 1]?.kind === 'ident' &&
+        sig[i + 1]!.text === 'quotes'
+      ) {
+        i += 1;
+        if (
+          sig[i + 1]?.kind === 'ident' &&
+          sig[i + 1]!.text === 'on' &&
+          sig[i + 2]?.kind === 'ident' &&
+          sig[i + 2]!.text === 'scalar' &&
+          sig[i + 3]?.kind === 'ident' &&
+          sig[i + 3]!.text === 'string'
+        ) {
+          i += 3;
+        }
+        continue;
+      }
+      // FORMAT JSON [ENCODING <enc>]
+      if (x.text === 'format' && sig[i + 1]?.kind === 'ident' && sig[i + 1]!.text === 'json') {
+        i += 1;
+        if (sig[i + 1]?.kind === 'ident' && sig[i + 1]!.text === 'encoding' && isIdent(sig[i + 2])) {
+          i += 2;
+        }
+        continue;
+      }
+      // EMPTY [ARRAY|OBJECT] ON ...
+      if (x.text === 'empty') {
+        if (
+          sig[i + 1]?.kind === 'ident' &&
+          (sig[i + 1]!.text === 'array' || sig[i + 1]!.text === 'object') &&
+          sig[i + 2]?.kind === 'ident' &&
+          sig[i + 2]!.text === 'on'
+        ) {
+          i += 1;
+          continue;
+        }
+        if (
+          (sig[i - 1]?.kind === 'ident' && sig[i - 1]!.text === 'on') ||
+          (sig[i + 1]?.kind === 'ident' && sig[i + 1]!.text === 'on')
+        ) {
+          continue;
+        }
+      }
+      // ABSENT ON NULL / ERROR ON ... / ON ERROR / UNKNOWN ON ERROR
+      if (
+        (x.text === 'absent' && sig[i + 1]?.kind === 'ident' && sig[i + 1]!.text === 'on') ||
+        (x.text === 'unknown' && sig[i + 1]?.kind === 'ident' && sig[i + 1]!.text === 'on') ||
+        (x.text === 'error' &&
+          ((sig[i - 1]?.kind === 'ident' && sig[i - 1]!.text === 'on') ||
+            (sig[i + 1]?.kind === 'ident' && sig[i + 1]!.text === 'on')))
+      ) {
+        continue;
+      }
+      // JSON_OBJECT(<k> VALUE <v>)：每个键值对只跳过一次 VALUE 分隔关键字，值部分的同名列 value 保留
+      if (
+        curJsonEntry.fn === 'json_object' &&
+        x.text === 'value' &&
+        !curJsonEntry.seenValue &&
+        !isPunct(sig[i - 1], '(') &&
+        !isPunct(sig[i - 1], ',') &&
+        !isPunct(sig[i - 1], ':')
+      ) {
+        const nxt = sig[i + 1];
+        const nxt2 = sig[i + 2];
+        if (
+          nxt &&
+          !isPunct(nxt, ',') &&
+          !isPunct(nxt, ')') &&
+          !(nxt.kind === 'ident' && nxt.text === 'returning') &&
+          !(
+            nxt.kind === 'ident' &&
+            (nxt.text === 'absent' || nxt.text === 'null') &&
+            nxt2?.kind === 'ident' &&
+            nxt2.text === 'on'
+          ) &&
+          !(
+            nxt.kind === 'ident' &&
+            (nxt.text === 'with' || nxt.text === 'without') &&
+            nxt2?.kind === 'ident' &&
+            nxt2.text === 'unique'
+          )
+        ) {
+          curJsonEntry.seenValue = true;
+          continue;
+        }
+      }
+    }
+    if (x.kind === 'ident' && x.text === 'cast' && !isPunct(sig[i - 1], '.') && isPunct(sig[i + 1], '(')) {
+      castDepths.push(parenDepth + 1);
+      continue;
+    }
+    if (castDepths.at(-1) === parenDepth && x.kind === 'ident' && x.text === 'as') {
+      let depth = 0;
+      while (i + 1 < sig.length) {
+        const nxt = sig[i + 1]!;
+        if (isPunct(nxt, '(')) depth++;
+        else if (isPunct(nxt, ')')) {
+          if (depth === 0) break;
+          depth--;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (x.kind === 'ident' && x.text === 'collate' && !isPunct(sig[i - 1], '.')) {
+      if (isIdent(sig[i + 1])) {
+        i += 1;
+        if (isPunct(sig[i + 1], '.') && isIdent(sig[i + 2])) i += 2;
+      }
+      continue;
+    }
+    if (
+      x.kind === 'ident' &&
+      x.text === 'extract' &&
+      !isPunct(sig[i - 1], '.') &&
+      isPunct(sig[i + 1], '(') &&
+      sig[i + 2]?.kind === 'ident' &&
+      sig[i + 3]?.kind === 'ident' &&
+      sig[i + 3]!.text === 'from'
+    ) {
+      skipIndices.add(i + 2);
+      continue;
+    }
+    if (x.kind === 'ident' && x.text === 'at' && !isPunct(sig[i - 1], '.')) {
+      if (
+        sig[i + 1]?.kind === 'ident' &&
+        sig[i + 1]!.text === 'time' &&
+        sig[i + 2]?.kind === 'ident' &&
+        sig[i + 2]!.text === 'zone'
+      ) {
+        i += 2;
+        continue;
+      }
+      if (sig[i + 1]?.kind === 'ident' && sig[i + 1]!.text === 'local' && isPgExprEnd(sig[i - 1])) {
+        i += 1;
+        continue;
+      }
+    }
     if (x.kind === 'other') continue;
+    if (x.kind === 'ident' && PG_EXPR_RESERVED_KEYWORDS.has(x.text)) continue;
+    if (
+      x.kind === 'ident' &&
+      x.text === 'between' &&
+      !isPunct(sig[i - 1], '.') &&
+      (isPgExprEnd(sig[i - 1]) || (sig[i - 1]?.kind === 'ident' && sig[i - 1]!.text === 'not'))
+    ) {
+      continue;
+    }
+    if (x.kind === 'ident' && x.text === 'unknown' && isAfterIsOrIsNot(sig, i)) {
+      continue;
+    }
+    // PG 谓词：IS [NOT] JSON [VALUE|ARRAY|OBJECT|SCALAR] [WITH|WITHOUT UNIQUE [KEYS]]
+    if (x.kind === 'ident' && x.text === 'json' && isAfterIsOrIsNot(sig, i)) {
+      if (sig[i + 1]?.kind === 'ident' && PG_JSON_ITEM_TYPES.has(sig[i + 1]!.text)) i++;
+      if (
+        sig[i + 1]?.kind === 'ident' &&
+        (sig[i + 1]!.text === 'with' || sig[i + 1]!.text === 'without') &&
+        sig[i + 2]?.kind === 'ident' &&
+        sig[i + 2]!.text === 'unique'
+      ) {
+        i += 2;
+        if (sig[i + 1]?.kind === 'ident' && sig[i + 1]!.text === 'keys') i++;
+      }
+      continue;
+    }
+    // PG 谓词：IS [NOT] DOCUMENT
+    if (x.kind === 'ident' && x.text === 'document' && isAfterIsOrIsNot(sig, i)) {
+      continue;
+    }
+    // PG 谓词：IS [NOT] [NFC|NFD|NFKC|NFKD] NORMALIZED
+    if (x.kind === 'ident' && x.text === 'normalized' && isAfterIsOrIsNot(sig, i)) {
+      continue;
+    }
+    if (
+      x.kind === 'ident' &&
+      PG_UNICODE_NORMAL_FORMS.has(x.text) &&
+      isAfterIsOrIsNot(sig, i) &&
+      sig[i + 1]?.kind === 'ident' &&
+      sig[i + 1]!.text === 'normalized'
+    ) {
+      i += 1;
+      continue;
+    }
+    // PG 类型字面量：`<type> '...'`（如 `DATE '2020-01-01'`、`TIMESTAMP WITH TIME ZONE '...'`、`INTERVAL '1' DAY`）
+    if (x.kind === 'ident' && !isPunct(sig[i - 1], '.') && !isPunct(sig[i + 1], '(')) {
+      const endIdx = skipPgTypeName(sig, i);
+      const after = sig[endIdx + 1];
+      if (endIdx >= i && after?.kind === 'other' && after.text.startsWith("'")) {
+        i = endIdx + 1;
+        if (x.text === 'interval') {
+          if (sig[i + 1]?.kind === 'ident' && INTERVAL_FIELDS.has(sig[i + 1]!.text)) {
+            i += 1;
+            if (
+              sig[i + 1]?.kind === 'ident' &&
+              sig[i + 1]!.text === 'to' &&
+              sig[i + 2]?.kind === 'ident' &&
+              INTERVAL_FIELDS.has(sig[i + 2]!.text)
+            ) {
+              i += 2;
+            }
+          }
+          if (isPunct(sig[i + 1], '(')) i = skipBalancedPair(sig, i + 1, '(', ')');
+        }
+        continue;
+      }
+    }
     if (isPunct(sig[i + 1], '(') || isPunct(sig[i + 1], '.')) continue;
     out.push(x);
   }
@@ -392,7 +826,6 @@ export const splitRoutineName = (name: string): [string, string] | null => {
   return null;
 };
 
-const INTERVAL_FIELDS = new Set(['year', 'month', 'day', 'hour', 'minute', 'second']);
 const ROUTINE_ARG_MODES = new Set(['in', 'out', 'inout', 'variadic']);
 
 const startsMultiWordPgType = (ts: readonly Token[]): boolean => {

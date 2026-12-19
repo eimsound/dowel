@@ -1,6 +1,6 @@
 // 属性面板（DESIGN.md：属性面板）：编辑选中的表、枚举、序列；不透明对象只读显示 DDL。
 // 输入框是“草稿”：获得焦点时记下所依据对象的版本，保存时一并提交——期间别人改过这些对象，保存会被拒绝（04-ir-design.md 2.3）。
-import type { CanvasSection, PublishedTables, VersionInfo, VersionModel } from '@dowel/api';
+import type { CanvasSection, PublishedTables } from '@dowel/api';
 import {
   all,
   buildModelIndex,
@@ -72,6 +72,12 @@ import { useTranslation } from 'react-i18next';
 
 import { api } from '../api.ts';
 import { dialectUiSpec } from '../dialects.ts';
+import {
+  canClearGeneratedColumn,
+  canEnableGeneratedColumn,
+  canUseVirtualGenerated,
+  generatedStoredLabelKey,
+} from '../generated-column.ts';
 import { showRowInferredDescription } from '../nullability.ts';
 import {
   columnSerial,
@@ -80,9 +86,9 @@ import {
   unwrapSerialLabel,
 } from '../pg-serial.ts';
 import { useProject } from '../project.tsx';
+import { publishedPartitionKeyChange, usePublishedHeadModel } from '../published-head.ts';
 import { resolveTopLevelTableId } from '../sections.ts';
 import {
-  activePublishedHeadVersionId,
   eligibleSequenceOwnerColumns,
   formatSequenceGuardIssue,
   formatSequenceOptionError,
@@ -712,6 +718,210 @@ const parseFillFactorInput = (raw: string): number | null | 'invalid' => {
   return n;
 };
 
+export const ColumnGeneratedEditor = ({
+  ws,
+  model,
+  column: c,
+  tableIds,
+  isPk,
+  targetPgMajor,
+  readOnly,
+  drafting,
+  draftExpr,
+  draftStored,
+  draftErr,
+  onChangeDraftExpr,
+  onChangeDraftStored,
+  onCancelDraft,
+  onCommitDraft,
+}: {
+  ws: Workspace;
+  model: Model;
+  column: Column;
+  tableIds: string[];
+  isPk: boolean;
+  targetPgMajor: number | null;
+  readOnly: boolean;
+  drafting: boolean;
+  draftExpr: string;
+  draftStored: boolean;
+  draftErr: string | null;
+  onChangeDraftExpr: (next: string) => void;
+  onChangeDraftStored: (stored: boolean) => void;
+  onCancelDraft: () => void;
+  onCommitDraft: () => void;
+}) => {
+  const { t } = useTranslation();
+  const errId = useId();
+  const storedLabel = t(generatedStoredLabelKey(model.dialect));
+  const virtualGen = canUseVirtualGenerated(model, c, isPk, targetPgMajor);
+  const clearGen = canClearGeneratedColumn(model, c, isPk);
+  const pgBlocksVirtualGenerated = model.dialect === 'pg' && targetPgMajor !== null && targetPgMajor < 18;
+  const pgTargetParams = targetPgMajor !== null ? { target: targetPgMajor } : undefined;
+  const virtualTitle = virtualGen.reasonKey
+    ? pgTargetParams
+      ? t(virtualGen.reasonKey, pgTargetParams)
+      : t(virtualGen.reasonKey)
+    : undefined;
+
+  if (c.generated !== null) {
+    const gen = c.generated;
+    return (
+      <div className="space-y-2 rounded-sm border border-border bg-surface px-2 py-2">
+        <div className="flex items-center justify-between gap-1.5">
+          <label
+            className="check m-0 text-xs font-medium text-text-2"
+            title={clearGen.reasonKey ? t(clearGen.reasonKey) : undefined}
+          >
+            <input
+              type="checkbox"
+              name={`generatedToggle_${c.id}`}
+              checked
+              disabled={readOnly || !clearGen.allowed}
+              onChange={(e) => {
+                if (!e.target.checked) {
+                  ws.act('setGenerated', { id: c.id, generated: null });
+                }
+              }}
+            />
+            {t('insp.generated')}
+          </label>
+          <div className="seg" aria-label={t('insp.generatedStorage')}>
+            <button
+              type="button"
+              className="h-[22px] px-1.5 font-mono text-[11px]"
+              aria-pressed={gen.stored}
+              disabled={readOnly}
+              onClick={() => {
+                if (!gen.stored) {
+                  ws.act('setGenerated', {
+                    id: c.id,
+                    generated: { expr: gen.expr, stored: true },
+                  });
+                }
+              }}
+            >
+              {storedLabel}
+            </button>
+            <button
+              type="button"
+              className="h-[22px] px-1.5 font-mono text-[11px]"
+              aria-pressed={!gen.stored}
+              disabled={readOnly || (gen.stored && !virtualGen.allowed)}
+              title={gen.stored ? virtualTitle : undefined}
+              onClick={() => {
+                if (gen.stored && virtualGen.allowed) {
+                  ws.act('setGenerated', {
+                    id: c.id,
+                    generated: { expr: gen.expr, stored: false },
+                  });
+                }
+              }}
+            >
+              {t('insp.generatedVirtual')}
+            </button>
+          </div>
+        </div>
+        <Field
+          ws={ws}
+          name={`generatedExpr_${c.id}`}
+          label={`${t('insp.generatedExpr')} ${c.name}`}
+          placeholder={t('insp.generatedExprPlaceholder')}
+          value={gen.expr}
+          basisIds={[c.id, ...tableIds]}
+          mono
+          disabled={readOnly}
+          validate={(trimmed) => (trimmed ? null : t('insp.generatedExprRequired'))}
+          onCommit={(v, b) => {
+            const trimmed = v.trim();
+            if (!trimmed || trimmed === gen.expr) return;
+            ws.act('setGenerated', { id: c.id, generated: { expr: trimmed, stored: gen.stored } }, b);
+          }}
+        />
+        {pgBlocksVirtualGenerated && !gen.stored && (
+          <p className="hint m-0 text-warn">
+            {t('insp.generatedVirtualRequiresPg18', { target: targetPgMajor })}
+          </p>
+        )}
+      </div>
+    );
+  }
+
+  if (!readOnly && drafting) {
+    return (
+      <div className="space-y-2 rounded-sm border border-border bg-surface px-2 py-2">
+        <div className="flex items-center justify-between gap-1.5">
+          <label className="check m-0 text-xs font-medium text-text-2">
+            <input type="checkbox" name={`generatedToggle_${c.id}`} checked onChange={onCancelDraft} />
+            {t('insp.generated')}
+          </label>
+          <div className="seg" aria-label={t('insp.generatedStorage')}>
+            <button
+              type="button"
+              className="h-[22px] px-1.5 font-mono text-[11px]"
+              aria-pressed={draftStored || !virtualGen.allowed}
+              onClick={() => onChangeDraftStored(true)}
+            >
+              {storedLabel}
+            </button>
+            <button
+              type="button"
+              className="h-[22px] px-1.5 font-mono text-[11px]"
+              aria-pressed={!draftStored && virtualGen.allowed}
+              disabled={!virtualGen.allowed}
+              title={virtualTitle}
+              onClick={() => {
+                if (virtualGen.allowed) onChangeDraftStored(false);
+              }}
+            >
+              {t('insp.generatedVirtual')}
+            </button>
+          </div>
+        </div>
+        <input
+          name={`generatedExpr_${c.id}`}
+          aria-label={`${t('insp.generatedExpr')} ${c.name}`}
+          aria-invalid={draftErr ? true : undefined}
+          aria-describedby={draftErr ? errId : undefined}
+          className="input font-mono"
+          autoCapitalize="none"
+          autoCorrect="off"
+          spellCheck={false}
+          autoFocus
+          placeholder={t('insp.generatedExprPlaceholder')}
+          value={draftExpr}
+          onChange={(e) => onChangeDraftExpr(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              onCommitDraft();
+            } else if (e.key === 'Escape') {
+              e.preventDefault();
+              onCancelDraft();
+            }
+          }}
+        />
+        {draftErr && (
+          <p id={errId} className="hint error m-0">
+            {draftErr}
+          </p>
+        )}
+        <div className="flex justify-end gap-1.5">
+          <button type="button" className="btn ghost sm" onClick={onCancelDraft}>
+            {t('dlg.cancel')}
+          </button>
+          <button type="button" className="btn primary sm" onClick={onCommitDraft}>
+            {t('insp.generatedApply')}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return null;
+};
+
 const TableInspector = ({
   table,
   ws,
@@ -735,11 +945,7 @@ const TableInspector = ({
   const idx = useMemo(() => modelIndex ?? buildModelIndex(model), [model, modelIndex]);
   // 尝试开启 STRICT 但有不兼容列时，在表选项下就地提示（列改好、切换表或已开启后自动消失）
   const [strictBlockedTable, setStrictBlockedTable] = useState<string | null>(null);
-  const versions = useQuery({
-    queryKey: ['versions', pid],
-    queryFn: () => api<VersionInfo[]>('GET', `/api/projects/${pid}/versions`),
-    refetchOnMount: false,
-  });
+  const { versions, publishedHeadModel } = usePublishedHeadModel(pid, dialectSpec.capabilities.partitioning);
   const versionCount = versions.data?.length ?? 0;
   const latestId = versions.data?.find((v) => v.latest)?.id;
   const publishedTables = useQuery({
@@ -759,10 +965,16 @@ const TableInspector = ({
     (versionCount > 0 &&
       (publishedTables.isPending || publishedTables.isFetching || publishedTables.isError));
   const isPublished = !publishedUnknown && versionCount > 0 && !!publishedTables.data?.has(table.id);
+  const partitionKeyGuard = dialectSpec.capabilities.partitioning
+    ? publishedPartitionKeyChange(publishedHeadModel, model, table)
+    : null;
   const pgBlocksPartitionIdentity =
     model.dialect === 'pg' && project.targetPgMajor !== null && project.targetPgMajor < 17;
 
   const isChild = table.partitionOf !== null;
+  const showPartitionSection =
+    dialectSpec.capabilities.partitioning &&
+    (!isChild || table.partitionBy !== null || partitionKeyGuard !== null);
   const cols = isChild
     ? withModelIndex(model, () => effectiveColumnsOf(model, table.id), idx)
     : idx.columnsOf(table.id);
@@ -823,6 +1035,11 @@ const TableInspector = ({
 
   const [openCol, setOpenCol] = useState<string | null>(null);
   const [focusNew, setFocusNew] = useState<string | null>(null);
+  const [genDraftCol, setGenDraftCol] = useState<string | null>(null);
+  const [genDraftExpr, setGenDraftExpr] = useState('');
+  const [genDraftStored, setGenDraftStored] = useState(true);
+  const [genDraftErr, setGenDraftErr] = useState<string | null>(null);
+  const genDraftBasisRef = useRef<Versions | null>(null);
   const [adding, setAdding] = useState<'check' | 'unique' | 'fk' | 'index' | null>(null);
   const [picked, setPicked] = useState<string[]>([]);
   const [indexUnique, setIndexUnique] = useState(false);
@@ -1362,6 +1579,8 @@ const TableInspector = ({
                   onClick={() => {
                     setOpenCol(open ? null : c.id);
                     setSerialHintCol(null);
+                    setGenDraftCol(null);
+                    setGenDraftErr(null);
                   }}
                   className={cx(
                     'flex h-[var(--row-h)] w-full items-center gap-1.5 pr-2 pl-1.5 text-left text-sm',
@@ -1537,23 +1756,47 @@ const TableInspector = ({
                         }}
                       />
                     </Labeled>
-                    {c.generated && (
-                      <div className="space-y-1 rounded-sm border border-border bg-surface px-2 py-1.5">
-                        <div className="flex items-center justify-between gap-1.5">
-                          <span className="label m-0">{t('insp.generated')}</span>
-                          <span className="badge font-mono">
-                            {model.dialect === 'mssql'
-                              ? c.generated.stored
-                                ? t('insp.generatedPersisted')
-                                : t('insp.generatedVirtual')
-                              : c.generated.stored
-                                ? t('insp.generatedStored')
-                                : t('insp.generatedVirtual')}
-                          </span>
-                        </div>
-                        <div className="truncate font-mono text-xs text-text-2">{c.generated.expr}</div>
-                      </div>
-                    )}
+                    <ColumnGeneratedEditor
+                      ws={ws}
+                      model={model}
+                      column={c}
+                      tableIds={tableIds}
+                      isPk={isPk}
+                      targetPgMajor={project.targetPgMajor}
+                      readOnly={locked}
+                      drafting={genDraftCol === c.id}
+                      draftExpr={genDraftExpr}
+                      draftStored={genDraftStored}
+                      draftErr={genDraftErr}
+                      onChangeDraftExpr={(next) => {
+                        setGenDraftExpr(next);
+                        if (genDraftErr) setGenDraftErr(null);
+                      }}
+                      onChangeDraftStored={setGenDraftStored}
+                      onCancelDraft={() => {
+                        setGenDraftCol(null);
+                        setGenDraftErr(null);
+                        genDraftBasisRef.current = null;
+                      }}
+                      onCommitDraft={() => {
+                        const trimmed = genDraftExpr.trim();
+                        if (!trimmed) {
+                          setGenDraftErr(t('insp.generatedExprRequired'));
+                          return;
+                        }
+                        const virtualGen = canUseVirtualGenerated(model, c, isPk, project.targetPgMajor);
+                        const stored = virtualGen.allowed ? genDraftStored : true;
+                        const basis = genDraftBasisRef.current ?? ws.client.basisOf([c.id, ...tableIds]);
+                        if (
+                          ws.act('setGenerated', { id: c.id, generated: { expr: trimmed, stored } }, basis)
+                        ) {
+                          setGenDraftCol(null);
+                          setGenDraftExpr('');
+                          setGenDraftErr(null);
+                          genDraftBasisRef.current = null;
+                        }
+                      }}
+                    />
                     {c.collation !== null && (
                       <div className="space-y-0.5 rounded-sm border border-border bg-surface px-2 py-1.5">
                         <div className="flex items-center justify-between gap-1.5">
@@ -1576,11 +1819,44 @@ const TableInspector = ({
                           <input
                             type="checkbox"
                             checked={isPk}
-                            disabled={model.dialect === 'mssql' && !isPk && !!c.ext?.mssql?.sparse}
+                            disabled={
+                              !isPk &&
+                              ((model.dialect === 'sqlite' && c.generated !== null) ||
+                                ((model.dialect === 'pg' || model.dialect === 'mysql') &&
+                                  c.generated !== null &&
+                                  !c.generated.stored) ||
+                                (model.dialect === 'mssql' &&
+                                  (!!c.ext?.mssql?.sparse || (c.generated !== null && !c.generated.stored))))
+                            }
                             onChange={(e) => setPk(c.id, e.target.checked)}
                           />
                           {t('insp.pk')}
                         </label>
+                        {c.generated === null &&
+                          genDraftCol !== c.id &&
+                          (() => {
+                            const enableGen = canEnableGeneratedColumn(model, c, isPartKey);
+                            return (
+                              <label title={enableGen.reasonKey ? t(enableGen.reasonKey) : undefined}>
+                                <input
+                                  type="checkbox"
+                                  name={`generatedToggle_${c.id}`}
+                                  checked={false}
+                                  disabled={!enableGen.allowed}
+                                  onChange={(e) => {
+                                    if (e.target.checked) {
+                                      genDraftBasisRef.current = ws.client.basisOf([c.id, ...tableIds]);
+                                      setGenDraftCol(c.id);
+                                      setGenDraftExpr('');
+                                      setGenDraftStored(true);
+                                      setGenDraftErr(null);
+                                    }
+                                  }}
+                                />
+                                {t('insp.generated')}
+                              </label>
+                            );
+                          })()}
                         {model.dialect === 'pg' && (isIntegerColumn(c) || c.identity !== null) && (
                           <label
                             title={
@@ -2422,7 +2698,7 @@ const TableInspector = ({
         )}
       </Section>
 
-      {dialectSpec.capabilities.partitioning && (!isChild || table.partitionBy !== null) && (
+      {showPartitionSection && (
         <Section
           title={t('part.section')}
           count={table.partitionBy ? children.length : undefined}
@@ -2437,11 +2713,18 @@ const TableInspector = ({
             )
           }
         >
+          {partitionKeyGuard !== null && (
+            <Banner kind="warn">
+              {t(
+                partitionKeyGuard === 'partitioning_toggled' ? 'part.guard.toggled' : 'part.guard.keyChanged',
+              )}
+            </Banner>
+          )}
           {!isChild && !table.partitionBy && !activeEditingStrategy && (
             <p className="hint">
               {publishedUnknown && !locked
                 ? t('part.publishedChecking')
-                : isPublished
+                : isPublished && partitionKeyGuard === null
                   ? t('part.publishedHint')
                   : t('part.notPartitioned')}
             </p>
@@ -2476,7 +2759,9 @@ const TableInspector = ({
               {!isChild && publishedUnknown && !locked && (
                 <p className="hint">{t('part.publishedChecking')}</p>
               )}
-              {!isChild && isPublished && <p className="hint">{t('part.publishedHint')}</p>}
+              {!isChild && isPublished && partitionKeyGuard === null && (
+                <p className="hint">{t('part.publishedHint')}</p>
+              )}
               {!isChild && pgBlocksPartitionIdentity && identityCols.length > 0 && (
                 <Banner kind="warn">
                   {t('part.identityRequiresPg17Banner', {
@@ -2542,7 +2827,13 @@ const TableInspector = ({
                       onClick={() =>
                         setDraftKeys((ks) => [
                           ...ks,
-                          { mode: 'column', column: cols[0]?.id ?? '', expr: '', collation: '', opclass: '' },
+                          {
+                            mode: 'column',
+                            column: cols[0]?.id ?? '',
+                            expr: '',
+                            collation: '',
+                            opclass: '',
+                          },
                         ])
                       }
                     >
@@ -3041,20 +3332,7 @@ const SequenceInspector = ({
   const ownedById = useId();
   const [rejectedType, setRejectedType] = useState<SequenceOptions['type'] | null>(null);
 
-  const versions = useQuery({
-    queryKey: ['versions', pid],
-    queryFn: () => api<VersionInfo[]>('GET', `/api/projects/${pid}/versions`),
-    refetchOnMount: false,
-  });
-  const activeHeadVersionId = activePublishedHeadVersionId(versions.data);
-  const publishedHead = useQuery({
-    queryKey: ['version-model', pid, activeHeadVersionId],
-    queryFn: () =>
-      api<VersionModel<Model>>('GET', `/api/projects/${pid}/versions/${activeHeadVersionId}/model`),
-    enabled: activeHeadVersionId !== null,
-    staleTime: Number.POSITIVE_INFINITY,
-  });
-  const publishedHeadModel = activeHeadVersionId !== null ? (publishedHead.data?.model ?? null) : null;
+  const { publishedHeadModel } = usePublishedHeadModel(pid);
 
   const placeholders = sequenceOptionPlaceholders(model.dialect, sequence.options);
   const typeErrObj = rejectedType

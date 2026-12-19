@@ -281,7 +281,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-node-pnpm
-      - run: pnpm vitest run packages/core/test/mysql.test.ts packages/executor/test/mysql-execute.test.ts apps/server/test/mysql-target.test.ts packages/verifier/test/mysql-random.test.ts
+      - run: pnpm vitest run packages/core/test/mysql.test.ts packages/executor/test/mysql-execute.test.ts apps/server/test/mysql-target.test.ts packages/verifier/test/mysql-random.test.ts packages/verifier/test/generated-columns-4dialects.test.ts
         env:
           MYSQL_VERSION: ${{ matrix.mysql }}
           DOWEL_TEST_PG: skip
@@ -302,7 +302,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-node-pnpm
-      - run: pnpm vitest run packages/core/test/mssql.test.ts packages/executor/test/mssql-execute.test.ts apps/server/test/mssql-target.test.ts packages/verifier/test/mssql-random.test.ts
+      - run: pnpm vitest run packages/core/test/mssql.test.ts packages/executor/test/mssql-execute.test.ts apps/server/test/mssql-target.test.ts packages/verifier/test/mssql-random.test.ts packages/verifier/test/generated-columns-4dialects.test.ts
         env:
           MSSQL_VERSION: ${{ matrix.mssql }}
           DOWEL_TEST_PG: skip

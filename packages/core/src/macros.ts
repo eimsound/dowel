@@ -470,7 +470,17 @@ export const defineTableArgs = z
   .strict();
 export type DefineTableArgs = z.infer<typeof defineTableArgs>;
 
-const ALTER_FIELDS = ['name', 'type', 'typeRef', 'notNull', 'default', 'identity', 'ext', 'comment'] as const;
+const ALTER_FIELDS = [
+  'name',
+  'type',
+  'typeRef',
+  'notNull',
+  'default',
+  'identity',
+  'generated',
+  'ext',
+  'comment',
+] as const;
 
 export const alterColumnArgs = z
   .object({
@@ -490,6 +500,14 @@ export const alterColumnArgs = z
     notNull: z.boolean().optional().describe(MSSQL_NOT_NULL_NOTE),
     default: macroDefault.nullable().optional(),
     identity: z.object({ always: z.boolean() }).strict().nullable().optional(),
+    generated: z
+      .object({ expr: z.string().min(1), stored: z.boolean() })
+      .strict()
+      .nullable()
+      .optional()
+      .describe(
+        'Generated / computed column definition (`{ expr, stored }`); null converts back to a regular column',
+      ),
     ext: columnExtArg
       .nullable()
       .optional()
@@ -948,6 +966,28 @@ const compileAlterColumn = (m0: Model, a: AlterColumnArgs, scope: RefScope, labe
   if (a.identity != null && m0.dialect !== 'pg') throw new MacroError('identity', identityHint(m0));
   if (a.identity != null && a.default != null) throw new MacroError('', 'identity 列不能有默认值');
   if (a.identity != null && a.notNull === false) throw new MacroError('', 'identity 列必须 NOT NULL');
+  if (a.generated != null) {
+    if (!a.generated.expr.trim()) throw new MacroError('generated.expr', '生成列表达式不能为空');
+    if (a.default != null) throw new MacroError('', '生成列不能有默认值');
+    if (a.identity != null) throw new MacroError('', 'identity 列不能同时是生成列');
+    if (m0.dialect === 'mssql' && !a.generated.stored && a.notNull === true) {
+      throw new MacroError('', 'SQL Server 非 PERSISTED 计算列不能声明 NOT NULL');
+    }
+    if (m0.dialect === 'sqlite' && a.ext?.sqlite?.autoincrement) {
+      throw new MacroError('', 'AUTOINCREMENT 列不能同时是生成列');
+    }
+    if (m0.dialect === 'mysql') {
+      if (a.ext?.mysql?.autoIncrement) throw new MacroError('', 'AUTO_INCREMENT 列不能同时是生成列');
+      if (a.ext?.mysql?.onUpdateCurrentTimestamp) {
+        throw new MacroError('', '生成列不能启用 ON UPDATE CURRENT_TIMESTAMP');
+      }
+    }
+    if (m0.dialect === 'mssql') {
+      if (a.ext?.mssql?.identity) throw new MacroError('', 'IDENTITY 列不能同时是计算列');
+      if (a.ext?.mssql?.sparse) throw new MacroError('', 'SPARSE 列不能同时是计算列');
+      if (a.ext?.mssql?.rowguidcol) throw new MacroError('', 'ROWGUIDCOL 列不能同时是计算列');
+    }
+  }
   if (a.typeRef != null && !caps.enums) throw new MacroError('typeRef', '当前方言不支持独立枚举类型');
   if (a.typeRef == null && a.type !== undefined) {
     const t = a.type.trim();
@@ -982,6 +1022,7 @@ const compileAlterColumn = (m0: Model, a: AlterColumnArgs, scope: RefScope, labe
     if (isPgSerialArrayType(a.type)) throw new MacroError('type', 'serial 不能用作数组类型');
     if (parsePgSerialType(a.type)) {
       if (a.identity != null) throw new MacroError('', 'serial 列不能同时是 identity');
+      if (a.generated != null) throw new MacroError('', 'serial 列不能同时是生成列');
       if (a.default != null) throw new MacroError('', 'serial 列不能有默认值');
       if (a.notNull === false) throw new MacroError('', 'serial 列必须 NOT NULL');
     }
@@ -999,11 +1040,19 @@ const compileAlterColumn = (m0: Model, a: AlterColumnArgs, scope: RefScope, labe
     if ((a.default === null || a.identity != null) && col().default !== null) {
       m = yield step('setDefault', { id: colId, default: null }, 'default');
     }
-    // 3. 改名
+    // 3. 清除生成列（先于改类型 / 设默认值 / 设 identity / 设扩展属性）
+    if (a.generated === null && col().generated !== null) {
+      // SQL Server 主键列若当前仅由推断得出非空，同时请求 notNull: true 与 generated: null 时需先显式置非空
+      if (m.dialect === 'mssql' && col().generated?.stored && a.notNull === true && !col().notNull) {
+        m = yield step('setNotNull', { id: colId, notNull: true }, 'notNull');
+      }
+      m = yield step('setGenerated', { id: colId, generated: null }, 'generated');
+    }
+    // 4. 改名
     if (a.name !== undefined && a.name !== col().name) {
       m = yield step('renameColumn', { id: colId, name: a.name }, 'name');
     }
-    // 4. 类型（type / typeRef 联合语义）
+    // 5. 类型（type / typeRef 联合语义）
     {
       const c = col();
       let target: { type: string; typeRef: string | null } | null = null;
@@ -1049,32 +1098,51 @@ const compileAlterColumn = (m0: Model, a: AlterColumnArgs, scope: RefScope, labe
         );
       }
     }
-    // 5. NOT NULL
-    if (a.notNull !== undefined && a.notNull !== col().notNull) {
-      m = yield step('setNotNull', { id: colId, notNull: a.notNull }, 'notNull');
+    // 6. 取消 NOT NULL（先于设置生成列，允许 SQL Server 同时去掉 NOT NULL 并切换为非 PERSISTED 计算列）
+    if (a.notNull === false && col().notNull) {
+      m = yield step('setNotNull', { id: colId, notNull: false }, 'notNull');
     }
-    // 6. 设置默认值
+    // 7. 当本次要设置生成列且同时传入 ext 时，先更新 ext（清掉与生成列互斥的 autoIncrement / IDENTITY / SPARSE 等）
+    if (a.generated != null && a.ext !== undefined) {
+      const target = targetColumnExt(m, a.ext, col());
+      if (!deepEqual(comparableExt(m, target), comparableExt(m, col().ext))) {
+        m = yield step('setColumnExt', { id: colId, ext: target }, 'ext');
+      }
+    }
+    // 8. 设置 / 更新生成列
+    if (a.generated != null && !deepEqual(a.generated, col().generated)) {
+      m = yield step(
+        'setGenerated',
+        { id: colId, generated: { expr: a.generated.expr, stored: a.generated.stored } },
+        'generated',
+      );
+    }
+    // 9. 启用 NOT NULL（后于设置生成列，允许 SQL Server 从非 PERSISTED 切为 PERSISTED 时同时开启 NOT NULL）
+    if (a.notNull === true && !col().notNull) {
+      m = yield step('setNotNull', { id: colId, notNull: true }, 'notNull');
+    }
+    // 10. 设置默认值
     if (a.default != null) {
       const r = resolveDefault(m, scope, a.default, 'default');
       if (!deepEqual(r.value, col().default)) {
         m = yield step('setDefault', { id: colId, default: r.value }, 'default', r.reads);
       }
     }
-    // 7. 设置 identity
+    // 11. 设置 identity
     if (a.identity != null) {
       const cur = col().identity;
       if (!cur || cur.always !== a.identity.always) {
         m = yield step('setIdentity', { id: colId, identity: { always: a.identity.always } }, 'identity');
       }
     }
-    // 8. 列扩展（整体替换；MSSQL 比较时忽略自动推导的默认约束名，并自动保留显式默认约束名）
-    if (a.ext !== undefined) {
+    // 12. 列扩展（整体替换；MSSQL 比较时忽略自动推导的默认约束名，并自动保留显式默认约束名）
+    if (a.generated == null && a.ext !== undefined) {
       const target = targetColumnExt(m, a.ext, col());
       if (!deepEqual(comparableExt(m, target), comparableExt(m, col().ext))) {
         m = yield step('setColumnExt', { id: colId, ext: target }, 'ext');
       }
     }
-    // 9. 注释
+    // 13. 注释
     if (a.comment !== undefined && a.comment !== col().comment) {
       m = yield step('setComment', { id: colId, comment: a.comment }, 'comment');
     }
@@ -1101,7 +1169,7 @@ export const macros = {
   }),
   alterColumn: macroDef({
     args: alterColumnArgs,
-    description: `Macro: declaratively patch an existing column (name, type / typeRef, notNull, default, identity, ext, comment; omitted = unchanged, null = clear). \`id\` must be an existing column ID or a \`$ref:<alias>\` created earlier in this batch — never a name; the references typeRef / default.nextval may also be ID, \`$ref\` or \`[schema.]name\`. \`ext\` replaces the whole column ext (null clears it); on SQL Server an explicit default-constraint name is kept automatically unless ext.mssql sets defaultName / defaultNameMode. Expands safely in the order: drop identity → clear default → renameColumn → setColumnType → setNotNull → set default → set identity → setColumnExt → setComment; steps whose value already matches are skipped. ${PG_SERIAL_TYPE_NOTE} ${SQLITE_COLUMN_TYPE_NOTE}`,
+    description: `Macro: declaratively patch an existing column (name, type / typeRef, notNull, default, identity, generated, ext, comment; omitted = unchanged, null = clear). \`id\` must be an existing column ID or a \`$ref:<alias>\` created earlier in this batch — never a name; the references typeRef / default.nextval may also be ID, \`$ref\` or \`[schema.]name\`. \`ext\` replaces the whole column ext (null clears it); on SQL Server an explicit default-constraint name is kept automatically unless ext.mssql sets defaultName / defaultNameMode. Expands safely in the order: drop identity → clear default → clear generated → renameColumn → setColumnType → clear notNull → clear conflicting ext (when setting generated) → set generated → set notNull → set default → set identity → setColumnExt → setComment; steps whose value already matches are skipped. ${PG_SERIAL_TYPE_NOTE} ${SQLITE_COLUMN_TYPE_NOTE}`,
     compile: compileAlterColumn,
   }),
 };

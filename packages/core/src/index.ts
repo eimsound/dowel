@@ -12,6 +12,7 @@ export {
 export * from './diagnostics.ts';
 export * from './edit.ts';
 export * from './empty.ts';
+export * from './generated.ts';
 export * from './ids.ts';
 export * from './ir.ts';
 export * from './json.ts';
@@ -38,6 +39,7 @@ export * from './pg/capabilities.ts';
 export { PG_CAPABILITIES, pgDialect } from './pg/dialect.ts';
 export {
   canonicalPgRoutineName,
+  PG_EXPR_RESERVED_KEYWORDS,
   type QualifiedTypeRemap,
   remapOpaqueEnumTypeRefs,
   remapOpaqueObjectEnumRefs,

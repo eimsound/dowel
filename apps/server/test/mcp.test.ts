@@ -3409,4 +3409,101 @@ describe.each([
       expect(JSON.stringify(after2.model)).toBe(beforeJson);
     },
   );
+
+  test.skipIf(skip)(
+    'setGenerated 与 alterColumn.generated 通过 list_mutators 暴露并在 apply_changes 中原子生效（#189）',
+    async () => {
+      const f = await setupEnv();
+      const tokAlice = await f.issueToken(f.alice.id, ['read', 'write']);
+
+      const lm = await f.callTool(tokAlice.token, 'list_mutators', {
+        names: ['setGenerated', 'alterColumn'],
+      });
+      expect(lm.isError).toBeFalsy();
+      const mutatorList = lm.structuredContent!.mutators as {
+        name: string;
+        kind: string;
+        description: string;
+        argsSchema: { properties?: Record<string, unknown> };
+      }[];
+      expect(mutatorList.map((m) => [m.name, m.kind])).toEqual([
+        ['setGenerated', 'mutator'],
+        ['alterColumn', 'macro'],
+      ]);
+      expect(mutatorList[0]!.description).toContain('generated/computed');
+      expect(mutatorList[0]!.argsSchema.properties).toHaveProperty('generated');
+      expect(mutatorList[1]!.argsSchema.properties).toHaveProperty('generated');
+
+      const init = await f.callTool(tokAlice.token, 'apply_changes', {
+        project: f.p1Id,
+        baseSeq: 0,
+        ops: [
+          {
+            name: 'defineTable',
+            args: {
+              id: '$ref:orders',
+              name: 'orders_gen',
+              columns: [
+                { id: '$ref:price', name: 'price', type: 'integer', notNull: true },
+                { id: '$ref:qty', name: 'qty', type: 'integer', notNull: true },
+                { id: '$ref:total', name: 'total', type: 'integer', default: { expr: '0' } },
+              ],
+            },
+          },
+          {
+            name: 'alterColumn',
+            args: {
+              id: '$ref:total',
+              default: null,
+              generated: { expr: 'price * qty', stored: true },
+            },
+          },
+        ],
+      });
+      expect(init.isError).toBeFalsy();
+      const seq1 = init.structuredContent!.seq as number;
+      const refs = init.structuredContent!.refs as Record<string, string>;
+      const totalId = refs.total!;
+
+      const after1 = await f.created.rooms.model(f.branch1);
+      expect((after1.model.objects[totalId] as { generated?: unknown; default?: unknown }).generated).toEqual(
+        { expr: 'price * qty', stored: true },
+      );
+      expect((after1.model.objects[totalId] as { default?: unknown }).default).toBeNull();
+
+      // 原语 setGenerated 修改表达式与 stored，再用 alterColumn 清除并恢复默认值
+      const edit = await f.callTool(tokAlice.token, 'apply_changes', {
+        project: f.p1Id,
+        baseSeq: seq1,
+        ops: [
+          {
+            name: 'setGenerated',
+            args: { id: totalId, generated: { expr: 'price * qty + 1', stored: false } },
+          },
+        ],
+      });
+      expect(edit.isError).toBeFalsy();
+      const seq2 = edit.structuredContent!.seq as number;
+      const after2 = await f.created.rooms.model(f.branch1);
+      expect((after2.model.objects[totalId] as { generated?: unknown }).generated).toEqual({
+        expr: 'price * qty + 1',
+        stored: false,
+      });
+
+      const clear = await f.callTool(tokAlice.token, 'apply_changes', {
+        project: f.p1Id,
+        baseSeq: seq2,
+        ops: [
+          {
+            name: 'alterColumn',
+            args: { id: totalId, generated: null, default: { expr: '0' } },
+          },
+        ],
+      });
+      expect(clear.isError).toBeFalsy();
+      const after3 = await f.created.rooms.model(f.branch1);
+      expect((after3.model.objects[totalId] as { generated?: unknown }).generated).toBeNull();
+      expect((after3.model.objects[totalId] as { default?: unknown }).default).toEqual({ expr: '0' });
+    },
+  );
 });

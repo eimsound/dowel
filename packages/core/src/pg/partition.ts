@@ -2,7 +2,8 @@ import { exprRefNames } from '../derived-names.ts';
 // PostgreSQL 分区边界解析/格式化/校验、存量 partitionBy 字符串解析与分区键列引用提取。
 import type { Column, Model, PartitionKey, PartitionSpec, PartitionStrategy, Table } from '../ir.ts';
 import { getActiveModelIndex } from '../model.ts';
-import { columnRefs } from './expr.ts';
+import { columnRefs, renameInExpr } from './expr.ts';
+import { ident } from './quote.ts';
 
 export type PartitionBound =
   | { kind: 'default' }
@@ -283,21 +284,25 @@ const findRootTableId = (m: Model, tableId: string): string => {
   return cur;
 };
 
+const sortByPos = (cols: Column[]): Column[] =>
+  cols.sort((a, b) => (a.pos < b.pos ? -1 : a.pos > b.pos ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+
 const tableColumns = (m: Model, tableId: string): Column[] => {
   const root = findRootTableId(m, tableId);
   const idx = getActiveModelIndex(m);
   if (idx) {
-    const rootCols = idx.childrenOf(root, 'column');
-    if (root !== tableId && rootCols.length > 0) return rootCols;
-    if (root === tableId) return rootCols;
-    return [...rootCols, ...idx.childrenRef(tableId, 'column')];
+    const rootCols = idx.columnsOf(root);
+    if (root === tableId || rootCols.length > 0) return rootCols;
+    return sortByPos([...rootCols, ...idx.childrenRef(tableId, 'column')]);
   }
-  const rootCols = Object.values(m.objects).filter(
-    (o): o is Column => o.kind === 'column' && o.parent === root,
+  const rootCols = sortByPos(
+    Object.values(m.objects).filter((o): o is Column => o.kind === 'column' && o.parent === root),
   );
-  if (root !== tableId && rootCols.length > 0) return rootCols;
-  return Object.values(m.objects).filter(
-    (o): o is Column => o.kind === 'column' && (o.parent === root || o.parent === tableId),
+  if (root === tableId || rootCols.length > 0) return rootCols;
+  return sortByPos(
+    Object.values(m.objects).filter(
+      (o): o is Column => o.kind === 'column' && (o.parent === root || o.parent === tableId),
+    ),
   );
 };
 
@@ -504,4 +509,174 @@ export const derivedUuid = (seed: string): string => {
   b[8] = (b[8]! & 0x3f) | 0x80;
   const h = [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+};
+
+export type PublishedPartitionChange = 'key_or_strategy_changed' | 'partitioning_toggled';
+
+/** 同时将表达式里多处列名改写为新名（通过占位符避免 a <-> b 互换串写） */
+const migratePgExprColRenames = (expr: string, renames: readonly [string, string][]): string => {
+  if (renames.length === 0) return expr;
+  const placeholders = renames.map((_, i) => {
+    let token = `__dowel_pk_ren_${i}__`;
+    while (expr.includes(token)) token += '_';
+    return token;
+  });
+  let out = expr;
+  for (let i = 0; i < renames.length; i++) {
+    out = renameInExpr(out, renames[i]![0], placeholders[i]!);
+  }
+  for (let i = 0; i < renames.length; i++) {
+    out = renameInExpr(out, placeholders[i]!, renames[i]![1]);
+  }
+  return out;
+};
+
+const formatRawPartitionBy = (m: Model, table: Pick<Table, 'partitionBy'>): string => {
+  const p = table.partitionBy;
+  if (!p) return '';
+  if (typeof p === 'string') return p;
+  const keys = p.keys
+    .map((k) => {
+      let s: string;
+      if (k.column) {
+        const col = m.objects[k.column];
+        s = col?.kind === 'column' ? ident(col.name) : k.column;
+      } else {
+        s = `(${k.expr ?? ''})`;
+      }
+      if (k.collation) s += ` COLLATE ${k.collation}`;
+      if (k.opclass) s += ` ${k.opclass}`;
+      return s;
+    })
+    .join(', ');
+  return `${p.strategy.toUpperCase()} (${keys})`;
+};
+
+/**
+ * 建立 from 根表列 ID 到 to 根表列 ID 的映射，由 `detectPublishedPartitionChange` 与 `pg/plan.ts`（`detaching`）共享：
+ * - 同根表：保留仍在 to 中存活的列 ID；
+ * - 跨根表（脱离/挂载/换绑）：分两趟匹配——
+ *   第一趟先匹配确定性 ID（直接同 ID，或子分区脱离时 `detachPartition` 生成的 `derivedUuid(\`${toRoot}:col:${rc.id}\`)`），
+ *   同时锁定双方列 ID，防止先遍历到的同名兜底把后遍历到的确定性列抢走（例如 detach + drop b + rename a -> b）；
+ *   第二趟仅在剩余未匹配的 from 列与 to 列之间按同名兜底（两侧均按 `pos` 升序、`id` 升序排列）。
+ */
+export const mapPartitionColumnsAcrossRoots = (
+  from: Model,
+  to: Model,
+  tableId: string,
+): Map<string, string> => {
+  const fromRoot = findRootTableId(from, tableId);
+  const toRoot = findRootTableId(to, tableId);
+  const fromCols = tableColumns(from, fromRoot);
+  const toCols = tableColumns(to, toRoot);
+  const map = new Map<string, string>();
+
+  if (fromRoot === toRoot) {
+    for (const fc of fromCols) {
+      if (to.objects[fc.id]?.kind === 'column') map.set(fc.id, fc.id);
+    }
+    return map;
+  }
+
+  const toRootInFrom = from.objects[toRoot];
+  const isDetachedToRoot = toRootInFrom?.kind === 'table' && toRootInFrom.partitionOf !== null;
+  const toById = new Map(toCols.map((c) => [c.id, c]));
+  const usedTo = new Set<string>();
+
+  // 第一趟：优先完成所有确定性 UUID 匹配（同 ID 或 detachPartition 派生 ID）
+  for (const fc of fromCols) {
+    let matched = toById.get(fc.id);
+    if (!matched && isDetachedToRoot) {
+      matched = toById.get(derivedUuid(`${toRoot}:col:${fc.id}`));
+    }
+    if (matched && !usedTo.has(matched.id)) {
+      usedTo.add(matched.id);
+      map.set(fc.id, matched.id);
+    }
+  }
+
+  // 第二趟：仅在剩余未匹配的列之间按同名兜底
+  for (const fc of fromCols) {
+    if (map.has(fc.id)) continue;
+    const matched = toCols.find((x) => x.name === fc.name && !usedTo.has(x.id));
+    if (matched) {
+      usedTo.add(matched.id);
+      map.set(fc.id, matched.id);
+    }
+  }
+  return map;
+};
+
+/**
+ * 相对已发布模型，判断 PG 表的分区策略或分区键是否发生了规划期会抛 PlanError 的变更：
+ * - 非 PG 方言、或表在任一侧不存在时返回 null；
+ * - 普通表与分区表互转返回 `'partitioning_toggled'`；
+ * - 分区策略、分区键列/表达式、opclass 或 collation 变更（含删列重建同名列）返回 `'key_or_strategy_changed'`；
+ * - 仅重命名分区键列（含子分区脱离前后重命名分区键列，列通过确定性 detached UUID 对齐）不误报。
+ */
+export const detectPublishedPartitionChange = (
+  publishedModel: Model | null | undefined,
+  currentModel: Model,
+  tableId: string,
+): PublishedPartitionChange | null => {
+  if (currentModel.dialect !== 'pg' || !publishedModel || publishedModel.dialect !== 'pg') return null;
+  const pubTable = publishedModel.objects[tableId];
+  const curTable = currentModel.objects[tableId];
+  if (pubTable?.kind !== 'table' || curTable?.kind !== 'table') return null;
+
+  if (pubTable.partitionBy === null && curTable.partitionBy === null) return null;
+  if ((pubTable.partitionBy === null) !== (curTable.partitionBy === null)) {
+    return 'partitioning_toggled';
+  }
+
+  const colMap = mapPartitionColumnsAcrossRoots(publishedModel, currentModel, tableId);
+  const renames: [string, string][] = [];
+  for (const [fromColId, toColId] of colMap) {
+    const fc = publishedModel.objects[fromColId];
+    const tc = currentModel.objects[toColId];
+    if (fc?.kind === 'column' && tc?.kind === 'column' && fc.name !== tc.name) {
+      renames.push([fc.name, tc.name]);
+    }
+  }
+
+  const pubSpec = resolvePartitionBy(publishedModel, pubTable);
+  const curSpec = resolvePartitionBy(currentModel, curTable);
+  if (!pubSpec || !curSpec) {
+    const pubSql = formatRawPartitionBy(publishedModel, pubTable);
+    const curSql = formatRawPartitionBy(currentModel, curTable);
+    return migratePgExprColRenames(pubSql, renames) === curSql ? null : 'key_or_strategy_changed';
+  }
+
+  if (pubSpec.strategy !== curSpec.strategy || pubSpec.keys.length !== curSpec.keys.length) {
+    return 'key_or_strategy_changed';
+  }
+
+  for (let i = 0; i < curSpec.keys.length; i++) {
+    const pk = pubSpec.keys[i]!;
+    const ck = curSpec.keys[i]!;
+    if (pk.opclass !== ck.opclass || pk.collation !== ck.collation) return 'key_or_strategy_changed';
+    if ((pk.column === null) !== (ck.column === null)) return 'key_or_strategy_changed';
+    if ((pk.expr === null) !== (ck.expr === null)) return 'key_or_strategy_changed';
+    if (pk.column !== null && ck.column !== null) {
+      const mappedId = colMap.get(pk.column);
+      if (!mappedId || mappedId !== ck.column) return 'key_or_strategy_changed';
+    }
+    if (pk.expr !== null && ck.expr !== null) {
+      if (migratePgExprColRenames(pk.expr, renames) !== ck.expr) return 'key_or_strategy_changed';
+    }
+  }
+
+  // 防绕过：核验分区键（含表达式分区键）引用的全部列 ID 在当前模型中映射一致（防止删列重建同名列）
+  const pubKeyCols = partitionKeyColumns(publishedModel, pubTable).all;
+  const curKeyCols = new Set(partitionKeyColumns(currentModel, curTable).all);
+  const mappedPubCols = pubKeyCols.map((cid) => colMap.get(cid) ?? null);
+  const mappedSet = new Set(mappedPubCols.filter((cid): cid is string => cid !== null));
+  if (
+    mappedPubCols.some((cid) => cid === null || !curKeyCols.has(cid)) ||
+    mappedSet.size !== curKeyCols.size
+  ) {
+    return 'key_or_strategy_changed';
+  }
+
+  return null;
 };
