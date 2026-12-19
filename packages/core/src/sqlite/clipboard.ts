@@ -8,7 +8,6 @@ import {
   cleanExt,
   type DerivedNameInput,
   hasInSetMap,
-  isExactUniqueBacked,
   type ItemColumnGuardInput,
   normalizedTypeLabel,
 } from '../clipboard-dialect.ts';
@@ -199,7 +198,6 @@ export const sqliteClipboard: ClipboardDialect = {
   explicitPrimaryKeyNames: true,
   createNamespace: (target, targetIdx, rules) => new SqliteClipboardNamespace(target, targetIdx, rules),
   typeLabel: (col) => normalizedTypeLabel(sqliteNormalizeType, col),
-  isUniqueBacked: isExactUniqueBacked,
   deferTableExtUntilPk,
   deferColumnExtUntilPk,
   createItemColumnGuard,

@@ -123,13 +123,6 @@ export interface ClipboardDialect {
   /** 外键引用列类型比较标签（非枚举列；两侧标签相等视为类型一致） */
   typeLabel: (col: Column) => string;
 
-  /** 引用列集合（已去重）是否被 tableIds 中任一张表的主键 / 唯一约束 / 唯一索引支撑 */
-  isUniqueBacked: (
-    targetIdx: ModelIndex,
-    tableIds: readonly string[],
-    refColIds: ReadonlySet<string>,
-  ) => boolean;
-
   /** 单趟改写表达式里的限定类型名（不支持限定类型引用的方言不实现） */
   rewriteQualifiedTypeRefs?: (expr: string, renames: readonly QualifiedTypeRename[]) => string;
 
@@ -194,45 +187,6 @@ export const cleanExt = <T extends Record<string, unknown>>(ext: T | null | unde
     }
   }
   return Object.keys(out).length > 0 ? (out as T) : undefined;
-};
-
-export const sameColumnSet = (actual: readonly string[], expectedSet: ReadonlySet<string>): boolean =>
-  actual.length === expectedSet.size && actual.every((c) => expectedSet.has(c));
-
-export const sameLeadingColumns = (actual: readonly string[], expectedSet: ReadonlySet<string>): boolean => {
-  const k = expectedSet.size;
-  if (actual.length < k) return false;
-  const seen = new Set<string>();
-  for (let i = 0; i < k; i++) {
-    const cid = actual[i]!;
-    if (!expectedSet.has(cid) || seen.has(cid)) return false;
-    seen.add(cid);
-  }
-  return seen.size === k;
-};
-
-/** 默认的唯一性支撑判定：主键 / 唯一约束 / 无谓词且全为列元素的唯一索引，列集合完全相同 */
-export const isExactUniqueBacked = (
-  targetIdx: ModelIndex,
-  tableIds: readonly string[],
-  refColIds: ReadonlySet<string>,
-): boolean => {
-  for (const tid of tableIds) {
-    for (const pk of targetIdx.childrenRef(tid, 'primaryKey')) {
-      if (sameColumnSet(pk.columns, refColIds)) return true;
-    }
-    for (const u of targetIdx.childrenRef(tid, 'unique')) {
-      if (sameColumnSet(u.columns, refColIds)) return true;
-    }
-    for (const ix of targetIdx.childrenRef(tid, 'index')) {
-      if (ix.where) continue;
-      if (!ix.unique) continue;
-      if (ix.elements.some((e) => e.column === null)) continue;
-      const cols = ix.elements.map((e) => e.column!);
-      if (sameColumnSet(cols, refColIds)) return true;
-    }
-  }
-  return false;
 };
 
 /** 默认的类型比较标签：方言规范化类型，折叠空白并转小写 */

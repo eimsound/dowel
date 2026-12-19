@@ -3861,4 +3861,245 @@ describe.each([
       expect(bad.structuredContent!.code).toBe('invalid');
     },
   );
+
+  test.skipIf(skip)(
+    'Wave 7 (#228)：list_mutators 暴露约束原地编辑操作，apply_changes 支持复合 FK、高级约束选项与 PK 重排',
+    async () => {
+      const f = await setupEnv();
+      const tokAlice = await f.issueToken(f.alice.id, ['read', 'write']);
+
+      // 1. list_mutators 暴露 updateUnique / updateCheck / updateForeignKey / setPrimaryKey
+      const catalog = await f.callTool(tokAlice.token, 'list_mutators', {
+        names: [
+          'setPrimaryKey',
+          'addUnique',
+          'updateUnique',
+          'addCheck',
+          'updateCheck',
+          'addForeignKey',
+          'updateForeignKey',
+        ],
+      });
+      expect(catalog.isError).toBeFalsy();
+      const listed = (catalog.structuredContent!.mutators as { name: string }[]).map((x) => x.name);
+      expect(listed).toEqual([
+        'setPrimaryKey',
+        'addUnique',
+        'updateUnique',
+        'addCheck',
+        'updateCheck',
+        'addForeignKey',
+        'updateForeignKey',
+      ]);
+
+      const head0 = await f.callTool(tokAlice.token, 'get_model', { project: f.p1Id });
+      const seq0 = head0.structuredContent!.seq as number;
+      const pubId = (head0.structuredContent!.schemas as { id: string; name: string }[]).find(
+        (s) => s.name === 'public',
+      )!.id;
+
+      // 2. 原子建表 + 复合 PK + UNIQUE NULLS NOT DISTINCT + CHECK NO INHERIT + 复合 FK（ON UPDATE + MATCH FULL + DEFERRABLE）
+      const step1 = await f.callTool(tokAlice.token, 'apply_changes', {
+        project: f.p1Id,
+        baseSeq: seq0,
+        summary: 'Add composite constraints with advanced PG options',
+        ops: [
+          { name: 'createTable', args: { id: '$ref:parent', schema: pubId, name: 'tenants' } },
+          {
+            name: 'addColumn',
+            args: {
+              table: '$ref:parent',
+              column: { id: '$ref:p_a', name: 'region', type: 'text', notNull: true },
+            },
+          },
+          {
+            name: 'addColumn',
+            args: {
+              table: '$ref:parent',
+              column: { id: '$ref:p_b', name: 'code', type: 'text', notNull: true },
+            },
+          },
+          {
+            name: 'addColumn',
+            args: { table: '$ref:parent', column: { id: '$ref:p_c', name: 'ext_id', type: 'text' } },
+          },
+          {
+            name: 'setPrimaryKey',
+            args: { id: '$ref:p_pk', table: '$ref:parent', columns: ['$ref:p_a', '$ref:p_b'] },
+          },
+          {
+            name: 'addUnique',
+            args: {
+              id: '$ref:p_uq',
+              table: '$ref:parent',
+              name: 'uq_tenants_ext',
+              columns: ['$ref:p_c'],
+              nullsNotDistinct: true,
+              deferrable: true,
+              initiallyDeferred: true,
+            },
+          },
+          { name: 'setComment', args: { id: '$ref:p_uq', comment: 'unique ext' } },
+          {
+            name: 'addCheck',
+            args: {
+              id: '$ref:p_ck',
+              table: '$ref:parent',
+              name: 'ck_tenants_code',
+              expr: "code <> ''",
+              noInherit: true,
+            },
+          },
+          { name: 'setComment', args: { id: '$ref:p_ck', comment: 'non-empty code' } },
+          { name: 'createTable', args: { id: '$ref:child', schema: pubId, name: 'members' } },
+          {
+            name: 'addColumn',
+            args: {
+              table: '$ref:child',
+              column: { id: '$ref:c_id', name: 'id', type: 'bigint', notNull: true },
+            },
+          },
+          {
+            name: 'addColumn',
+            args: { table: '$ref:child', column: { id: '$ref:c_a', name: 'region', type: 'text' } },
+          },
+          {
+            name: 'addColumn',
+            args: { table: '$ref:child', column: { id: '$ref:c_b', name: 'code', type: 'text' } },
+          },
+          { name: 'setPrimaryKey', args: { id: '$ref:c_pk', table: '$ref:child', columns: ['$ref:c_id'] } },
+          {
+            name: 'addForeignKey',
+            args: {
+              id: '$ref:c_fk',
+              table: '$ref:child',
+              name: 'fk_members_tenant',
+              columns: ['$ref:c_a', '$ref:c_b'],
+              refTable: '$ref:parent',
+              refColumns: ['$ref:p_a', '$ref:p_b'],
+              onDelete: 'cascade',
+              onUpdate: 'restrict',
+              match: 'full',
+              deferrable: true,
+              initiallyDeferred: true,
+            },
+          },
+          { name: 'setComment', args: { id: '$ref:c_fk', comment: 'tenant ref' } },
+        ],
+      });
+      expect(step1.isError).toBeFalsy();
+      const refs = step1.structuredContent!.refs as Record<string, string>;
+      const seq1 = step1.structuredContent!.seq as number;
+
+      // 3. 原地 updateUnique / updateCheck / updateForeignKey / 复合 PK 重排（均保留显式名与注释）
+      const step2 = await f.callTool(tokAlice.token, 'apply_changes', {
+        project: f.p1Id,
+        baseSeq: seq1,
+        summary: 'Update constraints in place and reorder composite PK',
+        ops: [
+          {
+            name: 'setPrimaryKey',
+            args: { table: refs.parent!, columns: [refs.p_b!, refs.p_a!] },
+          },
+          {
+            name: 'updateUnique',
+            args: {
+              id: refs.p_uq!,
+              columns: [refs.p_a!, refs.p_c!],
+              nullsNotDistinct: false,
+              deferrable: true,
+              initiallyDeferred: false,
+            },
+          },
+          {
+            name: 'updateCheck',
+            args: {
+              id: refs.p_ck!,
+              expr: 'length(code) > 1',
+              noInherit: false,
+            },
+          },
+          {
+            name: 'updateForeignKey',
+            args: {
+              id: refs.c_fk!,
+              columns: [refs.c_b!, refs.c_a!],
+              refTable: refs.parent!,
+              refColumns: [refs.p_b!, refs.p_a!],
+              onDelete: 'setNull',
+              onUpdate: 'cascade',
+              match: 'simple',
+              deferrable: false,
+              initiallyDeferred: false,
+            },
+          },
+        ],
+      });
+      expect(step2.isError).toBeFalsy();
+
+      const parentTbl = await f.callTool(tokAlice.token, 'get_table', {
+        project: f.p1Id,
+        table: refs.parent!,
+      });
+      expect(parentTbl.isError).toBeFalsy();
+      expect((parentTbl.structuredContent!.primaryKey as { columns: string[] }).columns).toEqual([
+        refs.p_b,
+        refs.p_a,
+      ]);
+      const uniques = parentTbl.structuredContent!.uniques as {
+        id: string;
+        name: string;
+        nullsNotDistinct: boolean;
+        deferrable: boolean;
+        initiallyDeferred: boolean;
+        comment: string | null;
+      }[];
+      expect(uniques[0]).toMatchObject({
+        id: refs.p_uq,
+        name: 'uq_tenants_ext',
+        nullsNotDistinct: false,
+        deferrable: true,
+        initiallyDeferred: false,
+        comment: 'unique ext',
+      });
+      const checks = parentTbl.structuredContent!.checks as {
+        id: string;
+        name: string;
+        expr: string;
+        noInherit: boolean;
+        comment: string | null;
+      }[];
+      expect(checks[0]).toMatchObject({
+        id: refs.p_ck,
+        name: 'ck_tenants_code',
+        expr: 'length(code) > 1',
+        noInherit: false,
+        comment: 'non-empty code',
+      });
+
+      const childTbl = await f.callTool(tokAlice.token, 'get_table', {
+        project: f.p1Id,
+        table: refs.child!,
+      });
+      expect(childTbl.isError).toBeFalsy();
+      const fks = childTbl.structuredContent!.foreignKeys as {
+        id: string;
+        name: string;
+        onDelete: string;
+        onUpdate: string;
+        match: string;
+        deferrable: boolean;
+        comment: string | null;
+      }[];
+      expect(fks[0]).toMatchObject({
+        id: refs.c_fk,
+        name: 'fk_members_tenant',
+        onDelete: 'setNull',
+        onUpdate: 'cascade',
+        match: 'simple',
+        deferrable: false,
+        comment: 'tenant ref',
+      });
+    },
+  );
 });

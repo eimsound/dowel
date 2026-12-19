@@ -9,7 +9,6 @@ import {
   hasInSetMap,
   type ItemColumnGuardInput,
   type PastedCandidate,
-  sameLeadingColumns,
 } from '../clipboard-dialect.ts';
 import type { Column, Index, Model } from '../ir.ts';
 import type { ModelIndex } from '../model.ts';
@@ -166,39 +165,6 @@ const typeLabel = (col: Column): string => {
   return `${split.baseType}${unsigned ? ' unsigned' : ''}`.trim().replace(/\s+/g, ' ').toLowerCase();
 };
 
-/** InnoDB 外键只要求被引用列是某个（非 FULLTEXT / SPATIAL）索引的前导列 */
-const isUniqueBacked = (
-  targetIdx: ModelIndex,
-  tableIds: readonly string[],
-  refColIds: ReadonlySet<string>,
-): boolean => {
-  for (const tid of tableIds) {
-    for (const pk of targetIdx.childrenRef(tid, 'primaryKey')) {
-      if (sameLeadingColumns(pk.columns, refColIds)) return true;
-    }
-    for (const u of targetIdx.childrenRef(tid, 'unique')) {
-      if (sameLeadingColumns(u.columns, refColIds)) return true;
-    }
-    for (const ix of targetIdx.childrenRef(tid, 'index')) {
-      if (ix.where) continue;
-      if (!isBtreeLikeIndex(ix)) continue;
-      if (ix.elements.length < refColIds.size) continue;
-      const leadCols: string[] = [];
-      let ok = true;
-      for (let i = 0; i < refColIds.size; i++) {
-        const c = ix.elements[i]?.column;
-        if (!c) {
-          ok = false;
-          break;
-        }
-        leadCols.push(c);
-      }
-      if (ok && sameLeadingColumns(leadCols, refColIds)) return true;
-    }
-  }
-  return false;
-};
-
 /** 表内粘贴的逐列检查：每表至多一列 AUTO_INCREMENT，且须同批带上以其为首列的键 */
 const createItemColumnGuard = (input: ItemColumnGuardInput) => {
   const { hasTargetPk, batchPk, batchUniques, batchIndexes } = input;
@@ -240,7 +206,6 @@ export const mysqlClipboard: ClipboardDialect = {
   explicitPrimaryKeyNames: false,
   createNamespace: (target, targetIdx, rules) => new MysqlClipboardNamespace(target, targetIdx, rules),
   typeLabel,
-  isUniqueBacked,
   createItemColumnGuard,
   createGeneratedRefGuard,
   indexVariant: (ix) => ix.ext?.mysql?.indexType,

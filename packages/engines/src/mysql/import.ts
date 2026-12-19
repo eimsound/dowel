@@ -126,6 +126,8 @@ export const importMysqlSnapshot = (snap: MysqlSnapshot): Model => {
         nameMode: u.name === derived ? ('derived' as const) : ('explicit' as const),
         columns: u.columns.map(colId),
         nullsNotDistinct: false,
+        deferrable: false,
+        initiallyDeferred: false,
         comment: null,
       });
     }

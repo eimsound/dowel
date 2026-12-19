@@ -430,6 +430,9 @@ const validatePgModel = (m: Model): string[] => {
       case 'foreignKey':
       case 'check':
       case 'index': {
+        if ((o.kind === 'unique' || o.kind === 'foreignKey') && o.initiallyDeferred && !o.deferrable) {
+          errs.push(`${o.kind} ${o.name}：INITIALLY DEFERRED 需要同时启用 DEFERRABLE`);
+        }
         const t = m.objects[o.parent];
         if (t?.kind === 'table' && t.partitionBy !== null) {
           if (o.kind === 'check' && o.noInherit) {

@@ -9,7 +9,6 @@ import {
   cleanExt,
   type DerivedNameInput,
   hasInSetMap,
-  isExactUniqueBacked,
   type ItemColumnGuardInput,
   normalizedTypeLabel,
   type PastedColumnInput,
@@ -297,7 +296,6 @@ export const mssqlClipboard: ClipboardDialect = {
   explicitPrimaryKeyNames: true,
   createNamespace: (target, targetIdx, rules) => new MssqlClipboardNamespace(target, targetIdx, rules),
   typeLabel: (col) => normalizedTypeLabel(mssqlNormalizeType, col),
-  isUniqueBacked: isExactUniqueBacked,
   createItemColumnGuard,
   checkKeyItem,
 };

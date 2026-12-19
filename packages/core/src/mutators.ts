@@ -120,14 +120,11 @@ const indexElementArg = IndexElement.extend({
     message: '索引元素必须是列或非空表达式之一',
   });
 
-/** 修改一个 CHECK 约束的表达式（推导名会随引用的列变化） */
+/** 修改一个 CHECK 约束的表达式（推导名会随引用的列变化；保留既有 noInherit） */
 export const setCheckExpr = (m: Model, checkId: string, expr: string) => {
   const o = m.objects[checkId];
   if (o?.kind !== 'check') throw new E.EditError('不是 CHECK 约束');
-  E.normalizePartitionFamily(m, o.parent);
-  E.checkExprColumns(m, o.parent, expr);
-  o.expr = expr;
-  E.refreshDerivedNames(m, o.parent);
+  E.updateCheck(m, checkId, { expr, noInherit: o.noInherit });
 };
 
 const def = <A extends z.ZodType>(args: A, run: (m: Model, a: z.infer<A>) => unknown) => ({ args, run });
@@ -254,27 +251,77 @@ export const mutators = {
     (m, a) => E.addPrimaryKey(m, a.table, a.columns, a.id, a.ext),
   ),
   setPrimaryKey: def(
-    z.object({ id: id.optional(), table: id, columns: z.array(id), ext: PrimaryKeyExt.optional() }),
+    z.object({
+      id: id.optional(),
+      table: id,
+      columns: z.array(id),
+      ext: PrimaryKeyExt.nullable().optional(),
+    }),
     (m, a) => E.setPrimaryKey(m, a.table, a.columns, a.id, a.ext),
   ),
   addUnique: def(
     z.object({
       id,
       table: id,
+      name: name.optional(),
       columns: z.array(id).min(1),
       nullsNotDistinct: z.boolean().optional(),
+      deferrable: z.boolean().optional(),
+      initiallyDeferred: z.boolean().optional(),
       ext: UniqueExt.optional(),
     }),
-    (m, a) => E.addUnique(m, a.table, a.columns, a.nullsNotDistinct ?? false, a.id, a.ext),
+    (m, a) =>
+      E.addUnique(m, a.table, a.columns, a.nullsNotDistinct ?? false, a.id, a.ext, {
+        ...(a.deferrable !== undefined ? { deferrable: a.deferrable } : {}),
+        ...(a.initiallyDeferred !== undefined ? { initiallyDeferred: a.initiallyDeferred } : {}),
+        ...(a.name !== undefined ? { name: a.name } : {}),
+      }),
   ),
-  addCheck: def(z.object({ id, table: id, expr: text.min(1), noInherit: z.boolean().optional() }), (m, a) =>
-    E.addCheck(m, a.table, a.expr, a.id, a.noInherit ?? false),
+  updateUnique: def(
+    z.object({
+      id,
+      columns: z.array(id).min(1),
+      nullsNotDistinct: z.boolean().optional(),
+      deferrable: z.boolean().optional(),
+      initiallyDeferred: z.boolean().optional(),
+      ext: UniqueExt.nullable().optional(),
+    }),
+    (m, { id, columns, ...opts }) =>
+      E.updateUnique(m, id, {
+        columns,
+        ...Object.fromEntries(Object.entries(opts).filter(([, v]) => v !== undefined)),
+      }),
+  ),
+  addCheck: def(
+    z.object({
+      id,
+      table: id,
+      name: name.optional(),
+      expr: text.min(1),
+      noInherit: z.boolean().optional(),
+    }),
+    (m, a) =>
+      E.addCheck(
+        m,
+        a.table,
+        a.expr,
+        a.id,
+        a.noInherit ?? false,
+        a.name !== undefined ? { name: a.name } : {},
+      ),
+  ),
+  updateCheck: def(z.object({ id, expr: text.min(1), noInherit: z.boolean().optional() }), (m, a) =>
+    E.updateCheck(m, a.id, {
+      expr: a.expr,
+      ...(a.noInherit !== undefined ? { noInherit: a.noInherit } : {}),
+    }),
   ),
   setCheckExpr: def(z.object({ id, expr: text.min(1) }), (m, a) => setCheckExpr(m, a.id, a.expr)),
   addForeignKey: def(
     z.object({
       id,
       table: id,
+      name: name.optional(),
       columns: z.array(id).min(1),
       refTable: id,
       refColumns: z.array(id).min(1),
@@ -294,6 +341,26 @@ export const mutators = {
         Object.fromEntries(Object.entries(opts).filter(([, v]) => v !== undefined)),
         id,
       ),
+  ),
+  updateForeignKey: def(
+    z.object({
+      id,
+      columns: z.array(id).min(1),
+      refTable: id,
+      refColumns: z.array(id).min(1),
+      onDelete: FkAction.optional(),
+      onUpdate: FkAction.optional(),
+      match: z.enum(['simple', 'full']).optional(),
+      deferrable: z.boolean().optional(),
+      initiallyDeferred: z.boolean().optional(),
+    }),
+    (m, { id, columns, refTable, refColumns, ...opts }) =>
+      E.updateForeignKey(m, id, {
+        columns,
+        refTable,
+        refColumns,
+        ...Object.fromEntries(Object.entries(opts).filter(([, v]) => v !== undefined)),
+      }),
   ),
   addIndex: def(
     z.object({

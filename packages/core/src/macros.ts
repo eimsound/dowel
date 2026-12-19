@@ -438,6 +438,8 @@ export const defineTableArgs = z
           name: keyName,
           columns: colList,
           nullsNotDistinct: z.boolean().optional(),
+          deferrable: z.boolean().optional(),
+          initiallyDeferred: z.boolean().optional(),
           ext: uniqueExtArg.optional(),
           comment,
         })
@@ -821,6 +823,8 @@ const compileDefineTable = (m0: Model, a: DefineTableArgs, scope: RefScope, labe
           table: tableId,
           columns: uqCols[k],
           nullsNotDistinct: u.nullsNotDistinct,
+          deferrable: u.deferrable,
+          initiallyDeferred: u.initiallyDeferred,
           ext: cleanExt(u.ext),
         }),
         `uniques[${k}]`,

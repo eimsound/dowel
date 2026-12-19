@@ -234,8 +234,22 @@ const validateSqliteModel = (m: Model): string[] => {
       case 'foreignKey':
       case 'check':
         claim(`con:${o.parent}`, o.name, o);
-        if (o.kind === 'unique' && o.nullsNotDistinct) {
-          errs.push(`唯一约束 ${o.name}：SQLite 不支持 NULLS NOT DISTINCT`);
+        if (o.kind === 'unique') {
+          if (o.nullsNotDistinct) {
+            errs.push(`唯一约束 ${o.name}：SQLite 不支持 NULLS NOT DISTINCT`);
+          }
+          if (o.deferrable || o.initiallyDeferred) {
+            errs.push(`唯一约束 ${o.name}：SQLite 不支持 DEFERRABLE 唯一约束`);
+          }
+        }
+        if (o.kind === 'check' && o.noInherit) {
+          errs.push(`检查约束 ${o.name}：SQLite 不支持 CHECK NO INHERIT`);
+        }
+        if (o.kind === 'foreignKey') {
+          if (o.match === 'full') errs.push(`外键 ${o.name}：SQLite 不支持 MATCH FULL`);
+          if (o.initiallyDeferred && !o.deferrable) {
+            errs.push(`外键 ${o.name}：INITIALLY DEFERRED 需要同时启用 DEFERRABLE`);
+          }
         }
         break;
       case 'index':

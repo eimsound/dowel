@@ -439,6 +439,8 @@ describe('childNsDependsOnTable 与 nameEntriesOf 严格一致', () => {
       nameMode: 'derived',
       columns: ['col_plain'],
       nullsNotDistinct: false,
+      deferrable: false,
+      initiallyDeferred: false,
       comment: null,
     },
     {

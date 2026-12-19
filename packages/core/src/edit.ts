@@ -3,6 +3,15 @@
 import { generateKeyBetween } from 'fractional-indexing';
 
 import { columnTypeSupportsCollation, validateCollation } from './collation.ts';
+import {
+  allowsDuplicateFkChildColumns,
+  findBlockingForeignKeyForPkUpdate,
+  findBlockingForeignKeyForUniqueUpdate,
+  hasDuplicateIds,
+  isValidFkAction,
+  tableSupportsForeignKeyRef,
+  uniqueSupportsForeignKeyRef,
+} from './constraint-validation.ts';
 import type { IdentKind } from './dialect.ts';
 import { EditError } from './errors.ts';
 import {
@@ -17,6 +26,7 @@ import {
 } from './generated.ts';
 import { isReservedId, newId } from './ids.ts';
 import {
+  affectedFkRefTables,
   findBlockingForeignKeyForIndexUpdate,
   hasOtherMssqlClustered,
   hasOtherSupportingKeyForForeignKey,
@@ -1232,7 +1242,10 @@ export const attachPartition = (m: Model, parentId: string, childId: string, bou
   for (const u of childrenOf(m, childId, 'unique')) {
     const mappedCols = u.columns.map(mapCol);
     if (
-      ancUniques.some((au) => au.nullsNotDistinct === u.nullsNotDistinct && deepEqual(au.columns, mappedCols))
+      ancUniques.some(
+        (au) =>
+          Boolean(au.nullsNotDistinct) === Boolean(u.nullsNotDistinct) && deepEqual(au.columns, mappedCols),
+      )
     ) {
       absorbedIds.add(u.id);
     }
@@ -1256,8 +1269,8 @@ export const attachPartition = (m: Model, parentId: string, childId: string, bou
           af.onDelete === fk.onDelete &&
           af.onUpdate === fk.onUpdate &&
           af.match === fk.match &&
-          af.deferrable === fk.deferrable &&
-          af.initiallyDeferred === fk.initiallyDeferred,
+          Boolean(af.deferrable) === Boolean(fk.deferrable) &&
+          Boolean(af.initiallyDeferred) === Boolean(fk.initiallyDeferred),
       )
     ) {
       absorbedIds.add(fk.id);
@@ -1420,7 +1433,9 @@ export const detachPartition = (m: Model, childId: string) => {
         name: '',
         nameMode: 'derived',
         columns: u.columns.map(mapCol),
-        nullsNotDistinct: u.nullsNotDistinct,
+        nullsNotDistinct: Boolean(u.nullsNotDistinct),
+        deferrable: Boolean(u.deferrable),
+        initiallyDeferred: Boolean(u.initiallyDeferred),
         comment: null,
       };
     }
@@ -1453,8 +1468,8 @@ export const detachPartition = (m: Model, childId: string) => {
         onDelete: fk.onDelete,
         onUpdate: fk.onUpdate,
         match: fk.match,
-        deferrable: fk.deferrable,
-        initiallyDeferred: fk.initiallyDeferred,
+        deferrable: Boolean(fk.deferrable),
+        initiallyDeferred: Boolean(fk.initiallyDeferred),
         comment: null,
       };
     }
@@ -2324,6 +2339,13 @@ export const addPrimaryKey = (
   const t = get(m, table, 'table');
   normalizePartitionFamily(m, table);
   checkCols(m, table, columns);
+  if (hasDuplicateIds(columns)) throw new EditError('主键列不能重复');
+  if (m.dialect !== 'mssql' && hasAnyKey(ext?.mssql as Record<string, unknown> | undefined)) {
+    throw new EditError('当前方言不支持 SQL Server 主键扩展选项');
+  }
+  if (m.dialect === 'mssql' && ext?.mssql?.clustered === true && hasOtherMssqlClustered(m, table, '')) {
+    throw new EditError(`表 ${t.name} 已存在 CLUSTERED 主键、唯一约束或索引，每表最多允许 1 个`);
+  }
   const genPkErr = checkGeneratedPrimaryKeyError(m, columns);
   if (genPkErr) throw new EditError(genPkErr);
   if (t.partitionBy !== null)
@@ -2376,7 +2398,7 @@ export const addPrimaryKey = (
   const o: PrimaryKey = {
     ...keyBase(table, id),
     kind: 'primaryKey',
-    columns,
+    columns: [...columns],
     ...(cleanedExt ? { ext: cleanedExt as PrimaryKeyExt } : {}),
   };
   m.objects[o.id] = o;
@@ -2388,26 +2410,37 @@ export const addPrimaryKey = (
 /**
  * 原子替换或清空表的主键：
  * - `columns` 为空时等价于删除主键（保留 WITHOUT ROWID 保护）；
- * - `columns` 非空且表已有主键时原地更新主键列（不经过无主键中间态，兼容 WITHOUT ROWID 表），
- *   并按需清理不再满足条件的 SQLite AUTOINCREMENT 标记及指向旧主键列的外部外键。
+ * - `columns` 非空且表已有主键时原地更新主键列与扩展（保留既有 ID、显式名与注释，兼容 WITHOUT ROWID 表），
+ *   并在破坏外键引用且无其他唯一键兜底时拒绝更新（P06）。
  */
 export const setPrimaryKey = (
   m: Model,
   table: string,
   columns: string[],
   id = newId(),
-  ext?: PrimaryKeyExt,
+  ext?: PrimaryKeyExt | null,
 ): string | null => {
   const existing = childrenOf(m, table, 'primaryKey')[0];
   if (columns.length === 0) {
     if (existing) dropKey(m, existing.id);
     return null;
   }
-  if (!existing) return addPrimaryKey(m, table, columns, id, ext);
+  if (!existing) return addPrimaryKey(m, table, columns, id, ext ?? undefined);
 
   const t = get(m, table, 'table');
   normalizePartitionFamily(m, table);
   checkCols(m, table, columns);
+  if (hasDuplicateIds(columns)) throw new EditError('主键列不能重复');
+  if (m.dialect !== 'mssql' && hasAnyKey(ext?.mssql as Record<string, unknown> | undefined)) {
+    throw new EditError('当前方言不支持 SQL Server 主键扩展选项');
+  }
+  if (
+    m.dialect === 'mssql' &&
+    ext?.mssql?.clustered === true &&
+    hasOtherMssqlClustered(m, table, existing.id)
+  ) {
+    throw new EditError(`表 ${t.name} 已存在 CLUSTERED 主键、唯一约束或索引，每表最多允许 1 个`);
+  }
   const genPkErr = checkGeneratedPrimaryKeyError(m, columns);
   if (genPkErr) throw new EditError(genPkErr);
   if (t.partitionBy !== null)
@@ -2425,6 +2458,11 @@ export const setPrimaryKey = (
       );
     }
   }
+  const blockingFk = findBlockingForeignKeyForPkUpdate(m, existing, columns);
+  if (blockingFk) {
+    throw new EditError(`该主键正被外键 ${blockingFk.name} 引用，请先修改或删除对应外键`);
+  }
+
   for (const c of columns) {
     const col = get(m, c, 'column');
     if (!col.notNull) {
@@ -2445,17 +2483,9 @@ export const setPrimaryKey = (
       }
     }
   }
-  for (const fk of all(m, 'foreignKey')) {
-    if (fk.refTable !== table) continue;
-    if (!keyColumnsSupportForeignKeyRef(m.dialect, existing.columns, fk.refColumns)) continue;
-    if (keyColumnsSupportForeignKeyRef(m.dialect, columns, fk.refColumns)) continue;
-    if (!hasOtherSupportingKeyForForeignKey(m, table, fk.refColumns, existing.id)) {
-      delete m.objects[fk.id];
-    }
-  }
   existing.columns = [...columns];
   if (ext !== undefined) {
-    const cleanedExt = cleanExt(ext);
+    const cleanedExt = cleanExt(ext ?? undefined);
     if (cleanedExt) existing.ext = cleanedExt as PrimaryKeyExt;
     else delete existing.ext;
   }
@@ -2464,29 +2494,68 @@ export const setPrimaryKey = (
   return existing.id;
 };
 
-export const addUnique = (
+export interface UniqueSpec {
+  columns: string[];
+  nullsNotDistinct?: boolean;
+  deferrable?: boolean;
+  initiallyDeferred?: boolean;
+  ext?: UniqueExt | null;
+}
+
+interface PreparedUniqueSpec {
+  columns: string[];
+  nullsNotDistinct: boolean;
+  deferrable: boolean;
+  initiallyDeferred: boolean;
+  ext: UniqueExt | undefined;
+}
+
+const prepareUniqueSpec = (
   m: Model,
   table: string,
-  columns: string[],
-  nullsNotDistinct = false,
-  id = newId(),
-  ext?: UniqueExt,
-): string => {
+  spec: UniqueSpec,
+  excludeId?: string,
+): PreparedUniqueSpec => {
+  const t = get(m, table, 'table');
+  normalizePartitionFamily(m, table);
+  checkCols(m, table, spec.columns);
+  if (hasDuplicateIds(spec.columns)) throw new EditError('唯一约束列不能重复');
+
+  const nullsNotDistinct = Boolean(spec.nullsNotDistinct);
+  const deferrable = Boolean(spec.deferrable);
+  const initiallyDeferred = Boolean(spec.initiallyDeferred);
+
   if (nullsNotDistinct && !getDialect(m.dialect).capabilities.nullsNotDistinct) {
     throw new EditError('当前方言不支持 NULLS NOT DISTINCT');
   }
-  const t = get(m, table, 'table');
-  normalizePartitionFamily(m, table);
-  checkCols(m, table, columns);
-  const genUqErr = checkGeneratedUniqueError(m, columns);
+  if ((deferrable || initiallyDeferred) && m.dialect !== 'pg') {
+    throw new EditError('当前方言不支持 DEFERRABLE 唯一约束');
+  }
+  if (initiallyDeferred && !deferrable) {
+    throw new EditError('INITIALLY DEFERRED 需要同时启用 DEFERRABLE');
+  }
+  if (m.dialect !== 'mssql' && hasAnyKey(spec.ext?.mssql as Record<string, unknown> | undefined)) {
+    throw new EditError('当前方言不支持 SQL Server 唯一约束扩展选项');
+  }
+
+  let ext: UniqueExt | undefined;
+  if (m.dialect === 'mssql') {
+    const clustered = spec.ext?.mssql?.clustered === true;
+    if (clustered && hasOtherMssqlClustered(m, table, excludeId ?? '')) {
+      throw new EditError(`表 ${t.name} 已存在 CLUSTERED 主键、唯一约束或索引，每表最多允许 1 个`);
+    }
+    if (clustered) ext = { mssql: { clustered: true } };
+  }
+
+  const genUqErr = checkGeneratedUniqueError(m, spec.columns);
   if (genUqErr) throw new EditError(genUqErr);
   if (t.partitionBy !== null)
-    assertPartitionConstraintCompat(requiredUniquePartitionKeys(m, table), 'unique', columns);
+    assertPartitionConstraintCompat(requiredUniquePartitionKeys(m, table), 'unique', spec.columns);
   if (m.dialect === 'sqlite') {
     const pk = childrenOf(m, table, 'primaryKey')[0];
     if (
       pk &&
-      isSqliteUniqueMergedIntoPk(t, pk.columns, columns, (cid) => {
+      isSqliteUniqueMergedIntoPk(t, pk.columns, spec.columns, (cid) => {
         const obj = find(m, cid);
         return obj?.kind === 'column' ? obj : undefined;
       })
@@ -2496,30 +2565,204 @@ export const addUnique = (
       );
     }
   }
-  const cleanedExt = cleanExt(ext);
+
+  return {
+    columns: [...spec.columns],
+    nullsNotDistinct,
+    deferrable,
+    initiallyDeferred,
+    ext,
+  };
+};
+
+export const addUnique = (
+  m: Model,
+  table: string,
+  columns: string[],
+  nullsNotDistinct = false,
+  id = newId(),
+  ext?: UniqueExt,
+  opts: { deferrable?: boolean; initiallyDeferred?: boolean; name?: string } = {},
+): string => {
+  const prepared = prepareUniqueSpec(m, table, {
+    columns,
+    nullsNotDistinct,
+    deferrable: opts.deferrable,
+    initiallyDeferred: opts.initiallyDeferred,
+    ext,
+  });
+  const explicitName = opts.name !== undefined ? opts.name : null;
+  if (explicitName !== null) assertIdent(m, explicitName, 'constraint');
   const o: Unique = {
     ...keyBase(table, id),
     kind: 'unique',
-    columns,
-    nullsNotDistinct,
-    ...(cleanedExt ? { ext: cleanedExt as UniqueExt } : {}),
+    columns: prepared.columns,
+    nullsNotDistinct: prepared.nullsNotDistinct,
+    deferrable: prepared.deferrable,
+    initiallyDeferred: prepared.initiallyDeferred,
+    ...(prepared.ext ? { ext: prepared.ext } : {}),
   };
   m.objects[o.id] = o;
-  refreshDerivedNames(m, table);
+  if (explicitName !== null) {
+    try {
+      renameKey(m, o.id, explicitName);
+    } catch (err) {
+      delete m.objects[o.id];
+      throw err;
+    }
+  } else {
+    refreshDerivedNames(m, table);
+  }
   return o.id;
 };
 
-export const addCheck = (m: Model, table: string, expr: string, id = newId(), noInherit = false): string => {
+/** 原子原地更新唯一约束（列集合、NULLS NOT DISTINCT、PG DEFERRABLE 与 MSSQL CLUSTERED），保留显式名与注释 */
+export const updateUnique = (m: Model, id: string, spec: UniqueSpec): void => {
+  const u = get(m, id, 'unique');
+  const prepared = prepareUniqueSpec(m, u.parent, spec, u.id);
+  const blockingFk = findBlockingForeignKeyForUniqueUpdate(m, u, prepared);
+  if (blockingFk) {
+    throw new EditError(`该唯一约束正被外键 ${blockingFk.name} 引用，请先修改或删除对应外键`);
+  }
+  u.columns = prepared.columns;
+  u.nullsNotDistinct = prepared.nullsNotDistinct;
+  u.deferrable = prepared.deferrable;
+  u.initiallyDeferred = prepared.initiallyDeferred;
+  if (prepared.ext) u.ext = prepared.ext;
+  else delete u.ext;
+  if (u.nameMode === 'derived') refreshDerivedNames(m, u.parent);
+};
+
+export interface CheckSpec {
+  expr: string;
+  noInherit?: boolean;
+}
+
+const prepareCheckSpec = (m: Model, table: string, spec: CheckSpec): { expr: string; noInherit: boolean } => {
   const t = get(m, table, 'table');
   normalizePartitionFamily(m, table);
+  if (!spec.expr.trim()) throw new EditError('CHECK 表达式不能为空');
+  const noInherit = Boolean(spec.noInherit);
+  if (noInherit && m.dialect !== 'pg') throw new EditError('当前方言不支持 CHECK NO INHERIT');
   if (noInherit && t.partitionBy !== null) throw new EditError('分区父表的 CHECK 约束不能设为 NO INHERIT');
-  checkExprColumns(m, table, expr);
-  const genCkErr = checkGeneratedCheckError(m, table, expr);
+  checkExprColumns(m, table, spec.expr);
+  const genCkErr = checkGeneratedCheckError(m, table, spec.expr);
   if (genCkErr) throw new EditError(genCkErr);
-  const o: Check = { ...keyBase(table, id), kind: 'check', expr, noInherit };
+  return { expr: spec.expr, noInherit };
+};
+
+export const addCheck = (
+  m: Model,
+  table: string,
+  expr: string,
+  id = newId(),
+  noInherit = false,
+  opts: { name?: string } = {},
+): string => {
+  const prepared = prepareCheckSpec(m, table, { expr, noInherit });
+  const explicitName = opts.name !== undefined ? opts.name : null;
+  if (explicitName !== null) assertIdent(m, explicitName, 'constraint');
+  const o: Check = {
+    ...keyBase(table, id),
+    kind: 'check',
+    expr: prepared.expr,
+    noInherit: prepared.noInherit,
+  };
   m.objects[o.id] = o;
-  refreshDerivedNames(m, table);
+  if (explicitName !== null) {
+    try {
+      renameKey(m, o.id, explicitName);
+    } catch (err) {
+      delete m.objects[o.id];
+      throw err;
+    }
+  } else {
+    refreshDerivedNames(m, table);
+  }
   return o.id;
+};
+
+/** 原子原地更新 CHECK 约束（表达式与 PG NO INHERIT），保留显式名与注释 */
+export const updateCheck = (m: Model, id: string, spec: CheckSpec): void => {
+  const ck = get(m, id, 'check');
+  const prepared = prepareCheckSpec(m, ck.parent, spec);
+  ck.expr = prepared.expr;
+  ck.noInherit = prepared.noInherit;
+  if (ck.nameMode === 'derived') refreshDerivedNames(m, ck.parent);
+};
+
+export interface ForeignKeySpec {
+  columns: string[];
+  refTable: string;
+  refColumns: string[];
+  onDelete?: ForeignKey['onDelete'];
+  onUpdate?: ForeignKey['onUpdate'];
+  match?: ForeignKey['match'];
+  deferrable?: boolean;
+  initiallyDeferred?: boolean;
+}
+
+interface PreparedForeignKeySpec {
+  columns: string[];
+  refTable: string;
+  refColumns: string[];
+  onDelete: ForeignKey['onDelete'];
+  onUpdate: ForeignKey['onUpdate'];
+  match: ForeignKey['match'];
+  deferrable: boolean;
+  initiallyDeferred: boolean;
+}
+
+const prepareForeignKeySpec = (m: Model, table: string, spec: ForeignKeySpec): PreparedForeignKeySpec => {
+  get(m, table, 'table');
+  const refT = get(m, spec.refTable, 'table');
+  normalizePartitionFamily(m, table);
+  normalizePartitionFamily(m, spec.refTable);
+  checkCols(m, table, spec.columns);
+  checkCols(m, spec.refTable, spec.refColumns);
+  if (spec.columns.length !== spec.refColumns.length) throw new EditError('两边列数必须相同');
+  if (!allowsDuplicateFkChildColumns(m.dialect) && hasDuplicateIds(spec.columns)) {
+    throw new EditError('外键列不能重复');
+  }
+  if (hasDuplicateIds(spec.refColumns)) throw new EditError('被引用列不能重复');
+
+  const onDelete = spec.onDelete ?? 'noAction';
+  const onUpdate = spec.onUpdate ?? 'noAction';
+  const match = spec.match ?? 'simple';
+  const deferrable = Boolean(spec.deferrable);
+  const initiallyDeferred = Boolean(spec.initiallyDeferred);
+
+  if (!isValidFkAction(m.dialect, onDelete)) {
+    throw new EditError(`当前方言不支持 ON DELETE ${onDelete}`);
+  }
+  if (!isValidFkAction(m.dialect, onUpdate)) {
+    throw new EditError(`当前方言不支持 ON UPDATE ${onUpdate}`);
+  }
+  if (match !== 'simple' && m.dialect !== 'pg') {
+    throw new EditError('当前方言不支持 MATCH FULL');
+  }
+  if ((deferrable || initiallyDeferred) && m.dialect !== 'pg' && m.dialect !== 'sqlite') {
+    throw new EditError('当前方言不支持 DEFERRABLE 外键约束');
+  }
+  if (initiallyDeferred && !deferrable) {
+    throw new EditError('INITIALLY DEFERRED 需要同时启用 DEFERRABLE');
+  }
+  if (!tableSupportsForeignKeyRef(m, spec.refTable, spec.refColumns)) {
+    throw new EditError(`目标表 ${refT.name} 上不存在匹配的主键、唯一约束或唯一索引来支撑该外键引用`);
+  }
+  const genFkErr = checkGeneratedForeignKeyError(m, table, spec.columns, spec.refColumns, onUpdate, onDelete);
+  if (genFkErr) throw new EditError(genFkErr);
+
+  return {
+    columns: [...spec.columns],
+    refTable: spec.refTable,
+    refColumns: [...spec.refColumns],
+    onDelete,
+    onUpdate,
+    match,
+    deferrable,
+    initiallyDeferred,
+  };
 };
 
 export const addForeignKey = (
@@ -2528,41 +2771,62 @@ export const addForeignKey = (
   columns: string[],
   refTable: string,
   refColumns: string[],
-  opts: Partial<
-    Pick<ForeignKey, 'onDelete' | 'onUpdate' | 'match' | 'deferrable' | 'initiallyDeferred'>
-  > = {},
+  opts: Partial<Pick<ForeignKey, 'onDelete' | 'onUpdate' | 'match' | 'deferrable' | 'initiallyDeferred'>> & {
+    name?: string;
+  } = {},
   id = newId(),
 ): string => {
-  normalizePartitionFamily(m, table);
-  normalizePartitionFamily(m, refTable);
-  checkCols(m, table, columns);
-  checkCols(m, refTable, refColumns);
-  if (columns.length !== refColumns.length) throw new EditError('两边列数必须相同');
-  const genFkErr = checkGeneratedForeignKeyError(
-    m,
-    table,
-    columns,
-    refColumns,
-    opts.onUpdate ?? 'noAction',
-    opts.onDelete ?? 'noAction',
-  );
-  if (genFkErr) throw new EditError(genFkErr);
-  const o: ForeignKey = {
-    ...keyBase(table, id),
-    kind: 'foreignKey',
+  const prepared = prepareForeignKeySpec(m, table, {
     columns,
     refTable,
     refColumns,
-    onDelete: 'noAction',
-    onUpdate: 'noAction',
-    match: 'simple',
-    deferrable: false,
-    initiallyDeferred: false,
-    ...opts,
+    onDelete: opts.onDelete,
+    onUpdate: opts.onUpdate,
+    match: opts.match,
+    deferrable: opts.deferrable,
+    initiallyDeferred: opts.initiallyDeferred,
+  });
+  const explicitName = opts.name !== undefined ? opts.name : null;
+  if (explicitName !== null) assertIdent(m, explicitName, 'constraint');
+  const o: ForeignKey = {
+    ...keyBase(table, id),
+    kind: 'foreignKey',
+    columns: prepared.columns,
+    refTable: prepared.refTable,
+    refColumns: prepared.refColumns,
+    onDelete: prepared.onDelete,
+    onUpdate: prepared.onUpdate,
+    match: prepared.match,
+    deferrable: prepared.deferrable,
+    initiallyDeferred: prepared.initiallyDeferred,
   };
   m.objects[o.id] = o;
-  refreshDerivedNames(m, table);
+  if (explicitName !== null) {
+    try {
+      renameKey(m, o.id, explicitName);
+    } catch (err) {
+      delete m.objects[o.id];
+      throw err;
+    }
+  } else {
+    refreshDerivedNames(m, table);
+  }
   return o.id;
+};
+
+/** 原子原地更新外键（列对、目标表/列、动作、PG MATCH 与 PG/SQLite DEFERRABLE），保留显式名与注释 */
+export const updateForeignKey = (m: Model, id: string, spec: ForeignKeySpec): void => {
+  const fk = get(m, id, 'foreignKey');
+  const prepared = prepareForeignKeySpec(m, fk.parent, spec);
+  fk.columns = prepared.columns;
+  fk.refTable = prepared.refTable;
+  fk.refColumns = prepared.refColumns;
+  fk.onDelete = prepared.onDelete;
+  fk.onUpdate = prepared.onUpdate;
+  fk.match = prepared.match;
+  fk.deferrable = prepared.deferrable;
+  fk.initiallyDeferred = prepared.initiallyDeferred;
+  if (fk.nameMode === 'derived') refreshDerivedNames(m, fk.parent);
 };
 
 export interface IndexSpec {
@@ -2875,13 +3139,16 @@ export const dropKey = (m: Model, id: string) => {
     }
   }
   if (o.kind === 'primaryKey' || o.kind === 'unique' || o.kind === 'index') {
+    const affected = affectedFkRefTables(m, o.parent);
     for (const fk of all(m, 'foreignKey')) {
-      if (fk.refTable !== o.parent) continue;
+      if (!affected.has(fk.refTable)) continue;
       const supported =
         o.kind === 'index'
           ? indexSupportsForeignKeyRef(m, o, fk.refColumns)
-          : keyColumnsSupportForeignKeyRef(m.dialect, o.columns, fk.refColumns);
-      if (supported && !hasOtherSupportingKeyForForeignKey(m, o.parent, fk.refColumns, o.id)) {
+          : o.kind === 'unique'
+            ? uniqueSupportsForeignKeyRef(m.dialect, o, fk.refColumns)
+            : keyColumnsSupportForeignKeyRef(m.dialect, o.columns, fk.refColumns);
+      if (supported && !hasOtherSupportingKeyForForeignKey(m, fk.refTable, fk.refColumns, o.id)) {
         delete m.objects[fk.id];
       }
     }
