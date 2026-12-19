@@ -2337,8 +2337,13 @@ const planWithIndexes = (
   );
   if (removedNeedTmp.length > 0) {
     const toNames = new Set<string>();
-    for (const o of Object.values(to.objects))
+    for (const o of Object.values(to.objects)) {
       for (const s of spacesOfTo(to, o)) toNames.add(`${s}\u0000${o.name}`);
+      if (o.kind === 'column' && o.identity?.sequenceName) {
+        const tbl = find(to, o.parent);
+        if (tbl?.kind === 'table') toNames.add(`rel:${tbl.parent}\u0000${o.identity.sequenceName}`);
+      }
+    }
     for (const it of items) {
       if (it.target) for (const s of it.spaces) toNames.add(`${s}\u0000${it.target}`);
     }
@@ -3091,6 +3096,23 @@ const planWithIndexes = (
     if (o.default && !same(c.default, o.default)) {
       c.default = clone(o.default);
       emitDefaultCascade(c, 'setDefault', `SET DEFAULT ${defaultOf(c)}`);
+    }
+  }
+  // e2. Issue #169：为即将新增 IDENTITY 的列先解除既有独立序列的 OWNED BY 归属（保留序列，绝不静默删除），
+  // 保证单步 serial → IDENTITY 严格按 DROP DEFAULT → ALTER SEQUENCE ... OWNED BY NONE → ADD GENERATED ... AS IDENTITY 执行
+  const gainingIdentity = new Set<string>();
+  for (const o of altered) {
+    const c = get(cur, o.id, 'column');
+    if (o.identity && !c.identity) gainingIdentity.add(o.id);
+  }
+  if (gainingIdentity.size > 0) {
+    for (const s of all(cur, 'sequence')) {
+      if (s.ownedBy === null || !gainingIdentity.has(s.ownedBy)) continue;
+      const targetSeq = inTo(s.id) ? to.objects[s.id] : undefined;
+      if (!targetSeq || (targetSeq.kind === 'sequence' && targetSeq.ownedBy !== s.ownedBy)) {
+        emit('sequenceOwnedBy', s.id, `ALTER SEQUENCE ${qname(cur, s)} OWNED BY NONE`);
+        s.ownedBy = null;
+      }
     }
   }
   // f. 加 identity、改 identity

@@ -1,3 +1,4 @@
+import { validateCollation } from '../collation.ts';
 import {
   colNamesOf,
   type DialectNaming,
@@ -315,6 +316,14 @@ const validateMssqlModel = (m: Model): string[] => {
           );
         }
         if (o.typeRef) errs.push(`列 ${o.name}：SQL Server 不支持枚举类型引用`);
+        if (o.collation !== null) {
+          if (o.generated !== null) {
+            errs.push(`列 ${o.name}：SQL Server 计算列不支持列级排序规则（COLLATE）`);
+          } else {
+            const collErr = validateCollation('mssql', o.collation).error;
+            if (collErr) errs.push(`列 ${o.name}：${collErr}`);
+          }
+        }
         const mssqlExt = o.ext?.mssql;
         if (mssqlExt?.identity) {
           if (!isMssqlIdentityEligibleType(o.type)) {

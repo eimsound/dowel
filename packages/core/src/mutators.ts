@@ -54,7 +54,7 @@ const sequenceOptionsArg = SequenceOptions.extend({
   start: text.nullable().default(null),
   cache: text.default('1'),
 });
-const sequenceOptionsPatchArg = z
+const identityOptionsArg = z
   .object({
     type: z.enum(['smallint', 'integer', 'bigint']).optional(),
     increment: text.optional(),
@@ -64,18 +64,28 @@ const sequenceOptionsPatchArg = z
     cache: text.optional(),
     cycle: z.boolean().optional(),
   })
-  .strict()
-  .refine(
-    (o) =>
-      o.type !== undefined ||
-      o.increment !== undefined ||
-      o.min !== undefined ||
-      o.max !== undefined ||
-      o.start !== undefined ||
-      o.cache !== undefined ||
-      o.cycle !== undefined,
-    { message: '至少需要提供一个要更新的序列选项' },
-  );
+  .strict();
+
+const columnIdentityArg = z
+  .object({
+    always: z.boolean(),
+    options: identityOptionsArg.optional(),
+    sequenceName: name.nullable().optional(),
+    sequenceNameMode: z.enum(['derived', 'explicit']).optional(),
+  })
+  .strict();
+
+const sequenceOptionsPatchArg = identityOptionsArg.refine(
+  (o) =>
+    o.type !== undefined ||
+    o.increment !== undefined ||
+    o.min !== undefined ||
+    o.max !== undefined ||
+    o.start !== undefined ||
+    o.cache !== undefined ||
+    o.cycle !== undefined,
+  { message: '至少需要提供一个要更新的序列选项' },
+);
 const partitionKeyArg = z
   .object({
     column: id.nullable().default(null),
@@ -89,9 +99,8 @@ const partitionKeyArg = z
 const partitionSpecArg = PartitionSpec.extend({
   keys: z.array(partitionKeyArg).min(1),
 });
-// setColumnExt / setPartitionBy 会整块提交子对象，此上限也会校验存量模型中原样带回的旧字段
-// （例如 Inspector 切换 MySQL UNSIGNED 时重发 ext.mysql.enumValues）；真实库中合法值远低于 100 万字符
-// （如 MySQL ENUM 单项最多 255 字符），可接受，不额外拆分局部校验。
+// setColumnExt / setPartitionBy 会整块提交子对象，此上限也会校验存量模型中原样带回的已弃用旧字段
+// （如 ext.mysql.enumValues / setValues）；真实库中合法值远低于 100 万字符，保留校验以兼容存量数据。
 const columnExtArg = ColumnExt.extend({
   mysql: MysqlColumnExt.extend({
     enumValues: z.array(text).optional(),
@@ -189,10 +198,7 @@ export const mutators = {
         typeRef: id.nullable().optional(),
         notNull: z.boolean().optional().describe(MSSQL_NOT_NULL_NOTE),
         default: columnDefaultArg.nullable().optional(),
-        identity: z
-          .object({ always: z.boolean(), options: sequenceOptionsArg.partial().optional() })
-          .nullable()
-          .optional(),
+        identity: columnIdentityArg.nullable().optional(),
         generated: z
           .object({ expr: text.min(1), stored: z.boolean() })
           .nullable()
@@ -217,10 +223,15 @@ export const mutators = {
   setNotNull: def(z.object({ id, notNull: z.boolean().describe(MSSQL_NOT_NULL_NOTE) }), (m, a) =>
     E.setNotNull(m, a.id, a.notNull),
   ),
+  renameNotNull: def(z.object({ id, name }), (m, a) => E.renameNotNull(m, a.id, a.name)),
+  resetNotNullName: def(z.object({ id }), (m, a) => E.resetNotNullName(m, a.id)),
+  setCollation: def(z.object({ id, collation: text.nullable() }), (m, a) =>
+    E.setCollation(m, a.id, a.collation),
+  ),
   setDefault: def(z.object({ id, default: columnDefaultArg.nullable() }), (m, a) =>
     E.setDefault(m, a.id, a.default),
   ),
-  setIdentity: def(z.object({ id, identity: z.object({ always: z.boolean() }).nullable() }), (m, a) =>
+  setIdentity: def(z.object({ id, identity: columnIdentityArg.nullable() }), (m, a) =>
     E.setIdentity(m, a.id, a.identity),
   ),
   setGenerated: def(z.object({ id, generated: columnGeneratedArg.nullable() }), (m, a) =>
@@ -316,6 +327,7 @@ export const PASTE_MUTATORS = [
   'setPartitionBy',
   'createPartition',
   'addColumn',
+  'renameNotNull',
   'setColumnExt',
   'addPrimaryKey',
   'addUnique',
@@ -354,6 +366,7 @@ const PASTE_CREATED_ONLY_OPS: ReadonlySet<string> = new Set([
   'setSequenceOwnedBy',
   'setTableExt',
   'setPartitionBy',
+  'renameNotNull',
   'setColumnExt',
   'renameKey',
   'setComment',

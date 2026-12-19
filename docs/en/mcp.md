@@ -173,7 +173,7 @@ Sections belong to the canvas layout only: they never enter the model, SQL, migr
 
 Besides the underlying operations, `ops` accepts two macros. The server expands them into underlying operations while simulating the call; they can be mixed with underlying operations in the same call and share the same `$ref` aliases. The call still produces a single commit, and canvas history and the stored commit only contain the expanded underlying operations. At most 500 underlying operations are allowed after expansion (`opCount` in the response).
 
-**`defineTable`** declares a whole table at once: columns (same fields as `addColumn`, plus `comment`; the array order is the column order), `primaryKey`, `uniques`, `checks`, `indexes`, `foreignKeys`, the table `comment` and `ext`, and optionally `partitionBy` / `partitions`. Constraints and indexes accept an explicit `name` and a `comment`. Every `id` is optional (generated automatically); use `"$ref:<alias>"` when you need to refer to the object later.
+**`defineTable`** declares a whole table at once: columns (same fields as `addColumn`, plus `comment` and PostgreSQL 18+ `notNullName`; the array order is the column order), `primaryKey`, `uniques`, `checks`, `indexes`, `foreignKeys`, the table `comment` and `ext`, and optionally `partitionBy` / `partitions`. Constraints and indexes accept an explicit `name` and a `comment`. Every `id` is optional (generated automatically); use `"$ref:<alias>"` when you need to refer to the object later.
 
 ```json
 {
@@ -212,15 +212,22 @@ Auto-increment per dialect: PostgreSQL uses the column's `identity`; SQL Server 
 
 SQLite column types are kept as declared (only uppercased with whitespace collapsed): `BIGINT`, `INT`, and `BOOLEAN` are not rewritten to `INTEGER`, and an `INT` or `BIGINT` single-column primary key is not a rowid alias and cannot use `ext.sqlite.autoincrement`. On non-STRICT tables, pass `type: ""` explicitly for an untyped column (BLOB affinity, unlike `ANY` or `TEXT`); omitting `type` in `defineTable` is still an error. STRICT tables accept only `INT`, `INTEGER`, `REAL`, `TEXT`, `BLOB`, and `ANY`. See [Database dialects](dialects.md#sqlite-features).
 
-**`alterColumn`** patches an existing column declaratively. `id` must be the ID of an existing column, or the `$ref` of a column created earlier in the same call — **never a column name**. Fields: `name`, `type` / `typeRef`, `notNull`, `default`, `identity`, `generated` (generated / computed column `{ expr, stored }`; `null` converts back to a regular column), `ext` (replaced as a whole; `null` clears it) and `comment`. Leave a field out to keep it; set it to `null` to clear it.
+**`alterColumn`** patches an existing column declaratively. `id` must be the ID of an existing column, or the `$ref` of a column created earlier in the same call — **never a column name**. Fields: `name`, `type` / `typeRef`, `notNull`, `notNullName` (PostgreSQL 18+ explicit `NOT NULL` constraint name; `null` resets to derived), `collation` (column collation; `null` or empty clears it; rejected on SQL Server computed columns), `default`, `identity` (full PostgreSQL `IDENTITY` config supporting `always`, `options`, `sequenceName`, and `sequenceNameMode`; `null` drops `IDENTITY`; enabling on a PG `serial` column automatically unbinds its owned sequence without deleting it), `generated` (generated / computed column `{ expr, stored }`; `null` converts back to a regular column), `ext` (replaced as a whole; `null` clears it) and `comment`. Leave a field out to keep it; set it to `null` to clear or reset it.
 
 `ext` is replaced as a whole: what you pass becomes the complete column ext, and `null` clears it. One exception on SQL Server: when the column still has a default after this `alterColumn` (judged after any `default` change in the same op; `default: null` drops the name) and its constraint uses an explicit name (`ext.mssql.defaultNameMode: "explicit"`), that name is kept automatically as long as `ext.mssql` does not set `defaultName` / `defaultNameMode`, so changing another option (such as `sparse`) does not rename it back to `DF_<table>_<column>`. Passing `ext: null`, or setting those fields, does what you ask.
 
 ```json
-{ "name": "alterColumn", "args": { "id": "0192…", "type": "bigint", "identity": { "always": false } } }
+{
+  "name": "alterColumn",
+  "args": {
+    "id": "0192…",
+    "type": "bigint",
+    "identity": { "always": false, "options": { "start": "100", "increment": "1" } }
+  }
+}
 ```
 
-The server expands it in a fixed, safe order: drop identity → clear the default → clear `generated` → rename → change the type → drop NOT NULL → (when setting `generated`) update `ext` → set `generated` → enable NOT NULL → set the default → set identity → change `ext` → change the comment, skipping any step whose value already matches. Turning a column with a default into an identity or generated column, or the other way round, therefore takes a single op. Setting both `identity` and `default`, `identity` with `notNull: false`, or `generated` with mutually exclusive attributes is an error.
+The server expands it in a fixed, safe order: drop identity → clear the default → clear `generated` → rename → change the type → drop NOT NULL → (when setting `generated`) update `ext` → set `generated` → set `collation` → enable NOT NULL → set the default → set identity → rename or reset the NOT NULL constraint → change `ext` → change the comment, skipping any step whose value already matches. Turning a column with a default into an identity or generated column, or the other way round, therefore takes a single op. Setting both `identity` and `default`, `identity` with `notNull: false`, or `generated` with mutually exclusive attributes is an error.
 
 **Error locations.** When a macro fails, the error carries `path` (where inside the macro) and `mutator` (the underlying operation that failed; absent when the arguments themselves are invalid) in addition to `index`, and the message starts with `ops[<index>] <path>`:
 

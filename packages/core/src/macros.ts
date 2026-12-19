@@ -22,7 +22,6 @@ import {
   type Obj,
   PartitionStrategy,
   PrimaryKeyExt,
-  SequenceOptions,
   TableExt,
   UniqueExt,
 } from './ir.ts';
@@ -38,7 +37,12 @@ import {
   pgSerialOf,
 } from './pg/serial.ts';
 import { getDialect } from './registry.ts';
-import { SQLITE_COLUMN_TYPE_NOTE, sqliteNormalizeType, validateSqliteColumnType } from './sqlite/types.ts';
+import {
+  SQLITE_COLUMN_TYPE_NOTE,
+  sqliteNormalizeCollation,
+  sqliteNormalizeType,
+  validateSqliteColumnType,
+} from './sqlite/types.ts';
 
 // ───── 公共类型 ─────
 
@@ -321,6 +325,27 @@ const macroDefault = z.union([
   z.object({ nextval: refSlot.describe('Sequence: ID / `$ref:<alias>` / `[schema.]name`') }).strict(),
 ]);
 
+const macroIdentityOptions = z
+  .object({
+    type: z.enum(['smallint', 'integer', 'bigint']).optional(),
+    increment: z.string().optional(),
+    min: z.string().nullable().optional(),
+    max: z.string().nullable().optional(),
+    start: z.string().nullable().optional(),
+    cache: z.string().optional(),
+    cycle: z.boolean().optional(),
+  })
+  .strict();
+
+const macroIdentity = z
+  .object({
+    always: z.boolean(),
+    options: macroIdentityOptions.optional(),
+    sequenceName: objectNameArg.nullable().optional(),
+    sequenceNameMode: z.enum(['derived', 'explicit']).optional(),
+  })
+  .strict();
+
 const macroColumn = z
   .object({
     id: newIdSlot,
@@ -333,10 +358,11 @@ const macroColumn = z
       ),
     typeRef: refSlot.nullable().optional().describe('PG enum: ID / `$ref:<alias>` / `[schema.]name`'),
     notNull: z.boolean().optional().describe(MSSQL_NOT_NULL_NOTE),
+    notNullName: objectNameArg
+      .optional()
+      .describe('PG 18+: explicit NOT NULL constraint name (expands to renameNotNull)'),
     default: macroDefault.nullable().optional(),
-    identity: z
-      .object({ always: z.boolean(), options: SequenceOptions.partial().strict().optional() })
-      .strict()
+    identity: macroIdentity
       .nullable()
       .optional()
       .describe('PG IDENTITY only (MSSQL uses ext.mssql.identity, MySQL ext.mysql.autoIncrement)'),
@@ -475,6 +501,8 @@ const ALTER_FIELDS = [
   'type',
   'typeRef',
   'notNull',
+  'notNullName',
+  'collation',
   'default',
   'identity',
   'generated',
@@ -498,8 +526,24 @@ export const alterColumnArgs = z
       .optional()
       .describe('PG enum: ID / `$ref:<alias>` / `[schema.]name`; null switches back to a plain type'),
     notNull: z.boolean().optional().describe(MSSQL_NOT_NULL_NOTE),
+    notNullName: objectNameArg
+      .nullable()
+      .optional()
+      .describe(
+        'PG 18+: explicit NOT NULL constraint name (expands to renameNotNull); null resets to derived name (resetNotNullName)',
+      ),
+    collation: z
+      .string()
+      .nullable()
+      .optional()
+      .describe('Column collation (null or empty string clears it; rejected on SQL Server computed columns)'),
     default: macroDefault.nullable().optional(),
-    identity: z.object({ always: z.boolean() }).strict().nullable().optional(),
+    identity: macroIdentity
+      .nullable()
+      .optional()
+      .describe(
+        'PG IDENTITY definition ({ always, options?, sequenceName?, sequenceNameMode? }); null drops IDENTITY. Enabling IDENTITY on a PG serial column automatically unbinds its owned sequence without deleting it',
+      ),
     generated: z
       .object({ expr: z.string().min(1), stored: z.boolean() })
       .strict()
@@ -606,6 +650,11 @@ const compileDefineTable = (m0: Model, a: DefineTableArgs, scope: RefScope, labe
     const hasGenerated = c.generated != null;
     const hasDefault = c.default != null;
     if (hasIdentity && m0.dialect !== 'pg') throw new MacroError(`${p}.identity`, identityHint(m0));
+    if (c.notNullName !== undefined) {
+      if (m0.dialect !== 'pg') throw new MacroError(`${p}.notNullName`, '当前方言不支持命名 NOT NULL 约束');
+      if (c.notNull === false)
+        throw new MacroError(`${p}.notNullName`, '非 NOT NULL 列不能命名 NOT NULL 约束');
+    }
     if (m0.dialect === 'pg' && c.typeRef == null) {
       const rawType = c.type ?? '';
       if (isPgSerialArrayType(rawType)) throw new MacroError(`${p}.type`, 'serial 不能用作数组类型');
@@ -730,6 +779,9 @@ const compileDefineTable = (m0: Model, a: DefineTableArgs, scope: RefScope, labe
         ext: cleanExt(ext),
       });
       m = yield step('addColumn', { table: tableId, column }, p, reads);
+      if (c.notNullName !== undefined) {
+        m = yield step('renameNotNull', { id, name: c.notNullName }, `${p}.notNullName`);
+      }
     }
 
     // 3. 分区键（在列之后、约束之前：违反分区键要求的约束会准确报错到对应约束）
@@ -966,6 +1018,15 @@ const compileAlterColumn = (m0: Model, a: AlterColumnArgs, scope: RefScope, labe
   if (a.identity != null && m0.dialect !== 'pg') throw new MacroError('identity', identityHint(m0));
   if (a.identity != null && a.default != null) throw new MacroError('', 'identity 列不能有默认值');
   if (a.identity != null && a.notNull === false) throw new MacroError('', 'identity 列必须 NOT NULL');
+  if (a.notNullName !== undefined && m0.dialect !== 'pg') {
+    throw new MacroError('notNullName', '当前方言不支持命名 NOT NULL 约束');
+  }
+  if (a.notNullName != null && a.notNull === false) {
+    throw new MacroError('notNullName', '取消 NOT NULL 时不能同时命名 NOT NULL 约束');
+  }
+  if (m0.dialect === 'mssql' && a.generated != null && a.collation != null && a.collation.trim() !== '') {
+    throw new MacroError('collation', 'SQL Server 计算列不支持列级排序规则（COLLATE）');
+  }
   if (a.generated != null) {
     if (!a.generated.expr.trim()) throw new MacroError('generated.expr', '生成列表达式不能为空');
     if (a.default != null) throw new MacroError('', '生成列不能有默认值');
@@ -1117,6 +1178,15 @@ const compileAlterColumn = (m0: Model, a: AlterColumnArgs, scope: RefScope, labe
         'generated',
       );
     }
+    // 8b. 排序规则（在设类型、清/设生成列之后执行，兼容 SQL Server 取消计算列并设排序规则）
+    if (a.collation !== undefined) {
+      const nextColl = a.collation === null || !a.collation.trim() ? null : a.collation.trim();
+      const cmpColl =
+        m.dialect === 'sqlite' && nextColl !== null ? sqliteNormalizeCollation(nextColl) : nextColl;
+      if (cmpColl !== col().collation) {
+        m = yield step('setCollation', { id: colId, collation: nextColl }, 'collation');
+      }
+    }
     // 9. 启用 NOT NULL（后于设置生成列，允许 SQL Server 从非 PERSISTED 切为 PERSISTED 时同时开启 NOT NULL）
     if (a.notNull === true && !col().notNull) {
       m = yield step('setNotNull', { id: colId, notNull: true }, 'notNull');
@@ -1128,11 +1198,42 @@ const compileAlterColumn = (m0: Model, a: AlterColumnArgs, scope: RefScope, labe
         m = yield step('setDefault', { id: colId, default: r.value }, 'default', r.reads);
       }
     }
-    // 11. 设置 identity
+    // 11. 设置 / 更新 identity（支持 always、options、sequenceName、sequenceNameMode）
     if (a.identity != null) {
       const cur = col().identity;
-      if (!cur || cur.always !== a.identity.always) {
-        m = yield step('setIdentity', { id: colId, identity: { always: a.identity.always } }, 'identity');
+      const optPatch = a.identity.options;
+      const optsChanged =
+        optPatch !== undefined &&
+        (!cur ||
+          (optPatch.type !== undefined && optPatch.type !== cur.options.type) ||
+          (optPatch.increment !== undefined && optPatch.increment.trim() !== cur.options.increment) ||
+          (optPatch.min !== undefined && (optPatch.min?.trim() || null) !== cur.options.min) ||
+          (optPatch.max !== undefined && (optPatch.max?.trim() || null) !== cur.options.max) ||
+          (optPatch.start !== undefined && (optPatch.start?.trim() || null) !== cur.options.start) ||
+          (optPatch.cache !== undefined && optPatch.cache.trim() !== cur.options.cache) ||
+          (optPatch.cycle !== undefined && optPatch.cycle !== cur.options.cycle));
+      const nameChanged =
+        a.identity.sequenceName !== undefined &&
+        (!cur ||
+          (a.identity.sequenceName === null
+            ? cur.sequenceNameMode !== 'derived'
+            : cur.sequenceName !== a.identity.sequenceName || cur.sequenceNameMode !== 'explicit'));
+      const modeChanged =
+        a.identity.sequenceNameMode !== undefined &&
+        (!cur || cur.sequenceNameMode !== a.identity.sequenceNameMode);
+      if (!cur || cur.always !== a.identity.always || optsChanged || nameChanged || modeChanged) {
+        m = yield step('setIdentity', { id: colId, identity: a.identity }, 'identity');
+      }
+    }
+    // 11b. PG 18+ NOT NULL 约束命名（在 setNotNull / setColumnType(serial) / setIdentity 之后执行）
+    if (a.notNullName !== undefined) {
+      const c = col();
+      if (a.notNullName === null) {
+        if (c.notNullNameMode === 'explicit') {
+          m = yield step('resetNotNullName', { id: colId }, 'notNullName');
+        }
+      } else if (c.notNullName !== a.notNullName || c.notNullNameMode !== 'explicit') {
+        m = yield step('renameNotNull', { id: colId, name: a.notNullName }, 'notNullName');
       }
     }
     // 12. 列扩展（整体替换；MSSQL 比较时忽略自动推导的默认约束名，并自动保留显式默认约束名）
@@ -1169,7 +1270,7 @@ export const macros = {
   }),
   alterColumn: macroDef({
     args: alterColumnArgs,
-    description: `Macro: declaratively patch an existing column (name, type / typeRef, notNull, default, identity, generated, ext, comment; omitted = unchanged, null = clear). \`id\` must be an existing column ID or a \`$ref:<alias>\` created earlier in this batch — never a name; the references typeRef / default.nextval may also be ID, \`$ref\` or \`[schema.]name\`. \`ext\` replaces the whole column ext (null clears it); on SQL Server an explicit default-constraint name is kept automatically unless ext.mssql sets defaultName / defaultNameMode. Expands safely in the order: drop identity → clear default → clear generated → renameColumn → setColumnType → clear notNull → clear conflicting ext (when setting generated) → set generated → set notNull → set default → set identity → setColumnExt → setComment; steps whose value already matches are skipped. ${PG_SERIAL_TYPE_NOTE} ${SQLITE_COLUMN_TYPE_NOTE}`,
+    description: `Macro: declaratively patch an existing column (name, type / typeRef, notNull, notNullName, collation, default, identity, generated, ext, comment; omitted = unchanged, null = clear/reset). \`id\` must be an existing column ID or a \`$ref:<alias>\` created earlier in this batch — never a name; the references typeRef / default.nextval may also be ID, \`$ref\` or \`[schema.]name\`. \`ext\` replaces the whole column ext (null clears it); on SQL Server an explicit default-constraint name is kept automatically unless ext.mssql sets defaultName / defaultNameMode. Expands safely in the order: drop identity → clear default → clear generated → renameColumn → setColumnType → clear notNull → clear conflicting ext (when setting generated) → set generated → set collation → set notNull → set default → set identity → renameNotNull / resetNotNullName → setColumnExt → setComment; steps whose value already matches are skipped. ${PG_SERIAL_TYPE_NOTE} ${SQLITE_COLUMN_TYPE_NOTE}`,
     compile: compileAlterColumn,
   }),
 };

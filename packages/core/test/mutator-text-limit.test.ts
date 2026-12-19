@@ -258,6 +258,42 @@ describe('mutator 自由文本字段上限', () => {
       },
     });
 
+    // setCollation / setIdentity.options 同样受限于 MAX_TEXT_ARG_LENGTH
+    runMutator(m, 'addColumn', { table: t, column: { id: 'c_txt', name: 'txt', type: 'text' } });
+    expect(() => runMutator(m, 'setCollation', { id: 'c_txt', collation: overLimit('a') })).toThrow(
+      tooLongMsg,
+    );
+
+    runMutator(m, 'addColumn', { table: t, column: { id: 'c_id_lim', name: 'id_lim', type: 'bigint' } });
+    for (const field of ['increment', 'min', 'max', 'start', 'cache'] as const) {
+      expect(() =>
+        runMutator(m, 'setIdentity', {
+          id: 'c_id_lim',
+          identity: { always: false, options: { [field]: overLimit('1') } },
+        }),
+      ).toThrow(tooLongMsg);
+    }
+    runMutator(m, 'setIdentity', {
+      id: 'c_id_lim',
+      identity: {
+        always: false,
+        options: {
+          increment: atLimit('1'),
+          min: atLimit('1'),
+          max: atLimit('999'),
+          start: atLimit('1'),
+          cache: atLimit('1'),
+        },
+      },
+    });
+    expect((m.objects.c_id_lim as { identity?: { options?: unknown } }).identity?.options).toMatchObject({
+      increment: '1',
+      min: '1',
+      max: '999',
+      start: '1',
+      cache: '1',
+    });
+
     expect(() =>
       runMutator(m, 'addColumn', {
         table: t,

@@ -1,4 +1,5 @@
 export * from './clipboard.ts';
+export * from './collation.ts';
 export * from './dialect.ts';
 export {
   DERIVED_NAME_WORK_BUDGET,

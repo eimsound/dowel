@@ -173,7 +173,7 @@ claude mcp add --transport http --scope user dowel https://dowel.example.com/api
 
 `ops` 里除了底层操作，还可以写两个复合宏。它们由服务端在预演时展开成底层操作，可以和底层操作混排在同一次调用里，共用同一套 `$ref` 别名；整次调用仍然只产生一个提交，画布修改历史和提交记录里看到的都是展开后的底层操作。展开后的底层操作总数最多 500 个（即响应里的 `opCount`）。
 
-**`defineTable`**：一次声明整张表，包括列（字段与 `addColumn` 相同，另可写 `comment`；列顺序就是数组顺序）、`primaryKey`、`uniques`、`checks`、`indexes`、`foreignKeys`、表 `comment`、`ext`，以及可选的 `partitionBy` / `partitions`。约束和索引可以写 `name`（显式名）与 `comment`。各对象的 `id` 都可以省略（自动生成），需要在后面引用时写 `"$ref:<别名>"`。
+**`defineTable`**：一次声明整张表，包括列（字段与 `addColumn` 相同，另可写 `comment` 与 PostgreSQL 18+ `notNullName`；列顺序就是数组顺序）、`primaryKey`、`uniques`、`checks`、`indexes`、`foreignKeys`、表 `comment`、`ext`，以及可选的 `partitionBy` / `partitions`。约束和索引可以写 `name`（显式名）与 `comment`。各对象的 `id` 都可以省略（自动生成），需要在后面引用时写 `"$ref:<别名>"`。
 
 ```json
 {
@@ -212,15 +212,22 @@ claude mcp add --transport http --scope user dowel https://dowel.example.com/api
 
 SQLite 的列类型按写入的声明保留（只做大写与空白压缩），`BIGINT`、`INT`、`BOOLEAN` 不会被换成 `INTEGER`；`INT` / `BIGINT` 单列主键不是 rowid 别名，不能加 `ext.sqlite.autoincrement`。非 STRICT 表里显式传 `type: ""` 表示无类型列（BLOB 亲和性，与 `ANY`、`TEXT` 不同）；`defineTable` 省略 `type` 仍会报缺少类型；STRICT 表只接受 `INT`、`INTEGER`、`REAL`、`TEXT`、`BLOB`、`ANY`。详见[数据库方言](dialects.md#sqlite-features)。
 
-**`alterColumn`**：声明式地修改一个已有列。`id` 必须是已有列的 ID，或本次调用里前面新建的列的 `$ref`，**不接受列名**。可改字段：`name`、`type` / `typeRef`、`notNull`、`default`、`identity`、`generated`（生成/计算列定义 `{ expr, stored }`，`null` 转回普通列）、`ext`（整体替换，`null` 清空）、`comment`；不写表示不改，写 `null` 表示清除。
+**`alterColumn`**：声明式地修改一个已有列。`id` 必须是已有列的 ID，或本次调用里前面新建的列的 `$ref`，**不接受列名**。可改字段：`name`、`type` / `typeRef`、`notNull`、`notNullName`（PostgreSQL 18+ `NOT NULL` 约束显式名，`null` 恢复推导名）、`collation`（列排序规则，`null` 或空串清空；SQL Server 计算列不可设置）、`default`、`identity`（PostgreSQL `IDENTITY` 完整配置，支持 `always`、`options`、`sequenceName` 与 `sequenceNameMode`，`null` 取消自增；对 `serial` 列启用时自动解绑归属序列但不删序列）、`generated`（生成/计算列定义 `{ expr, stored }`，`null` 转回普通列）、`ext`（整体替换，`null` 清空）、`comment`；不写表示不改，写 `null` 表示清除或重置。
 
 `ext` 是整体替换：传入的内容就是改完后的完整列扩展，`null` 清空。SQL Server 有一个例外：本次修改后列仍有默认值（按同一个 `alterColumn` 里改完 `default` 之后的结果判断；`default: null` 清掉默认值时不保留）、且默认约束用的是显式名（`ext.mssql.defaultNameMode: "explicit"`）时，只要你没在 `ext.mssql` 里写 `defaultName` / `defaultNameMode`，原来的显式名会自动保留，不会因为改了别的扩展项（如 `sparse`）被改回 `DF_<表>_<列>`；传 `ext: null` 或显式写这两个字段时按你的要求处理。
 
 ```json
-{ "name": "alterColumn", "args": { "id": "0192…", "type": "bigint", "identity": { "always": false } } }
+{
+  "name": "alterColumn",
+  "args": {
+    "id": "0192…",
+    "type": "bigint",
+    "identity": { "always": false, "options": { "start": "100", "increment": "1" } }
+  }
+}
 ```
 
-服务端按固定的安全顺序展开：取消 identity → 清除默认值 → 清除生成列 → 改名 → 改类型 → 取消 NOT NULL →（若要设为生成列）先更新 `ext` → 设置生成列 → 启用 NOT NULL → 设默认值 → 设 identity → 改 `ext` → 改注释；值已经一致的步骤直接跳过。所以把有默认值的列改成 identity / 生成列、或者反过来，都可以一步写完。同时写 `identity` 和 `default`、`identity` 配 `notNull: false`、或把 `generated` 与互斥属性同时传入都会直接报错。
+服务端按固定的安全顺序展开：取消 identity → 清除默认值 → 清除生成列 → 改名 → 改类型 → 取消 NOT NULL →（若要设为生成列）先更新 `ext` → 设置生成列 → 修改排序规则 → 启用 NOT NULL → 设默认值 → 设 identity → 命名或重置 NOT NULL 约束 → 改 `ext` → 改注释；值已经一致的步骤直接跳过。所以把有默认值的列改成 identity / 生成列、或者反过来，都可以一步写完。同时写 `identity` 和 `default`、`identity` 配 `notNull: false`、或把 `generated` 与互斥属性同时传入都会直接报错。
 
 **错误定位**：宏出错时，错误里除了 `index`，还有 `path`（宏内的位置）和 `mutator`（出错的底层操作；参数本身不合法时没有），消息以 `ops[<index>] <path>` 开头，例如：
 

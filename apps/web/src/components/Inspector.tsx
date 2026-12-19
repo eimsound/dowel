@@ -67,10 +67,11 @@ import {
   Trash2,
   Unlink,
 } from 'lucide-react';
-import { type HTMLAttributes, memo, type ReactNode, useId, useMemo, useRef, useState } from 'react';
+import { memo, type ReactNode, useId, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { api } from '../api.ts';
+import { planMysqlNumericFlagToggle } from '../column-advanced.ts';
 import { dialectUiSpec } from '../dialects.ts';
 import {
   canClearGeneratedColumn,
@@ -102,10 +103,17 @@ import {
 import type { Workspace } from '../workspace.ts';
 import { isUntypedColumn, shortType, typeLabel } from './Canvas.tsx';
 import {
+  ColumnCollationEditor,
+  ColumnDefaultEditor,
+  PgIdentityOptionsEditor,
+  PgNotNullNameEditor,
+} from './ColumnAdvancedSection.tsx';
+import {
   ColumnNotNullBadge,
   ColumnNotNullCheckbox,
   ColumnNotNullInferredHint,
 } from './ColumnNullability.tsx';
+import { Field, Labeled } from './InspectorField.tsx';
 import { Modal } from './Modal.tsx';
 import { Banner, cx, Empty, IconButton, Menu, type MenuItem, Sql } from './ui.tsx';
 
@@ -118,129 +126,6 @@ export interface ClipCtx {
 }
 
 type Ctx = { ws: Workspace; model: Model; readOnly: boolean; modelIndex?: ModelIndex; clip?: ClipCtx };
-
-/** 失焦或回车时提交，Esc 放弃；传入 validate 时仅在失焦/提交时校验并在输入时清除错误 */
-const Field = ({
-  value,
-  onCommit,
-  label,
-  basisIds,
-  ws,
-  name,
-  list,
-  placeholder,
-  mono,
-  inputMode,
-  className,
-  autoFocus,
-  disabled,
-  describedBy,
-  validate,
-}: {
-  value: string;
-  onCommit: (v: string, basis: Versions) => void;
-  label: string;
-  basisIds: string[];
-  ws: Workspace;
-  name?: string;
-  list?: string;
-  placeholder?: string;
-  mono?: boolean;
-  inputMode?: HTMLAttributes<HTMLInputElement>['inputMode'];
-  className?: string;
-  autoFocus?: boolean;
-  disabled?: boolean;
-  describedBy?: string;
-  validate?: (trimmed: string) => string | null;
-}) => {
-  const errId = useId();
-  const [draft, setDraft] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const basis = useRef<Versions>({});
-  const draftBaseValue = useRef<string | null>(null);
-  const cancelled = useRef(false);
-  const ariaDescribedBy = [describedBy, error ? errId : null].filter(Boolean).join(' ') || undefined;
-  return (
-    <>
-      <input
-        name={name}
-        aria-label={label}
-        aria-invalid={error ? true : undefined}
-        aria-describedby={ariaDescribedBy}
-        value={draft ?? value}
-        list={list}
-        placeholder={placeholder}
-        inputMode={inputMode}
-        autoFocus={autoFocus}
-        disabled={disabled}
-        autoCapitalize={mono ? 'none' : undefined}
-        autoCorrect={mono ? 'off' : undefined}
-        spellCheck={false}
-        className={cx('input', mono && 'font-mono', className)}
-        onFocus={() => {
-          cancelled.current = false;
-          if (draft === null) {
-            setDraft(value);
-            draftBaseValue.current = value;
-            basis.current = ws.client.basisOf(basisIds);
-          } else if (value === draftBaseValue.current) {
-            basis.current = ws.client.basisOf(basisIds);
-          }
-        }}
-        onChange={(e) => {
-          setDraft(e.target.value);
-          if (error) setError(null);
-        }}
-        onKeyDown={(e) => {
-          // 输入法组字中按回车是确认候选词，不是提交（Safari / 部分安卓只给 keyCode 229）
-          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-          if (e.key === 'Enter') e.currentTarget.blur();
-          if (e.key === 'Escape') {
-            cancelled.current = true;
-            setError(null);
-            e.currentTarget.blur();
-          }
-        }}
-        onBlur={() => {
-          if (cancelled.current || draft === null) {
-            setDraft(null);
-            draftBaseValue.current = null;
-            setError(null);
-            return;
-          }
-          if (draft !== value) {
-            const err = validate?.(draft.trim()) ?? null;
-            if (err) {
-              setError(err);
-              return;
-            }
-            setError(null);
-            onCommit(draft, basis.current);
-          } else {
-            setError(null);
-          }
-          setDraft(null);
-          draftBaseValue.current = null;
-        }}
-      />
-      {error && (
-        <p id={errId} className="hint error">
-          {error}
-        </p>
-      )}
-    </>
-  );
-};
-
-/** 带可见标签的字段（标签只给视觉用户，输入框自己的 aria-label 更具体） */
-const Labeled = ({ label, children }: { label: string; children: ReactNode }) => (
-  <div className="field">
-    <span className="label" aria-hidden="true">
-      {label}
-    </span>
-    {children}
-  </div>
-);
 
 const Section = ({
   title,
@@ -1133,10 +1018,12 @@ const TableInspector = ({
       autoIncrement: boolean;
       onUpdateCurrentTimestamp: boolean;
       charset: string;
+      enumValues: string[];
+      setValues: string[];
     }>,
     basis?: Versions,
   ) => {
-    const nextMysql = { ...c.ext?.mysql, ...patch };
+    const nextMysql = { ...c.ext?.mysql, enumValues: undefined, setValues: undefined, ...patch };
     ws.act('setColumnExt', { id: c.id, ext: { ...c.ext, mysql: nextMysql } }, basis);
   };
   const updateMssqlColumnExt = (
@@ -1193,8 +1080,6 @@ const TableInspector = ({
       setFocusNew(id);
     }
   };
-  const defaultText = (c: Column) =>
-    c.default ? ('expr' in c.default ? c.default.expr : `nextval(${name(c.default.nextval)})`) : '';
 
   const openStrategyEditor = () => {
     const curSpec = spec;
@@ -1527,8 +1412,9 @@ const TableInspector = ({
             const isPk = !!pk?.columns.includes(c.id);
             const isPartKey = partKeyCols.has(c.id);
             const mysqlSplit = open && model.dialect === 'mysql' ? splitMysqlTypeModifiers(c.type) : null;
+            const isMysqlZerofill = !!mysqlSplit && !!(c.ext?.mysql?.zerofill || mysqlSplit.zerofill);
             const isMysqlUnsigned =
-              !!mysqlSplit && !!(c.ext?.mysql?.unsigned || mysqlSplit.unsigned || c.ext?.mysql?.zerofill);
+              !!mysqlSplit && !!(c.ext?.mysql?.unsigned || mysqlSplit.unsigned || isMysqlZerofill);
             // PG serial 形态（整数类型 + 默认值指向序列 + 序列归属此列）：折叠行显示 serial，类型框显示 serial (integer)
             const serial = columnSerial(model, c);
             const rowType = serial ? serial.kind : shortType(typeLabel(model, c));
@@ -1733,29 +1619,7 @@ const TableInspector = ({
                       </p>
                     )}
                     {isPartKey && <p className="hint">{t('part.keyColLockedHint')}</p>}
-                    <Labeled label={t('insp.default')}>
-                      <Field
-                        ws={ws}
-                        label={`${t('insp.default')} ${c.name}`}
-                        placeholder={t('insp.none')}
-                        value={defaultText(c)}
-                        basisIds={[c.id]}
-                        mono
-                        disabled={
-                          c.generated !== null ||
-                          !!c.ext?.mysql?.autoIncrement ||
-                          !!c.ext?.mssql?.identity ||
-                          (model.dialect === 'mssql' && !!c.ext?.mssql?.sparse)
-                        }
-                        onCommit={(v, b) => {
-                          const trimmed = v.trim();
-                          // 只在原值前后加了空格：不提交（否则 nextval(序列) 的显示文字会被当成表达式写回，丢掉对序列的引用）
-                          if (trimmed === defaultText(c)) return;
-                          if (trimmed && model.dialect === 'mssql' && !!c.ext?.mssql?.sparse) return;
-                          ws.act('setDefault', { id: c.id, default: trimmed ? { expr: trimmed } : null }, b);
-                        }}
-                      />
-                    </Labeled>
+                    <ColumnDefaultEditor ws={ws} model={model} column={c} readOnly={locked} />
                     <ColumnGeneratedEditor
                       ws={ws}
                       model={model}
@@ -1797,15 +1661,13 @@ const TableInspector = ({
                         }
                       }}
                     />
-                    {c.collation !== null && (
-                      <div className="space-y-0.5 rounded-sm border border-border bg-surface px-2 py-1.5">
-                        <div className="flex items-center justify-between gap-1.5">
-                          <span className="label m-0">{t('insp.collation')}</span>
-                          <span className="truncate font-mono text-xs text-text-2">{c.collation}</span>
-                        </div>
-                        <p className="hint m-0">{t('insp.collationReadonlyHint')}</p>
-                      </div>
-                    )}
+                    <ColumnCollationEditor
+                      ws={ws}
+                      model={model}
+                      column={c}
+                      isPartKey={isPartKey}
+                      readOnly={locked}
+                    />
                     <div className="flex items-center gap-1">
                       <div className="checks flex-1">
                         <ColumnNotNullCheckbox
@@ -1957,6 +1819,25 @@ const TableInspector = ({
                       id={hintInferredId}
                       text={t('insp.notNullInferredHint')}
                     />
+                    {model.dialect === 'pg' && c.identity !== null && (
+                      <PgIdentityOptionsEditor
+                        ws={ws}
+                        model={model}
+                        column={c}
+                        tableId={table.id}
+                        readOnly={locked}
+                      />
+                    )}
+                    {model.dialect === 'pg' && c.notNull && (
+                      <PgNotNullNameEditor
+                        ws={ws}
+                        model={model}
+                        column={c}
+                        tableId={table.id}
+                        targetPgMajor={project.targetPgMajor}
+                        readOnly={locked}
+                      />
+                    )}
                     {showNotRowidAliasHint && (
                       <p className="hint m-0">{t('insp.sqliteNotRowidAliasHint', { type: c.type })}</p>
                     )}
@@ -1971,26 +1852,47 @@ const TableInspector = ({
                                 !isMysqlUnsigned && (c.generated !== null || !isMysqlUnsignedEligible(c.type))
                               }
                               onChange={(e) => {
-                                const on = e.target.checked;
-                                if (on) {
-                                  updateMysqlColumnExt(c, { unsigned: true });
-                                } else {
-                                  if (mysqlSplit.unsigned || mysqlSplit.zerofill) {
-                                    if (
-                                      !ws.act('setColumnType', {
-                                        id: c.id,
-                                        type: mysqlSplit.baseType,
-                                        typeRef: c.typeRef,
-                                      })
-                                    ) {
-                                      return;
-                                    }
+                                const plan = planMysqlNumericFlagToggle(c, 'unsigned', e.target.checked);
+                                if (plan.nextType !== null) {
+                                  if (
+                                    !ws.act('setColumnType', {
+                                      id: c.id,
+                                      type: plan.nextType,
+                                      typeRef: c.typeRef,
+                                    })
+                                  ) {
+                                    return;
                                   }
-                                  updateMysqlColumnExt(c, { unsigned: undefined, zerofill: undefined });
                                 }
+                                updateMysqlColumnExt(c, plan.extPatch);
                               }}
                             />
                             {t('insp.mysqlUnsigned')}
+                          </label>
+                          <label>
+                            <input
+                              type="checkbox"
+                              checked={isMysqlZerofill}
+                              disabled={
+                                !isMysqlZerofill && (c.generated !== null || !isMysqlUnsignedEligible(c.type))
+                              }
+                              onChange={(e) => {
+                                const plan = planMysqlNumericFlagToggle(c, 'zerofill', e.target.checked);
+                                if (plan.nextType !== null) {
+                                  if (
+                                    !ws.act('setColumnType', {
+                                      id: c.id,
+                                      type: plan.nextType,
+                                      typeRef: c.typeRef,
+                                    })
+                                  ) {
+                                    return;
+                                  }
+                                }
+                                updateMysqlColumnExt(c, plan.extPatch);
+                              }}
+                            />
+                            {t('insp.mysqlZerofill')}
                           </label>
                           <label>
                             <input
