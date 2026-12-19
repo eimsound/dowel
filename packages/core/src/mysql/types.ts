@@ -252,6 +252,24 @@ export const isMysqlAutoIncrementType = (type: string): boolean => {
   );
 };
 
+/** 是否为支持 UNSIGNED / ZEROFILL 修饰符的 MySQL 数值类型 */
+export const isMysqlUnsignedEligibleType = (type: string): boolean => {
+  const base = splitMysqlTypeModifiers(type)
+    .baseType.replace(/\([^)]*\)/, '')
+    .trim()
+    .toLowerCase();
+  return (
+    base === 'tinyint' ||
+    base === 'smallint' ||
+    base === 'mediumint' ||
+    base === 'int' ||
+    base === 'bigint' ||
+    base === 'decimal' ||
+    base === 'float' ||
+    base === 'double'
+  );
+};
+
 /** 是否为数值类型（用于判断 information_schema.COLUMN_DEFAULT 是否无需引号） */
 export const isMysqlNumericType = (type: string): boolean => {
   const base = splitMysqlTypeModifiers(type)

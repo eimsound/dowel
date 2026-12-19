@@ -186,7 +186,7 @@ const definition = (o: Obj, m: Model): unknown => {
     case 'column':
       return [
         o.generated ? null : mssqlNormalizeType(o.type),
-        o.collation,
+        o.generated ? null : o.collation,
         // 有效可空性（显式 NOT NULL 或引擎推断的非空，ADR 0019）；系统目录分不出两者，所以只比有效值
         mssqlEffectiveNotNull(o),
         o.default,

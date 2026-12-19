@@ -394,7 +394,10 @@ export const readMssqlSnapshot = async (db: Db, only?: string[] | null): Promise
     if (!tbl) continue;
     colNameById.set(`${objId}:${Number(r.columnId)}`, r.name);
     const collation =
-      r.collationName && dbCollation && r.collationName.toLowerCase() !== dbCollation.toLowerCase()
+      !r.isComputed &&
+      r.collationName &&
+      dbCollation &&
+      r.collationName.toLowerCase() !== dbCollation.toLowerCase()
         ? r.collationName
         : null;
     tbl.columns[r.name] = {

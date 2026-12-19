@@ -3506,4 +3506,124 @@ describe.each([
       expect((after3.model.objects[totalId] as { default?: unknown }).default).toEqual({ expr: '0' });
     },
   );
+
+  test.skipIf(skip)(
+    'setCollation / setIdentity(完整选项 + #169 解绑) / renameNotNull / resetNotNullName 通过 MCP 暴露并原子生效（#169 / #225）',
+    async () => {
+      const f = await setupEnv();
+      const tokAlice = await f.issueToken(f.alice.id, ['read', 'write']);
+
+      const lm = await f.callTool(tokAlice.token, 'list_mutators', {
+        names: ['setCollation', 'setIdentity', 'renameNotNull', 'resetNotNullName', 'alterColumn'],
+      });
+      expect(lm.isError).toBeFalsy();
+      const mutatorList = lm.structuredContent!.mutators as {
+        name: string;
+        kind: string;
+        description: string;
+        argsSchema: { properties?: Record<string, unknown> };
+      }[];
+      expect(mutatorList.map((m) => [m.name, m.kind])).toEqual([
+        ['setCollation', 'mutator'],
+        ['setIdentity', 'mutator'],
+        ['renameNotNull', 'mutator'],
+        ['resetNotNullName', 'mutator'],
+        ['alterColumn', 'macro'],
+      ]);
+      expect(mutatorList[0]!.argsSchema.properties).toHaveProperty('collation');
+      expect(mutatorList[1]!.argsSchema.properties).toHaveProperty('identity');
+      expect(mutatorList[2]!.argsSchema.properties).toHaveProperty('name');
+      expect(mutatorList[4]!.argsSchema.properties).toHaveProperty('collation');
+      expect(mutatorList[4]!.argsSchema.properties).toHaveProperty('notNullName');
+
+      // 1. defineTable 建带 serial 列与普通文本列的表，再用 alterColumn 一步转 IDENTITY（#169 自动解绑序列）
+      const init = await f.callTool(tokAlice.token, 'apply_changes', {
+        project: f.p1Id,
+        baseSeq: 0,
+        ops: [
+          {
+            name: 'defineTable',
+            args: {
+              id: '$ref:tbl',
+              name: 'adv_items',
+              columns: [
+                { id: '$ref:id', name: 'id', type: 'serial' },
+                { id: '$ref:code', name: 'code', type: 'text', notNull: true, notNullName: 'nn_adv_code' },
+              ],
+              primaryKey: { columns: ['id'] },
+            },
+          },
+          {
+            name: 'alterColumn',
+            args: {
+              id: '$ref:id',
+              identity: {
+                always: true,
+                options: { start: '50', increment: '2', cache: '4' },
+                sequenceName: 'adv_items_custom_seq',
+              },
+            },
+          },
+        ],
+      });
+      expect(init.isError).toBeFalsy();
+      const seq1 = init.structuredContent!.seq as number;
+      const refs = init.structuredContent!.refs as Record<string, string>;
+      const idCol = refs.id!;
+      const codeCol = refs.code!;
+
+      const after1 = await f.created.rooms.model(f.branch1);
+      const seqObjs = Object.values(after1.model.objects).filter((o) => o.kind === 'sequence');
+      expect(seqObjs).toHaveLength(1);
+      expect(seqObjs[0]!.ownedBy).toBeNull();
+      expect(after1.model.objects[idCol]).toMatchObject({
+        default: null,
+        identity: {
+          always: true,
+          sequenceName: 'adv_items_custom_seq',
+          sequenceNameMode: 'explicit',
+          options: { type: 'integer', start: '50', increment: '2', cache: '4' },
+        },
+      });
+      expect(after1.model.objects[codeCol]).toMatchObject({
+        notNullName: 'nn_adv_code',
+        notNullNameMode: 'explicit',
+      });
+
+      // 2. 原语 setCollation / setIdentity(重置序列名) / resetNotNullName / renameNotNull
+      const edit = await f.callTool(tokAlice.token, 'apply_changes', {
+        project: f.p1Id,
+        baseSeq: seq1,
+        ops: [
+          { name: 'setCollation', args: { id: codeCol, collation: '"C"' } },
+          {
+            name: 'setIdentity',
+            args: {
+              id: idCol,
+              identity: { always: false, sequenceNameMode: 'derived', options: { cycle: true } },
+            },
+          },
+          { name: 'resetNotNullName', args: { id: codeCol } },
+          { name: 'renameNotNull', args: { id: idCol, name: 'nn_adv_id_custom' } },
+        ],
+      });
+      expect(edit.isError).toBeFalsy();
+      const after2 = await f.created.rooms.model(f.branch1);
+      expect(after2.model.objects[codeCol]).toMatchObject({
+        collation: '"C"',
+        notNullName: 'adv_items_code_not_null',
+        notNullNameMode: 'derived',
+      });
+      expect(after2.model.objects[idCol]).toMatchObject({
+        notNullName: 'nn_adv_id_custom',
+        notNullNameMode: 'explicit',
+        identity: {
+          always: false,
+          sequenceName: 'adv_items_id_seq1',
+          sequenceNameMode: 'derived',
+          options: { start: '50', increment: '2', cache: '4', cycle: true },
+        },
+      });
+    },
+  );
 });

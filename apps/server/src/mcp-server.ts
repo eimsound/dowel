@@ -1033,6 +1033,10 @@ const PRIMITIVE_MUTATOR_DESCRIPTION =
 const PRIMITIVE_MUTATOR_DESCRIPTIONS: Readonly<Record<string, string>> = {
   addColumn: `${PRIMITIVE_MUTATOR_DESCRIPTION} ${PG_SERIAL_TYPE_NOTE} ${SQLITE_COLUMN_TYPE_NOTE}`,
   setColumnType: `${PRIMITIVE_MUTATOR_DESCRIPTION} ${PG_SERIAL_TYPE_NOTE} ${SQLITE_COLUMN_TYPE_NOTE}`,
+  setCollation: `${PRIMITIVE_MUTATOR_DESCRIPTION} Set or clear (null / empty) a column's collation across all 4 dialects. Validated per dialect and rejected on SQL Server computed columns.`,
+  setIdentity: `${PRIMITIVE_MUTATOR_DESCRIPTION} Enable, update, or disable (null) PostgreSQL IDENTITY on a column: supports \`always\`, partial sequence \`options\` (increment, min, max, start, cache, cycle), explicit \`sequenceName\`, and \`sequenceNameMode\` ('derived' | 'explicit'). Enabling IDENTITY on a PG serial column automatically unbinds its owned sequence (sets ownedBy = null without deleting the sequence).`,
+  renameNotNull: `${PRIMITIVE_MUTATOR_DESCRIPTION} PostgreSQL 18+: assign an explicit name to a column's NOT NULL constraint (checks 63-byte limit and constraint-name collisions across the table and partition family).`,
+  resetNotNullName: `${PRIMITIVE_MUTATOR_DESCRIPTION} PostgreSQL 18+: reset a column's NOT NULL constraint name back to derived mode.`,
   setGenerated: `${PRIMITIVE_MUTATOR_DESCRIPTION} Set, update, or clear (null) a column's generated/computed definition ({ expr, stored }). Enforces dialect mutual exclusions (cannot coexist with default, identity, serial, autoIncrement, SPARSE, ROWGUIDCOL, ON UPDATE CURRENT_TIMESTAMP, PG partition key, or SQL Server non-PERSISTED NOT NULL) and clears stale SQL Server inferredNotNull.`,
   updateSequence: `${PRIMITIVE_MUTATOR_DESCRIPTION} Partial update of sequence options (type, increment, min, max, start, cache, cycle); validates bounds and cache rules per dialect (PostgreSQL / SQL Server).`,
 };

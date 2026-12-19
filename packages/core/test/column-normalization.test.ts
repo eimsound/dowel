@@ -316,7 +316,9 @@ describe('SQLite 内置排序规则', () => {
       'BINARY',
     );
     const pg = withTable('pg');
-    expect(col(pg.m, addColumn(pg.m, pg.t, { name: 'a', type: 'text', collation: 'C' })).collation).toBe('C');
+    expect(
+      col(pg.m, addColumn(pg.m, pg.t, { name: 'a', type: 'text', collation: '"nocase"' })).collation,
+    ).toBe('"nocase"');
   });
 });
 

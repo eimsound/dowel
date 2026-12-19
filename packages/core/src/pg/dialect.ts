@@ -1,3 +1,4 @@
+import { validateCollation } from '../collation.ts';
 import {
   colNameOf,
   type DialectNaming,
@@ -399,6 +400,13 @@ const validatePgModel = (m: Model): string[] => {
         if (o.identity) {
           checkBytes(o, o.identity.sequenceName);
           if (parentTable?.kind === 'table') claim(`rel:${parentTable.parent}`, o.identity.sequenceName, o);
+          for (const err of validateSequenceOptions('pg', o.identity.options)) {
+            errs.push(`列 ${o.name} IDENTITY 序列：${err.message}`);
+          }
+        }
+        if (o.collation !== null) {
+          const collErr = validateCollation('pg', o.collation).error;
+          if (collErr) errs.push(`列 ${o.name}：${collErr}`);
         }
         break;
       }

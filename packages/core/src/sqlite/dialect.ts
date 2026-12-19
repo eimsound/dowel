@@ -1,3 +1,4 @@
+import { validateCollation } from '../collation.ts';
 import {
   colNamesOf,
   type DialectNaming,
@@ -223,6 +224,10 @@ const validateSqliteModel = (m: Model): string[] => {
           errs.push(`列 ${o.name}：SQLite 不支持 PG IDENTITY，请使用 INTEGER PRIMARY KEY AUTOINCREMENT`);
         if (o.typeRef) errs.push(`列 ${o.name}：SQLite 不支持枚举类型引用`);
         if (o.default && 'nextval' in o.default) errs.push(`列 ${o.name}：SQLite 不支持序列默认值`);
+        if (o.collation !== null) {
+          const collErr = validateCollation('sqlite', o.collation).error;
+          if (collErr) errs.push(`列 ${o.name}：${collErr}`);
+        }
         break;
       case 'primaryKey':
       case 'unique':

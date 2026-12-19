@@ -2,6 +2,7 @@
 // 这些操作就是同步层的 mutator（04-ir-design.md 第 2 节）：客户端乐观执行，服务器在最新状态上重新执行并校验。
 import { generateKeyBetween } from 'fractional-indexing';
 
+import { columnTypeSupportsCollation, validateCollation } from './collation.ts';
 import type { IdentKind } from './dialect.ts';
 import { EditError } from './errors.ts';
 import {
@@ -20,6 +21,7 @@ import {
   type Column,
   type ColumnDefault,
   type ColumnExt,
+  type Dialect,
   type Enum,
   type ForeignKey,
   type Index,
@@ -56,6 +58,7 @@ import {
 } from './model.ts';
 import { effectiveNotNull, setMssqlInferredNotNull, stripMssqlInferredNotNull } from './mssql/nullability.ts';
 import { MYSQL_SAFE_IDENT_RE } from './mysql/naming.ts';
+import { isMysqlUnsignedEligibleType } from './mysql/types.ts';
 import {
   exprReferences,
   type QualifiedTypeRemap,
@@ -1167,14 +1170,21 @@ export const detachPartition = (m: Model, childId: string) => {
 
 // ───── 列 ─────
 
+export interface IdentityInput {
+  always: boolean;
+  options?: Partial<SequenceOptions>;
+  sequenceName?: string | null;
+  sequenceNameMode?: 'derived' | 'explicit';
+}
+
 export interface ColumnSpec {
   name: string;
   type: string;
   typeRef?: string | null;
   notNull?: boolean;
   default?: ColumnDefault | null;
-  /** options：粘贴时带上来源列的序列参数（缺省项取默认值，type 缺省按列类型推导） */
-  identity?: { always: boolean; options?: Partial<SequenceOptions> } | null;
+  /** PG IDENTITY 配置（options 缺省项取默认值，type 缺省按列类型推导；支持可选显式 sequenceName） */
+  identity?: IdentityInput | null;
   generated?: { expr: string; stored: boolean } | null;
   collation?: string | null;
   /** 放在这一列之前；不传则放在最后 */
@@ -1195,9 +1205,14 @@ const canonicalColumnType = (m: Model, type: string, typeRef: string | null | un
   return !type.trim() ? type : getDialect(m.dialect).normalizeType(type);
 };
 
-/** 排序规则的规范写法：目前只有 SQLite 内置排序规则（大写），其他方言的排序规则名依赖目标库目录，原样保留 */
 const canonicalCollation = (m: Model, collation: string | null): string | null =>
   m.dialect === 'sqlite' ? sqliteNormalizeCollation(collation) : collation;
+
+const parseCollationOrThrow = (dialect: Dialect, collation: string | null): string | null => {
+  const { value, error } = validateCollation(dialect, collation);
+  if (error) throw new EditError(error);
+  return value;
+};
 
 const clampSeqOptionsForType = (
   opts: SequenceOptions,
@@ -1205,13 +1220,23 @@ const clampSeqOptionsForType = (
 ): { min: string | null; max: string | null; start: string | null } => {
   const [typeMin, typeMax] = SEQUENCE_TYPE_LIMITS[base];
   const minVal = opts.min === null ? null : parseSequenceInt(opts.min);
-  const nextMin = minVal !== null && minVal >= typeMin && minVal <= typeMax ? opts.min : null;
+  let nextMin = minVal !== null && minVal >= typeMin && minVal <= typeMax ? opts.min : null;
   const maxVal = opts.max === null ? null : parseSequenceInt(opts.max);
-  const nextMax = maxVal !== null && maxVal >= typeMin && maxVal <= typeMax ? opts.max : null;
+  let nextMax = maxVal !== null && maxVal >= typeMin && maxVal <= typeMax ? opts.max : null;
 
   const desc = isDescendingSequence(opts.increment);
-  const effectiveMin = nextMin !== null ? parseSequenceInt(nextMin)! : desc ? typeMin : 1n;
-  const effectiveMax = nextMax !== null ? parseSequenceInt(nextMax)! : desc ? -1n : typeMax;
+  let effectiveMin = nextMin !== null ? parseSequenceInt(nextMin)! : desc ? typeMin : 1n;
+  let effectiveMax = nextMax !== null ? parseSequenceInt(nextMax)! : desc ? -1n : typeMax;
+  if (effectiveMin >= effectiveMax) {
+    if (nextMin === null) nextMax = null;
+    else if (nextMax === null) nextMin = null;
+    else {
+      nextMin = null;
+      nextMax = null;
+    }
+    effectiveMin = nextMin !== null ? parseSequenceInt(nextMin)! : desc ? typeMin : 1n;
+    effectiveMax = nextMax !== null ? parseSequenceInt(nextMax)! : desc ? -1n : typeMax;
+  }
 
   const startVal = opts.start === null ? null : parseSequenceInt(opts.start);
   const nextStart =
@@ -1269,7 +1294,7 @@ export const addColumn = (m: Model, table: string, spec: ColumnSpec): string => 
   assertIdent(m, spec.name, 'column');
   normalizePartitionFamily(m, table);
   assertNotPartitionChild(m, table);
-  if (spec.identity && !d.capabilities.sequences) {
+  if (spec.identity && m.dialect !== 'pg') {
     throw new EditError('当前方言不支持 PG IDENTITY');
   }
   if (spec.typeRef && !d.capabilities.enums) {
@@ -1281,9 +1306,9 @@ export const addColumn = (m: Model, table: string, spec: ColumnSpec): string => 
       ? cols.some((c) => c.name.toLowerCase() === spec.name.toLowerCase())
       : cols.some((c) => c.name === spec.name);
   if (dup) throw new EditError(`列 ${spec.name} 已存在`);
+  const parsedCollation = parseCollationOrThrow(m.dialect, spec.collation ?? null);
   if (m.dialect === 'mysql') {
     assertMysqlSafeOption(spec.ext?.mysql?.charset, '字符集名');
-    assertMysqlSafeOption(spec.collation, '排序规则名');
   }
   if (m.dialect === 'sqlite') {
     const typeErr = validateSqliteColumnType(type, spec.type);
@@ -1317,14 +1342,71 @@ export const addColumn = (m: Model, table: string, spec: ColumnSpec): string => 
     ? makeDerivedSerialSequence(m, t.parent, colId, PG_SERIAL_BASE[serialKind])
     : null;
   // ext.mssql.inferredNotNull 是影子库规范化写回的派生字段（ADR 0019）：新列一律不带，由下一次规范化算出
-  const cleanedExt = cleanExt(stripMssqlInferredNotNull(spec.ext));
+  const rawExt = stripMssqlInferredNotNull(spec.ext);
+  const normalizedRawExt =
+    m.dialect === 'mysql' && rawExt?.mysql?.zerofill
+      ? { ...rawExt, mysql: { ...rawExt.mysql, unsigned: true } }
+      : rawExt;
+  const cleanedExt = cleanExt(normalizedRawExt);
+  const resolvedType = serialKind ? PG_SERIAL_BASE[serialKind] : type;
+  const resolvedTypeRef = serialKind ? null : (spec.typeRef ?? null);
+  const effectiveCollation = m.dialect === 'mssql' && spec.generated ? null : parsedCollation;
+  if (effectiveCollation !== null && !columnTypeSupportsCollation(m.dialect, resolvedType, resolvedTypeRef)) {
+    throw new EditError(
+      resolvedTypeRef
+        ? '枚举列不支持列级排序规则（COLLATE）'
+        : `列类型 ${resolvedType} 不支持列级排序规则（COLLATE）`,
+    );
+  }
+  let resolvedIdentity: Column['identity'] = null;
+  if (spec.identity) {
+    const colSeqType = identityType(resolvedType);
+    if (spec.identity.options?.type !== undefined && spec.identity.options.type !== colSeqType) {
+      throw new EditError(`IDENTITY 序列类型必须与列类型 ${colSeqType} 一致`);
+    }
+    const mergedOpts = mergeSequenceOptions(
+      {
+        type: colSeqType,
+        increment: '1',
+        min: null,
+        max: null,
+        start: null,
+        cache: '1',
+        cycle: false,
+      },
+      { ...spec.identity.options, type: colSeqType },
+    );
+    const seqErrs = validateSequenceOptions('pg', mergedOpts);
+    if (seqErrs.length > 0) throw new EditError(seqErrs[0]!.message);
+    let sequenceName = '';
+    let sequenceNameMode: 'derived' | 'explicit' = 'derived';
+    if (spec.identity.sequenceNameMode === 'derived' || spec.identity.sequenceName === null) {
+      sequenceName = '';
+      sequenceNameMode = 'derived';
+    } else if (typeof spec.identity.sequenceName === 'string') {
+      assertIdent(m, spec.identity.sequenceName, 'sequence');
+      if (relTaken(m, t.parent, spec.identity.sequenceName, `${colId}#seq`)) {
+        throw new EditError(`名字 ${spec.identity.sequenceName} 已被占用`);
+      }
+      sequenceName = spec.identity.sequenceName;
+      sequenceNameMode = 'explicit';
+    } else if (spec.identity.sequenceNameMode === 'explicit') {
+      throw new EditError('显式指定 IDENTITY 序列名时必须提供 sequenceName');
+    }
+    resolvedIdentity = {
+      always: spec.identity.always,
+      sequenceName,
+      sequenceNameMode,
+      options: normalizeSequenceOptions(mergedOpts),
+    };
+  }
   const c: Column = {
     id: colId,
     kind: 'column',
     parent: table,
     name: spec.name,
     pos,
-    type: serialKind ? PG_SERIAL_BASE[serialKind] : type,
+    type: resolvedType,
     typeRef: serialKind ? null : (spec.typeRef ?? null),
     notNull: !!(spec.notNull || spec.identity || serialKind),
     notNullName: null,
@@ -1334,36 +1416,12 @@ export const addColumn = (m: Model, table: string, spec: ColumnSpec): string => 
       : spec.identity || spec.generated
         ? null
         : (spec.default ?? null),
-    identity: spec.identity
-      ? {
-          always: spec.identity.always,
-          sequenceName: '',
-          sequenceNameMode: 'derived',
-          options: {
-            type: 'bigint',
-            increment: '1',
-            min: null,
-            max: null,
-            start: null,
-            cache: '1',
-            cycle: false,
-          },
-        }
-      : null,
+    identity: resolvedIdentity,
     generated: spec.generated ?? null,
-    collation: m.dialect === 'mssql' && spec.generated ? null : canonicalCollation(m, spec.collation ?? null),
+    collation: effectiveCollation,
     comment: null,
     ...(cleanedExt ? { ext: cleanedExt as ColumnExt } : {}),
   };
-  if (c.identity) {
-    c.identity.options.type = identityType(c.type);
-    const opts = spec.identity?.options;
-    if (opts) {
-      for (const [k, v] of Object.entries(opts)) {
-        if (v !== undefined) (c.identity.options as Record<string, unknown>)[k] = v;
-      }
-    }
-  }
   if (c.generated) {
     const excl = checkGeneratedColumnExclusions(m.dialect, {
       ...c,
@@ -1431,7 +1489,13 @@ export const setColumnExt = (m: Model, id: string, ext: ColumnExt | null) => {
   }
   // ext.mssql.inferredNotNull 是派生字段（ADR 0019）：忽略调用方传入的值，整体替换 ext 时保留当前值
   const inferred = c.ext?.mssql?.inferredNotNull === true;
-  const cleaned = cleanExt(stripMssqlInferredNotNull(ext ?? undefined));
+  const rawExt = stripMssqlInferredNotNull(ext ?? undefined);
+  // MySQL 规则：ZEROFILL 自动隐含 UNSIGNED，写入时同步补齐避免读回漂移
+  const normalizedExt =
+    m.dialect === 'mysql' && rawExt?.mysql?.zerofill
+      ? { ...rawExt, mysql: { ...rawExt.mysql, unsigned: true } }
+      : rawExt;
+  const cleaned = cleanExt(normalizedExt);
   if (cleaned) c.ext = cleaned as ColumnExt;
   else delete c.ext;
   if (inferred) setMssqlInferredNotNull(c, true);
@@ -1597,6 +1661,7 @@ export const setColumnType = (m: Model, id: string, rawType: string, typeRef: st
         const needsColUpdate =
           c.type !== base ||
           c.typeRef !== null ||
+          c.collation !== null ||
           !c.notNull ||
           !c.default ||
           !('nextval' in c.default) ||
@@ -1609,6 +1674,7 @@ export const setColumnType = (m: Model, id: string, rawType: string, typeRef: st
         if (!needsColUpdate && !needsSeqUpdate) return;
         c.type = base;
         c.typeRef = null;
+        c.collation = null;
         c.default = { nextval: seq.id };
         if (!c.notNull) {
           c.notNull = true;
@@ -1627,6 +1693,7 @@ export const setColumnType = (m: Model, id: string, rawType: string, typeRef: st
       m.objects[newSeq.id] = newSeq;
       c.type = base;
       c.typeRef = null;
+      c.collation = null;
       c.default = { nextval: newSeq.id };
       if (!c.notNull) {
         c.notNull = true;
@@ -1670,7 +1737,29 @@ export const setColumnType = (m: Model, id: string, rawType: string, typeRef: st
   }
   c.type = type;
   c.typeRef = typeRef;
-  if (c.identity) c.identity.options.type = identityType(type);
+  if (c.collation !== null && !columnTypeSupportsCollation(m.dialect, type, typeRef)) {
+    c.collation = null;
+  }
+  if (
+    m.dialect === 'mysql' &&
+    (c.ext?.mysql?.unsigned || c.ext?.mysql?.zerofill) &&
+    !isMysqlUnsignedEligibleType(type)
+  ) {
+    const nextMysql = { ...c.ext.mysql };
+    delete nextMysql.unsigned;
+    delete nextMysql.zerofill;
+    const cleaned = cleanExt({ ...c.ext, mysql: nextMysql });
+    if (cleaned) c.ext = cleaned as ColumnExt;
+    else delete c.ext;
+  }
+  if (c.identity) {
+    const nextIdType = identityType(type);
+    const clamped = clampSeqOptionsForType(c.identity.options, nextIdType);
+    c.identity.options.type = nextIdType;
+    c.identity.options.min = clamped.min;
+    c.identity.options.max = clamped.max;
+    c.identity.options.start = clamped.start;
+  }
 };
 
 export const setNotNull = (m: Model, id: string, notNull: boolean) => {
@@ -1695,18 +1784,63 @@ export const setNotNull = (m: Model, id: string, notNull: boolean) => {
   refreshDerivedNames(m, c.parent);
 };
 
+export const setCollation = (m: Model, id: string, collation: string | null) => {
+  const c = get(m, id, 'column');
+  assertNotPartitionChild(m, c.parent);
+  normalizePartitionFamily(m, c.parent);
+  const next = parseCollationOrThrow(m.dialect, collation);
+  if (m.dialect === 'mssql' && c.generated !== null && next !== null) {
+    throw new EditError('SQL Server 计算列不支持列级排序规则（COLLATE）');
+  }
+  if (next !== null && !columnTypeSupportsCollation(m.dialect, c.type, c.typeRef)) {
+    throw new EditError(
+      c.typeRef ? '枚举列不支持列级排序规则（COLLATE）' : `列类型 ${c.type} 不支持列级排序规则（COLLATE）`,
+    );
+  }
+  if (m.dialect === 'pg' && next !== c.collation) {
+    assertNotPartitionKeyCol(m, id, '修改排序规则');
+  }
+  c.collation = next;
+};
+
+export const renameNotNull = (m: Model, id: string, name: string) => {
+  if (m.dialect !== 'pg') throw new EditError('当前方言不支持命名 NOT NULL 约束');
+  const c = get(m, id, 'column');
+  assertNotPartitionChild(m, c.parent);
+  normalizePartitionFamily(m, c.parent);
+  if (!c.notNull) throw new EditError(`列 ${c.name} 未启用 NOT NULL 约束`);
+  assertIdent(m, name, 'constraint');
+  if (conTaken(m, c.parent, name, `${c.id}#nn`)) throw new EditError(`名字 ${name} 已被占用`);
+  c.notNullName = name;
+  c.notNullNameMode = 'explicit';
+};
+
+export const resetNotNullName = (m: Model, id: string) => {
+  if (m.dialect !== 'pg') throw new EditError('当前方言不支持命名 NOT NULL 约束');
+  const c = get(m, id, 'column');
+  assertNotPartitionChild(m, c.parent);
+  normalizePartitionFamily(m, c.parent);
+  if (!c.notNull) throw new EditError(`列 ${c.name} 未启用 NOT NULL 约束`);
+  c.notNullNameMode = 'derived';
+  c.notNullName = null;
+  refreshDerivedNames(m, c.parent);
+};
+
 export const setDefault = (m: Model, id: string, def: ColumnDefault | null) => {
   const c = get(m, id, 'column');
   assertNotPartitionChild(m, c.parent);
   normalizePartitionFamily(m, c.parent);
   if (def && (c.identity || c.generated)) throw new EditError('identity 列和生成列不能有默认值');
-  if (def && 'nextval' in def) get(m, def.nextval, 'sequence');
+  if (def && 'nextval' in def) {
+    if (!getDialect(m.dialect).capabilities.sequences) throw new EditError('当前方言不支持序列默认值');
+    get(m, def.nextval, 'sequence');
+  }
   c.default = def;
   refreshDerivedNames(m, c.parent);
 };
 
-export const setIdentity = (m: Model, id: string, identity: { always: boolean } | null) => {
-  if (identity && !getDialect(m.dialect).capabilities.sequences) {
+export const setIdentity = (m: Model, id: string, identity: IdentityInput | null) => {
+  if (identity && m.dialect !== 'pg') {
     throw new EditError('当前方言不支持 PG IDENTITY');
   }
   const c = get(m, id, 'column');
@@ -1717,27 +1851,79 @@ export const setIdentity = (m: Model, id: string, identity: { always: boolean } 
     return;
   }
   if (c.generated) throw new EditError('生成列不能是 identity');
-  if (c.identity) {
-    c.identity.always = identity.always;
-    return;
+
+  const colSeqType = identityType(c.type);
+  if (identity.options?.type !== undefined && identity.options.type !== colSeqType) {
+    throw new EditError(`IDENTITY 序列类型必须与列类型 ${colSeqType} 一致`);
   }
-  c.default = null;
-  c.notNull = true;
+  const baseOptions: SequenceOptions = c.identity
+    ? { ...c.identity.options, type: colSeqType }
+    : {
+        type: colSeqType,
+        increment: '1',
+        min: null,
+        max: null,
+        start: null,
+        cache: '1',
+        cycle: false,
+      };
+  const mergedOptions = identity.options
+    ? mergeSequenceOptions(baseOptions, { ...identity.options, type: colSeqType })
+    : baseOptions;
+  const seqErrs = validateSequenceOptions('pg', mergedOptions);
+  if (seqErrs.length > 0) throw new EditError(seqErrs[0]!.message);
+  const normalizedOptions = normalizeSequenceOptions(mergedOptions);
+
+  const wasIdentity = c.identity !== null;
+  let nextSeqName: string;
+  let nextSeqNameMode: 'derived' | 'explicit';
+  let needRefresh = !wasIdentity;
+
+  if (identity.sequenceNameMode === 'derived' || identity.sequenceName === null) {
+    nextSeqName = '';
+    nextSeqNameMode = 'derived';
+    needRefresh = true;
+  } else if (typeof identity.sequenceName === 'string') {
+    assertIdent(m, identity.sequenceName, 'sequence');
+    if (relTaken(m, schemaOf(m, c.parent), identity.sequenceName, `${c.id}#seq`)) {
+      throw new EditError(`名字 ${identity.sequenceName} 已被占用`);
+    }
+    nextSeqName = identity.sequenceName;
+    nextSeqNameMode = 'explicit';
+  } else if (identity.sequenceNameMode === 'explicit') {
+    if (!c.identity?.sequenceName) {
+      throw new EditError('显式指定 IDENTITY 序列名时必须提供 sequenceName');
+    }
+    nextSeqName = c.identity.sequenceName;
+    nextSeqNameMode = 'explicit';
+  } else if (c.identity) {
+    nextSeqName = c.identity.sequenceName;
+    nextSeqNameMode = c.identity.sequenceNameMode;
+  } else {
+    nextSeqName = '';
+    nextSeqNameMode = 'derived';
+    needRefresh = true;
+  }
+
+  if (!wasIdentity) {
+    c.default = null;
+    if (!c.notNull) {
+      c.notNull = true;
+      c.notNullName = null;
+      c.notNullNameMode = 'derived';
+    }
+    // Issue #169（P06）：serial / 归属列启用 IDENTITY 时自动解绑既有序列归属（绝不静默删序列）
+    for (const s of all(m, 'sequence')) {
+      if (s.ownedBy === id) s.ownedBy = null;
+    }
+  }
   c.identity = {
     always: identity.always,
-    sequenceName: '',
-    sequenceNameMode: 'derived',
-    options: {
-      type: identityType(c.type),
-      increment: '1',
-      min: null,
-      max: null,
-      start: null,
-      cache: '1',
-      cycle: false,
-    },
+    sequenceName: nextSeqName,
+    sequenceNameMode: nextSeqNameMode,
+    options: normalizedOptions,
   };
-  refreshDerivedNames(m, c.parent);
+  if (needRefresh) refreshDerivedNames(m, c.parent);
 };
 
 export const setGenerated = (m: Model, id: string, generated: { expr: string; stored: boolean } | null) => {

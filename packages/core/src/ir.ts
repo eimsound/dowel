@@ -47,8 +47,18 @@ export const MysqlColumnExt = z.object({
   autoIncrement: z.boolean().optional(),
   charset: mysqlSafeIdent.optional(),
   onUpdateCurrentTimestamp: z.boolean().optional(),
-  enumValues: z.array(z.string()).optional(),
-  setValues: z.array(z.string()).optional(),
+  enumValues: z
+    .array(z.string())
+    .optional()
+    .describe(
+      "Deprecated legacy field (unused by MySQL import/planner; declare ENUM values directly in Column.type, e.g. enum('a','b'))",
+    ),
+  setValues: z
+    .array(z.string())
+    .optional()
+    .describe(
+      "Deprecated legacy field (unused by MySQL import/planner; declare SET values directly in Column.type, e.g. set('x','y'))",
+    ),
 });
 
 export const MssqlColumnExt = z.object({
