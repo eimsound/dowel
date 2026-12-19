@@ -244,6 +244,8 @@ export const Unique = z.object({
   kind: z.literal('unique'),
   columns: z.array(id).min(1),
   nullsNotDistinct: z.boolean().default(false),
+  deferrable: z.boolean().default(false),
+  initiallyDeferred: z.boolean().default(false),
   ext: UniqueExt.optional(),
 });
 

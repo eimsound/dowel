@@ -59,7 +59,7 @@ describe('mutator 自由文本字段上限', () => {
     );
   });
 
-  test('注释与 CHECK 表达式同样受限', () => {
+  test('注释与 CHECK 表达式（addCheck / setCheckExpr / updateCheck）同样受限', () => {
     const { m, t } = setup();
     expect(() =>
       runMutator(m, 'setComment', { id: t, comment: 'x'.repeat(MAX_TEXT_ARG_LENGTH + 1) }),
@@ -68,6 +68,9 @@ describe('mutator 自由文本字段上限', () => {
     expect(() =>
       runMutator(m, 'addCheck', { id: 'k1', table: t, expr: '1 = 1 ' + ' '.repeat(MAX_TEXT_ARG_LENGTH) }),
     ).toThrow(tooLongMsg);
+    runMutator(m, 'addCheck', { id: 'k1', table: t, expr: '1 = 1' });
+    expect(() => runMutator(m, 'updateCheck', { id: 'k1', expr: overLimit('1 = 1') })).toThrow(tooLongMsg);
+    runMutator(m, 'updateCheck', { id: 'k1', expr: atLimit('1 = 1') });
   });
 
   test('ColumnDefault.expr（addColumn / setDefault）受限于 MAX_TEXT_ARG_LENGTH', () => {

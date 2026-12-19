@@ -350,11 +350,20 @@ const validateMssqlModel = (m: Model): string[] => {
         if (o.kind === 'unique' && o.nullsNotDistinct) {
           errs.push(`唯一约束 ${o.name}：SQL Server 不支持 NULLS NOT DISTINCT`);
         }
+        if (o.kind === 'unique' && (o.deferrable || o.initiallyDeferred)) {
+          errs.push(`唯一约束 ${o.name}：SQL Server 不支持 DEFERRABLE 唯一约束`);
+        }
         break;
       }
       case 'foreignKey': {
         const t = m.objects[o.parent];
         if (t?.kind === 'table') claim(`obj:${t.parent}`, o.name, o.id);
+        if (o.onDelete === 'restrict') {
+          errs.push(`外键 ${o.name}：SQL Server 不支持 ON DELETE RESTRICT`);
+        }
+        if (o.onUpdate === 'restrict') {
+          errs.push(`外键 ${o.name}：SQL Server 不支持 ON UPDATE RESTRICT`);
+        }
         if (o.deferrable || o.initiallyDeferred) {
           errs.push(`外键 ${o.name}：SQL Server 不支持 DEFERRABLE 外键约束`);
         }
@@ -364,6 +373,7 @@ const validateMssqlModel = (m: Model): string[] => {
       case 'check': {
         const t = m.objects[o.parent];
         if (t?.kind === 'table') claim(`obj:${t.parent}`, o.name, o.id);
+        if (o.noInherit) errs.push(`检查约束 ${o.name}：SQL Server 不支持 CHECK NO INHERIT`);
         break;
       }
       case 'index': {

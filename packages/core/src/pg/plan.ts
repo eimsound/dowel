@@ -219,7 +219,12 @@ const sameDef = (a: Obj, b: Obj, mA?: Model, mB?: Model, fallbackA?: Model): boo
       return sameStrArr(a.columns, (b as PrimaryKey).columns);
     case 'unique': {
       const ub = b as Unique;
-      return a.nullsNotDistinct === ub.nullsNotDistinct && sameStrArr(a.columns, ub.columns);
+      return (
+        a.nullsNotDistinct === ub.nullsNotDistinct &&
+        a.deferrable === ub.deferrable &&
+        a.initiallyDeferred === ub.initiallyDeferred &&
+        sameStrArr(a.columns, ub.columns)
+      );
     }
     case 'foreignKey': {
       const fb = b as ForeignKey;
@@ -942,8 +947,11 @@ const planWithIndexes = (
     switch (k.kind) {
       case 'primaryKey':
         return `PRIMARY KEY (${cols(k.columns)})`;
-      case 'unique':
-        return `UNIQUE${k.nullsNotDistinct ? ' NULLS NOT DISTINCT' : ''} (${cols(k.columns)})`;
+      case 'unique': {
+        let s = `UNIQUE${k.nullsNotDistinct ? ' NULLS NOT DISTINCT' : ''} (${cols(k.columns)})`;
+        if (k.deferrable) s += k.initiallyDeferred ? ' DEFERRABLE INITIALLY DEFERRED' : ' DEFERRABLE';
+        return s;
+      }
       case 'check':
         return `CHECK (${k.expr})${k.noInherit ? ' NO INHERIT' : ''}`;
       case 'foreignKey': {
@@ -1907,6 +1915,8 @@ const planWithIndexes = (
           nameMode: 'derived',
           columns: mappedCols,
           nullsNotDistinct: u.nullsNotDistinct,
+          deferrable: u.deferrable,
+          initiallyDeferred: u.initiallyDeferred,
           comment: null,
         },
         'con',

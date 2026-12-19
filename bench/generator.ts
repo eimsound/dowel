@@ -471,6 +471,8 @@ export const generateLargeSchema = (opts: GenerateSchemaOptions): GeneratedSchem
           nameMode: 'derived',
           columns: [tenantColId, codeColId],
           nullsNotDistinct: false,
+          deferrable: false,
+          initiallyDeferred: false,
           comment: null,
         });
         uniqCount++;

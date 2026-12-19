@@ -203,6 +203,8 @@ export const importMssqlSnapshot = (snap: MssqlSnapshot): Model => {
             nameMode: mode(mssqlDerivedNames.unique(t.name, con.columns)),
             columns: cols,
             nullsNotDistinct: false,
+            deferrable: false,
+            initiallyDeferred: false,
             ...(uqExt ? { ext: uqExt } : {}),
           });
           break;

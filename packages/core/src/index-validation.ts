@@ -1,5 +1,5 @@
 // 索引选项、元素、外键引用支撑与聚集约束冲突的校验/能力判定（跨四方言唯一事实源：core edit.ts 与 Web index-editor.ts / IndexSection.tsx / Inspector.tsx 共用）。
-import type { Dialect, ForeignKey, Index, Model } from './ir.ts';
+import type { Dialect, ForeignKey, Index, Model, Unique } from './ir.ts';
 import { all, childrenOf } from './model.ts';
 
 export const PG_INDEX_METHODS = ['btree', 'hash', 'gin', 'gist', 'brin', 'spgist'] as const;
@@ -232,6 +232,16 @@ export const indexSupportsForeignKeyRef = (
   return true;
 };
 
+/** 检查唯一约束是否按当前方言规则支撑外键引用（PG 实测禁止外键引用 DEFERRABLE 唯一约束，允许 NULLS NOT DISTINCT） */
+export const uniqueSupportsForeignKeyRef = (
+  dialect: Dialect,
+  u: Pick<Unique, 'columns' | 'deferrable'>,
+  refColumns: readonly string[],
+): boolean => {
+  if (dialect === 'pg' && u.deferrable) return false;
+  return keyColumnsSupportForeignKeyRef(dialect, u.columns, refColumns);
+};
+
 /** 检查表上排除 excludeId 后，是否仍有主键、唯一约束或唯一索引能支撑指定外键引用列 */
 export const hasOtherSupportingKeyForForeignKey = (
   m: Model,
@@ -243,7 +253,7 @@ export const hasOtherSupportingKeyForForeignKey = (
     (pk) => pk.id !== excludeId && keyColumnsSupportForeignKeyRef(m.dialect, pk.columns, refColumns),
   ) ||
   childrenOf(m, tableId, 'unique').some(
-    (u) => u.id !== excludeId && keyColumnsSupportForeignKeyRef(m.dialect, u.columns, refColumns),
+    (u) => u.id !== excludeId && uniqueSupportsForeignKeyRef(m.dialect, u, refColumns),
   ) ||
   childrenOf(m, tableId, 'index').some(
     (other) => other.id !== excludeId && indexSupportsForeignKeyRef(m, other, refColumns),

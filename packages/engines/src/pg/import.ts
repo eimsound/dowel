@@ -241,6 +241,8 @@ export const importSnapshot = (snap: Snapshot): Model => {
             nameMode: mode(derivedNames.unique(t.name, k2.columns)),
             columns: cols,
             nullsNotDistinct: k2.nullsNotDistinct,
+            deferrable: k2.deferrable,
+            initiallyDeferred: k2.deferred,
           });
           break;
         case 'c':

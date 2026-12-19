@@ -12,6 +12,7 @@ import {
   type QualifiedTypeRename,
   utf8ByteLen,
 } from './clipboard-dialect.ts';
+import { keyColumnsSupportForeignKeyRef, uniqueSupportsForeignKeyRef } from './constraint-validation.ts';
 import { exprRefNames, singleReferencedColumn } from './derived-names.ts';
 import type { DialectSpec } from './dialect.ts';
 import { newId } from './ids.ts';
@@ -26,6 +27,7 @@ import {
   ForeignKey,
   Index,
   type IndexElement,
+  type IndexExt,
   isValidIndexElement,
   type Model,
   type Obj,
@@ -1223,6 +1225,75 @@ const reconnectExternalFk = (
 const planTablesPaste = (ctx: PasteContext, payload: ClipboardPayload): PastePlan => {
   const d = ctx.d;
   const tableMap: Record<string, string> = {};
+  // 记录本次批量粘贴在各新表上实际落地的支撑键（PK / UNIQUE / INDEX），供表间内部外键做防御性 refNotUnique 校验
+  type PastedKeyCandidate =
+    | { kind: 'primaryKey'; columns: string[] }
+    | { kind: 'unique'; columns: string[]; deferrable: boolean }
+    | {
+        kind: 'index';
+        unique: boolean;
+        where: string | null;
+        elements: IndexElement[];
+        method: string;
+        ext?: IndexExt;
+      };
+  const pastedKeysByTable = new Map<string, PastedKeyCandidate[]>();
+  const recordPastedKey = (tableId: string, key: PastedKeyCandidate) => {
+    let list = pastedKeysByTable.get(tableId);
+    if (!list) {
+      list = [];
+      pastedKeysByTable.set(tableId, list);
+    }
+    list.push(key);
+  };
+  const pastedColCollation = new Map<string, string | null>();
+  const pastedSupportsFkRef = (refTableId: string, refCols: readonly string[]): boolean => {
+    const keys = pastedKeysByTable.get(refTableId);
+    if (!keys || keys.length === 0) return false;
+    if (ctx.target.dialect === 'mysql') {
+      return keys.some((k) => {
+        if (k.kind === 'primaryKey' || k.kind === 'unique') {
+          return k.columns.length >= refCols.length && refCols.every((c, i) => k.columns[i] === c);
+        }
+        if (k.where !== null) return false;
+        const idxType = (k.ext?.mysql?.indexType ?? k.method).toUpperCase();
+        if (idxType === 'FULLTEXT' || idxType === 'SPATIAL') return false;
+        if (k.elements.length < refCols.length) return false;
+        const lengths = k.ext?.mysql?.lengths;
+        for (let i = 0; i < refCols.length; i++) {
+          const el = k.elements[i]!;
+          if (!el.column || el.expr !== null || el.column !== refCols[i]) return false;
+          if (lengths?.[i] != null) return false;
+        }
+        return true;
+      });
+    }
+    return keys.some((k) => {
+      if (k.kind === 'primaryKey') {
+        return keyColumnsSupportForeignKeyRef(ctx.target.dialect, k.columns, refCols);
+      }
+      if (k.kind === 'unique') {
+        return uniqueSupportsForeignKeyRef(ctx.target.dialect, k, refCols);
+      }
+      if (!k.unique || k.where !== null || k.elements.length !== refCols.length) return false;
+      const cols: string[] = [];
+      for (const el of k.elements) {
+        if (!el.column || el.expr !== null) return false;
+        cols.push(el.column);
+      }
+      if (!keyColumnsSupportForeignKeyRef(ctx.target.dialect, cols, refCols)) return false;
+      if (ctx.target.dialect === 'sqlite') {
+        for (const el of k.elements) {
+          const colColl = pastedColCollation.get(el.column!) ?? null;
+          const colEff = (colColl ?? 'BINARY').toUpperCase();
+          const elEff = (el.collation ?? colColl ?? 'BINARY').toUpperCase();
+          if (elEff !== colEff) return false;
+        }
+      }
+      return true;
+    });
+  };
+
   const newTables: string[] = [];
   const schemaFallbackCounts = new Map<string, { from: string; to: string; tables: number }>();
 
@@ -1341,6 +1412,7 @@ const planTablesPaste = (ctx: PasteContext, payload: ClipboardPayload): PastePla
       }
       tableColIdMap.set(srcCol.id, newColId);
       newColNameById.set(newColId, newColName);
+      pastedColCollation.set(newColId, srcCol.collation);
       exprColNames.push(newColName);
 
       // typeRef 枚举解析
@@ -1477,6 +1549,7 @@ const planTablesPaste = (ctx: PasteContext, payload: ClipboardPayload): PastePla
         },
       });
       createdPk = true;
+      recordPastedKey(newTableId, { kind: 'primaryKey', columns: mappedCols });
       if (pk.nameMode === 'explicit' && ctx.cb.explicitPrimaryKeyNames) {
         const newName = ctx.ns.allocateName(pk.name, 'constraint', (n) =>
           ctx.ns.isKeyTaken(newSchemaId, newTableId, 'primaryKey', n),
@@ -1632,8 +1705,15 @@ const planTablesPaste = (ctx: PasteContext, payload: ClipboardPayload): PastePla
           table: newTableId,
           columns: mappedCols,
           nullsNotDistinct: u.nullsNotDistinct,
+          ...(u.deferrable ? { deferrable: true } : {}),
+          ...(u.initiallyDeferred ? { initiallyDeferred: true } : {}),
           ...(u.ext ? { ext: clonePlain(u.ext) } : {}),
         },
+      });
+      recordPastedKey(newTableId, {
+        kind: 'unique',
+        columns: mappedCols,
+        deferrable: Boolean(u.deferrable),
       });
       if (u.nameMode === 'explicit') {
         const newName = ctx.ns.allocateName(u.name, 'constraint', (n) =>
@@ -1773,6 +1853,14 @@ const planTablesPaste = (ctx: PasteContext, payload: ClipboardPayload): PastePla
           ...(ix.ext ? { ext: clonePlain(ix.ext) } : {}),
         },
       });
+      recordPastedKey(newTableId, {
+        kind: 'index',
+        unique: ix.unique,
+        where: mappedWhere,
+        elements: mappedElements,
+        method: ix.method,
+        ...(ix.ext ? { ext: ix.ext } : {}),
+      });
       if (ix.nameMode === 'explicit') {
         const newName = ctx.ns.allocateName(ix.name, 'index', (n) =>
           ctx.ns.isIndexTaken(newSchemaId, newTableId, n),
@@ -1853,6 +1941,21 @@ const planTablesPaste = (ctx: PasteContext, payload: ClipboardPayload): PastePla
       }
       refTable = mappedRefTable;
       refColumns = refRes.mapped;
+      if (!pastedSupportsFkRef(refTable, refColumns)) {
+        ctx.report.skipped.push({
+          kind: 'foreignKey',
+          name: fk.name,
+          table: newTableName,
+          reason: 'refNotUnique',
+          detail: fk.refColumns
+            .map((cid) => {
+              const obj = ctx.frag[cid];
+              return obj?.kind === 'column' ? obj.name : cid;
+            })
+            .join(', '),
+        });
+        continue;
+      }
     } else {
       const reconnected = reconnectExternalFk(ctx, fk, srcTableName);
       if (!reconnected) continue;
@@ -2437,6 +2540,8 @@ const planItemsPaste = (ctx: PasteContext, payload: ClipboardPayload, tgtTbl: Ta
             table: tgtTbl.id,
             columns: mapped,
             nullsNotDistinct: item.nullsNotDistinct,
+            ...(item.deferrable ? { deferrable: true } : {}),
+            ...(item.initiallyDeferred ? { initiallyDeferred: true } : {}),
             ...(item.ext ? { ext: clonePlain(item.ext) } : {}),
           },
         },

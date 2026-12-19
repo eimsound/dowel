@@ -222,6 +222,7 @@ export const isExactUniqueBacked = (
       if (sameColumnSet(pk.columns, refColIds)) return true;
     }
     for (const u of targetIdx.childrenRef(tid, 'unique')) {
+      if (u.deferrable) continue;
       if (sameColumnSet(u.columns, refColIds)) return true;
     }
     for (const ix of targetIdx.childrenRef(tid, 'index')) {

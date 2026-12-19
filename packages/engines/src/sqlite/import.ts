@@ -118,6 +118,8 @@ export const importSqliteSnapshot = (snap: SqliteSnapshot): Model => {
         nameMode,
         columns: u.columns.map(colId),
         nullsNotDistinct: false,
+        deferrable: false,
+        initiallyDeferred: false,
         comment: null,
       });
     }

@@ -10,13 +10,11 @@ import {
   rootTableId,
   deepEqual,
   effectiveColumnsOf,
-  type FkAction,
   formatPartitionBound,
   formatPartitionBy,
   getDialect,
   hasOtherMssqlClustered,
   isMssqlIdentityEligibleType,
-  isMssqlPkClustered,
   isMysqlAutoIncrementType,
   isMysqlUnsignedEligibleType,
   type Model,
@@ -46,7 +44,6 @@ import { useQuery } from '@tanstack/react-query';
 import {
   ArrowDown,
   ArrowUp,
-  Check,
   ChevronDown,
   ChevronRight,
   ClipboardPaste,
@@ -54,13 +51,10 @@ import {
   Ellipsis,
   Eye,
   FileCode,
-  Fingerprint,
   Focus,
   Folder,
   Hash,
-  KeyRound,
   Layers,
-  Link2,
   List,
   MousePointerClick,
   Pencil,
@@ -124,6 +118,7 @@ import {
   ColumnNotNullCheckbox,
   ColumnNotNullInferredHint,
 } from './ColumnNullability.tsx';
+import { ConstraintSection } from './ConstraintSection.tsx';
 import { EnumInspector } from './EnumInspector.tsx';
 import { ExtensionInspector } from './ExtensionInspector.tsx';
 import { IndexSection } from './IndexSection.tsx';
@@ -161,81 +156,6 @@ const Section = ({
     </h3>
     {children}
   </section>
-);
-
-/** 约束、索引列表的一行：图标 + 名字 + 定义 + 删除 */
-const Row = ({
-  icon,
-  name,
-  children,
-  onDelete,
-  deleteLabel,
-  onCopy,
-  copyLabel,
-}: {
-  icon: ReactNode;
-  name: string;
-  children: ReactNode;
-  onDelete?: () => void;
-  deleteLabel: string;
-  onCopy?: () => void;
-  copyLabel?: string;
-}) => (
-  <li className="group grid grid-cols-[16px_minmax(0,1fr)_auto_auto] items-start gap-x-1 rounded-sm px-1.5 py-1 hover:bg-surface-hover">
-    <span className="mt-0.5 text-text-3">{icon}</span>
-    <div className="min-w-0">
-      <div className="truncate font-mono text-sm">{name}</div>
-      <div className="font-mono text-xs text-text-3">{children}</div>
-    </div>
-    {onCopy ? (
-      <IconButton
-        label={copyLabel ?? name}
-        size="sm"
-        className="opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100"
-        onClick={onCopy}
-      >
-        <Copy size={14} aria-hidden="true" />
-      </IconButton>
-    ) : (
-      <span />
-    )}
-    {onDelete && (
-      <IconButton
-        label={deleteLabel}
-        size="sm"
-        className="opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100"
-        onClick={onDelete}
-      >
-        <Trash2 size={14} aria-hidden="true" />
-      </IconButton>
-    )}
-  </li>
-);
-
-const ColumnPicker = ({
-  columns,
-  value,
-  onChange,
-  label,
-}: {
-  columns: Column[];
-  value: string[];
-  onChange: (ids: string[]) => void;
-  label: string;
-}) => (
-  <fieldset className="checks border-0 p-0">
-    <legend className="label mb-1.5 p-0">{label}</legend>
-    {columns.map((c) => (
-      <label key={c.id} className="font-mono">
-        <input
-          type="checkbox"
-          checked={value.includes(c.id)}
-          onChange={(e) => onChange(e.target.checked ? [...value, c.id] : value.filter((x) => x !== c.id))}
-        />
-        {c.name}
-      </label>
-    ))}
-  </fieldset>
 );
 
 /** 面板里的新增表单：标题 + 内容 + 取消 / 确认 */
@@ -288,8 +208,6 @@ const parseType = (m: Model, input: string, index?: ModelIndex): { type: string;
     : undefined;
   return e ? { type: arr, typeRef: e.id } : { type: normalizeType(text, m.dialect), typeRef: null };
 };
-
-const FK_ACTIONS: FkAction[] = ['noAction', 'restrict', 'cascade', 'setNull', 'setDefault'];
 
 // ───── 分区边界动态表单状态 ─────
 
@@ -871,7 +789,6 @@ const TableInspector = ({
   const fks = idx.childrenRef(table.id, 'foreignKey');
   const indexes = idx.childrenRef(table.id, 'index');
   const tableIds = [table.id, ...cols.map((c) => c.id)];
-  const name = (id: string) => model.objects[id]?.name ?? '?';
   const locked = readOnly;
   const fkCols = new Set(fks.flatMap((f) => f.columns));
 
@@ -909,11 +826,6 @@ const TableInspector = ({
   const [genDraftStored, setGenDraftStored] = useState(true);
   const [genDraftErr, setGenDraftErr] = useState<string | null>(null);
   const genDraftBasisRef = useRef<Versions | null>(null);
-  const [adding, setAdding] = useState<'check' | 'unique' | 'fk' | null>(null);
-  const [picked, setPicked] = useState<string[]>([]);
-  const [uniqueClustered, setUniqueClustered] = useState(false);
-  const emptyFk = { col: '', ref: '', refCol: '', onDelete: 'noAction' as FkAction };
-  const [fk, setFk] = useState(emptyFk);
   const typesId = useId();
   const mysqlTypeHintId = useId();
   const serialHintId = useId();
@@ -950,18 +862,11 @@ const TableInspector = ({
   );
 
   const strategyLocked = locked || publishedUnknown || isPublished;
-  const activeAdding = locked ? null : adding;
   const activeEditingStrategy = !strategyLocked && !isChild && editingStrategy;
   const activePartForm = locked || isChild ? null : partForm;
   const activeEditingBoundId = locked ? null : editingBoundId;
   const identityCols = cols.filter((c) => c.identity !== null);
 
-  const startAdding = (k: typeof adding) => {
-    setAdding(k);
-    setPicked([]);
-    setUniqueClustered(false);
-    setFk(emptyFk);
-  };
   const validateMysqlSafeIdent = (trimmed: string): string | null =>
     trimmed && !MYSQL_SAFE_IDENT_RE.test(trimmed) ? t('insp.mysqlSafeIdentErr') : null;
   const hasOtherClustered = (excludeId: string): boolean =>
@@ -1031,12 +936,6 @@ const TableInspector = ({
     const next = on ? [...(pk?.columns ?? []), colId] : (pk?.columns ?? []).filter((c) => c !== colId);
     ws.act('setPrimaryKey', { id: newId(), table: table.id, columns: next });
   };
-  // 外键可引用的列：被引用表上单列主键或唯一约束的列
-  const refCols = fk.ref
-    ? [...idx.childrenRef(fk.ref, 'primaryKey'), ...idx.childrenRef(fk.ref, 'unique')]
-        .filter((k) => k.columns.length === 1)
-        .map((k) => k.columns[0]!)
-    : [];
   const addColumn = () => {
     let n = cols.length + 1;
     while (cols.some((c) => c.name === `column_${n}`)) n++;
@@ -2148,273 +2047,26 @@ const TableInspector = ({
         {cols.length === 0 && <p className="hint">{t('insp.noColumns')}</p>}
       </Section>
 
-      <Section
-        title={t('insp.constraints')}
-        count={(pk ? 1 : 0) + fks.length + uniques.length + checks.length}
-        action={
-          <>
-            {!locked && (
-              <Menu
-                label={t('insp.addConstraint')}
-                trigger={<Plus size={14} aria-hidden="true" />}
-                triggerClassName="btn icon ghost sm"
-                items={[
-                  { label: t('insp.check'), onSelect: () => startAdding('check') },
-                  { label: t('insp.uniqueConstraint'), onSelect: () => startAdding('unique') },
-                  { label: t('insp.fk'), onSelect: () => startAdding('fk') },
-                ]}
-              />
-            )}
-          </>
-        }
-      >
-        <ul className="list-none space-y-0.5 p-0">
-          {pk && (
-            <Row
-              icon={<KeyRound size={14} aria-hidden="true" className="text-pk" />}
-              name={pk.name}
-              deleteLabel={`${t('insp.delete')} ${pk.name}`}
-              onDelete={locked ? undefined : () => ws.act('dropKey', { id: pk.id })}
-              onCopy={clip && !isChild && !locked ? () => clip.copyItems(table.id, [pk.id]) : undefined}
-              copyLabel={t('clip.copyItem', { name: pk.name })}
-            >
-              <div>
-                {model.dialect === 'mssql' &&
-                  `${isMssqlPkClustered(model, pk) ? 'CLUSTERED' : 'NONCLUSTERED'} `}
-                ({pk.columns.map(name).join(', ')})
-              </div>
-              {model.dialect === 'mssql' && !locked && (
-                <label className="mt-1 inline-flex items-center gap-1.5 font-sans text-xs text-text-2">
-                  <input
-                    type="checkbox"
-                    checked={isMssqlPkClustered(model, pk)}
-                    disabled={!isMssqlPkClustered(model, pk) && hasOtherClustered(pk.id)}
-                    title={
-                      !isMssqlPkClustered(model, pk) && hasOtherClustered(pk.id)
-                        ? t('insp.mssqlClusteredConflict')
-                        : undefined
-                    }
-                    onChange={(e) =>
-                      ws.act('setPrimaryKey', {
-                        id: pk.id,
-                        table: table.id,
-                        columns: pk.columns,
-                        ext: { mssql: { clustered: e.target.checked } },
-                      })
-                    }
-                  />
-                  {t('insp.mssqlClustered')}
-                </label>
-              )}
-            </Row>
-          )}
-          {fks.map((f) => (
-            <Row
-              key={f.id}
-              icon={<Link2 size={14} aria-hidden="true" className="text-fk" />}
-              name={f.name}
-              deleteLabel={`${t('insp.delete')} ${f.name}`}
-              onDelete={locked ? undefined : () => ws.act('dropKey', { id: f.id })}
-              onCopy={clip && !isChild && !locked ? () => clip.copyItems(table.id, [f.id]) : undefined}
-              copyLabel={t('clip.copyItem', { name: f.name })}
-            >
-              {f.columns.map(name).join(', ')} → {name(f.refTable)}.{f.refColumns.map(name).join(', ')}
-              {f.onDelete !== 'noAction' && ` · ON DELETE ${f.onDelete}`}
-            </Row>
-          ))}
-          {uniques.map((u) => (
-            <Row
-              key={u.id}
-              icon={<Fingerprint size={14} aria-hidden="true" />}
-              name={u.name}
-              deleteLabel={`${t('insp.delete')} ${u.name}`}
-              onDelete={locked ? undefined : () => ws.act('dropKey', { id: u.id })}
-              onCopy={clip && !isChild && !locked ? () => clip.copyItems(table.id, [u.id]) : undefined}
-              copyLabel={t('clip.copyItem', { name: u.name })}
-            >
-              UNIQUE{' '}
-              {model.dialect === 'mssql' ? `${u.ext?.mssql?.clustered ? 'CLUSTERED' : 'NONCLUSTERED'} ` : ''}(
-              {u.columns.map(name).join(', ')})
-            </Row>
-          ))}
-          {checks.map((k) => (
-            <Row
-              key={k.id}
-              icon={<Check size={14} aria-hidden="true" />}
-              name={k.name}
-              deleteLabel={`${t('insp.delete')} ${k.name}`}
-              onDelete={locked ? undefined : () => ws.act('dropKey', { id: k.id })}
-              onCopy={clip && !isChild && !locked ? () => clip.copyItems(table.id, [k.id]) : undefined}
-              copyLabel={t('clip.copyItem', { name: k.name })}
-            >
-              <Field
-                ws={ws}
-                label={`${t('insp.expr')} ${k.name}`}
-                value={k.expr}
-                basisIds={[k.id, ...tableIds]}
-                mono
-                className="inline-edit"
-                onCommit={(v, b) => ws.act('setCheckExpr', { id: k.id, expr: v.trim() }, b)}
-              />
-            </Row>
-          ))}
-        </ul>
-        {!pk && !fks.length && !uniques.length && !checks.length && activeAdding === null && (
-          <p className="hint">{t('insp.noConstraints')}</p>
-        )}
-        {activeAdding === 'check' && (
-          <AddForm title={t('insp.addCheck')} onCancel={() => setAdding(null)}>
-            <Field
-              ws={ws}
-              label={t('insp.checkExpr')}
-              placeholder="price > 0"
-              value=""
-              basisIds={tableIds}
-              mono
-              autoFocus
-              onCommit={(v, b) => {
-                if (v.trim() && ws.act('addCheck', { id: newId(), table: table.id, expr: v.trim() }, b))
-                  setAdding(null);
-              }}
-            />
-            <p className="hint">{t('insp.checkHint', { dialect: uiSpec.name })}</p>
-          </AddForm>
-        )}
-        {activeAdding === 'unique' && (
-          <AddForm
-            title={t('insp.addUnique')}
-            onCancel={() => setAdding(null)}
-            submit={
-              <button
-                type="button"
-                className="btn primary"
-                disabled={!picked.length}
-                onClick={() =>
-                  ws.act('addUnique', {
-                    id: newId(),
-                    table: table.id,
-                    columns: picked,
-                    ...(model.dialect === 'mssql' && uniqueClustered
-                      ? { ext: { mssql: { clustered: true } } }
-                      : {}),
-                  }) && setAdding(null)
-                }
-              >
-                {t('insp.addUnique')}
-              </button>
-            }
-          >
-            <ColumnPicker label={t('insp.pickColumns')} columns={cols} value={picked} onChange={setPicked} />
-            {model.dialect === 'mssql' && (
-              <div className="space-y-1">
-                <label className="check text-sm">
-                  <input
-                    type="checkbox"
-                    checked={uniqueClustered}
-                    disabled={hasOtherClustered('')}
-                    onChange={(e) => setUniqueClustered(e.target.checked)}
-                  />
-                  {t('insp.mssqlClustered')}
-                </label>
-                {hasOtherClustered('') && <p className="hint m-0">{t('insp.mssqlClusteredConflict')}</p>}
-              </div>
-            )}
-          </AddForm>
-        )}
-        {activeAdding === 'fk' && (
-          <AddForm
-            title={t('insp.addFk')}
-            onCancel={() => setAdding(null)}
-            submit={
-              <button
-                type="button"
-                className="btn primary"
-                disabled={!fk.col || !fk.ref || !fk.refCol}
-                onClick={() =>
-                  ws.act('addForeignKey', {
-                    id: newId(),
-                    table: table.id,
-                    columns: [fk.col],
-                    refTable: fk.ref,
-                    refColumns: [fk.refCol],
-                    onDelete: fk.onDelete,
-                  }) && setAdding(null)
-                }
-              >
-                {t('insp.addFk')}
-              </button>
-            }
-          >
-            <div className="grid grid-cols-2 gap-2">
-              <label className="field">
-                <span className="label">{t('insp.fkColumn')}</span>
-                <select
-                  className="select font-mono"
-                  value={fk.col}
-                  onChange={(e) => setFk({ ...fk, col: e.target.value })}
-                >
-                  <option value="">—</option>
-                  {cols.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="field">
-                <span className="label">{t('insp.refTable')}</span>
-                <select
-                  className="select font-mono"
-                  value={fk.ref}
-                  onChange={(e) => setFk({ ...fk, ref: e.target.value, refCol: '' })}
-                >
-                  <option value="">—</option>
-                  {idx
-                    .allRef('table')
-                    .filter((x) => !x.partitionOf)
-                    .map((x) => (
-                      <option key={x.id} value={x.id}>
-                        {x.name}
-                      </option>
-                    ))}
-                </select>
-              </label>
-              <label className="field">
-                <span className="label">{t('insp.refColumn')}</span>
-                <select
-                  className="select font-mono"
-                  value={fk.refCol}
-                  onChange={(e) => setFk({ ...fk, refCol: e.target.value })}
-                >
-                  <option value="">—</option>
-                  {refCols.map((c) => (
-                    <option key={c} value={c}>
-                      {name(c)}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="field">
-                <span className="label">{t('insp.onDelete')}</span>
-                <select
-                  className="select font-mono"
-                  value={fk.onDelete}
-                  onChange={(e) => setFk({ ...fk, onDelete: e.target.value as FkAction })}
-                >
-                  {FK_ACTIONS.map((a) => (
-                    <option key={a} value={a}>
-                      {t(`insp.fkAction.${a}`)}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
-            {fk.ref && !refCols.length && <p className="hint">{t('insp.fkNoKey')}</p>}
-          </AddForm>
-        )}
-      </Section>
+      <ConstraintSection
+        key={table.id}
+        model={model}
+        table={table}
+        cols={cols}
+        allTables={idx.allRef('table')}
+        tableIds={tableIds}
+        pk={pk}
+        fks={fks}
+        uniques={uniques}
+        checks={checks}
+        ws={ws}
+        locked={locked}
+        isChild={isChild}
+        clip={clip}
+        hasOtherClustered={hasOtherClustered}
+      />
 
       <IndexSection
+        key={`idx_${table.id}`}
         model={model}
         table={table}
         cols={cols}

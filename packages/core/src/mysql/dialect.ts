@@ -329,12 +329,19 @@ const validateMysqlModel = (m: Model): string[] => {
       case 'unique':
         if (o.name.toLowerCase() === 'primary') errs.push(`唯一约束 ${o.name}：不能使用保留名 PRIMARY`);
         if (o.nullsNotDistinct) errs.push(`唯一约束 ${o.name}：MySQL 不支持 NULLS NOT DISTINCT`);
+        if (o.deferrable || o.initiallyDeferred)
+          errs.push(`唯一约束 ${o.name}：MySQL 不支持 DEFERRABLE 唯一约束`);
         claim(`idx:${o.parent}`, o.name, o);
         break;
       case 'foreignKey':
+        if (o.deferrable || o.initiallyDeferred) {
+          errs.push(`外键 ${o.name}：MySQL 不支持 DEFERRABLE 外键约束`);
+        }
+        if (o.match === 'full') errs.push(`外键 ${o.name}：MySQL 不支持 MATCH FULL`);
         claim('schema_con', o.name, o);
         break;
       case 'check':
+        if (o.noInherit) errs.push(`检查约束 ${o.name}：MySQL 不支持 CHECK NO INHERIT`);
         claim('schema_con', o.name, o);
         break;
       case 'index': {

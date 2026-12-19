@@ -75,6 +75,8 @@ const makeUniqueObj = (id: string, tableId: string, colId: string) => ({
   nameMode: 'derived' as const,
   columns: [colId],
   nullsNotDistinct: false,
+  deferrable: false,
+  initiallyDeferred: false,
   comment: null,
 });
 
