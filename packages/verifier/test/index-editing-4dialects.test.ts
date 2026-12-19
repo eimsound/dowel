@@ -10,11 +10,13 @@ import {
   addIndex,
   addPrimaryKey,
   copyTables,
+  createAll,
   createPartition,
   createSchema,
   createTable,
   emptyModel,
   type Index,
+  plan,
   planPaste,
   renameKey,
   runMutator,
@@ -25,6 +27,7 @@ import {
   validate,
 } from '@dowel/core';
 import {
+  diffSnapshots,
   importMssqlSnapshot,
   importMysqlSnapshot,
   importSnapshot,
@@ -335,6 +338,71 @@ describe('四方言真实引擎索引高级选项与 updateIndex 闭环验证（
         const r = await verify(pgDb, imported, m1);
         expect(r.upDiff).toEqual([]);
         expect(r.downDiff).toEqual([]);
+      } finally {
+        await isolated.close();
+      }
+    });
+
+    test('N1 (PG): 逐版本演进（v0 唯一索引支撑 FK → v1 补兜底 PK → v2 唯一索引降级非唯一）在同库执行成功且无漂移', async () => {
+      const isolated = await createTestDb('ver_idx_pg_n1');
+      try {
+        const pgDb = isolated.db;
+        const m0 = emptyModel('pg');
+        const s = createSchema(m0, 'public');
+        const p = createTable(m0, s, 'p_n1');
+        const pa = addColumn(m0, p, { id: 'c_pa', name: 'a', type: 'integer', notNull: true });
+        const uqIx = addIndex(m0, p, [{ column: pa }], { unique: true }, 'ix_p_n1_a');
+        const c = createTable(m0, s, 'c_n1');
+        const cid = addColumn(m0, c, { id: 'c_cid', name: 'id', type: 'integer', notNull: true });
+        const ca = addColumn(m0, c, { id: 'c_ca', name: 'a', type: 'integer', notNull: true });
+        addPrimaryKey(m0, c, [cid]);
+        addForeignKey(m0, c, [ca], p, [pa]);
+
+        // v1：给父表补上兜底主键
+        const m1 = structuredClone(m0);
+        addPrimaryKey(m1, p, [pa]);
+
+        // v2：将唯一索引降级为非唯一（旧库上 FK 实际绑定的是唯一索引，规划器必须先删 FK 再删旧索引并重建）
+        const m2 = structuredClone(m1);
+        updateIndex(m2, uqIx, { elements: [{ column: pa }], unique: false });
+        expect(validate(m2)).toEqual([]);
+
+        // 在同一真实 PG 库上按 v0 -> v1 -> v2 逐版本执行，复现旧索引物理被 FK 绑定的场景
+        await pgDb.exec('DROP SCHEMA IF EXISTS public CASCADE');
+        for (const step of createAll(m0)) await pgDb.exec(step.sql);
+        const snapV0 = await readSnapshot(pgDb, ['public']);
+        for (const step of plan(m0, m1)) await pgDb.exec(step.sql);
+        for (const step of plan(m1, m2)) await pgDb.exec(step.sql);
+
+        const snapV2 = await readSnapshot(pgDb, ['public']);
+        const importedV2 = importSnapshot(snapV2);
+        const ixV2 = Object.values(importedV2.objects).find(
+          (o): o is Index => o.kind === 'index' && o.name === 'p_n1_a_idx',
+        );
+        expect(ixV2?.unique).toBe(false);
+        expect(Object.values(importedV2.objects).some((o) => o.kind === 'foreignKey')).toBe(true);
+
+        // 同库再按 v2 -> v1 -> v0 逆向回退，验证完整往返零漂移
+        for (const step of plan(m2, m1)) await pgDb.exec(step.sql);
+        for (const step of plan(m1, m0)) await pgDb.exec(step.sql);
+        const snapDown = await readSnapshot(pgDb, ['public']);
+        expect(diffSnapshots(snapV0, snapDown)).toEqual([]);
+
+        // 在独立库直接建 m2 作为标准快照，对比逐版本演进得到的 snapV2 零差异
+        const expected = await createTestDb('ver_idx_pg_n1_exp');
+        try {
+          await expected.db.exec('DROP SCHEMA IF EXISTS public CASCADE');
+          for (const step of createAll(m2)) await expected.db.exec(step.sql);
+          const snapExpectedV2 = await readSnapshot(expected.db, ['public']);
+          expect(diffSnapshots(snapExpectedV2, snapV2)).toEqual([]);
+        } finally {
+          await expected.close();
+        }
+
+        // 直接跨步 v0 -> v2 双向闭环验证也应 0 差异
+        const rDirect = await verify(pgDb, m0, m2);
+        expect(rDirect.upDiff).toEqual([]);
+        expect(rDirect.downDiff).toEqual([]);
       } finally {
         await isolated.close();
       }

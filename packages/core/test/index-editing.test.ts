@@ -23,6 +23,7 @@ import {
   isMssqlPkClustered,
   MutableModelIndex,
   OverlayModelIndex,
+  plan,
   planPaste,
   renameKey,
   runMacro,
@@ -271,6 +272,38 @@ describe('PostgreSQL 索引校验与 updateIndex', () => {
       unique: true,
     });
     expect((m.objects[uqIx] as Index).elements.map((e) => e.column)).toEqual([code, email]);
+  });
+
+  test('PG 唯一索引降级为非唯一（存在兜底主键）时，规划器会先删外键再重建索引与外键（N1）', () => {
+    const m0 = emptyModel('pg');
+    const s = createSchema(m0, 'public');
+    const p = createTable(m0, s, 'p');
+    const pa = addColumn(m0, p, { id: 'c_pa', name: 'a', type: 'integer', notNull: true });
+    const uqIx = addIndex(m0, p, [{ column: pa }], { unique: true }, 'ix_p_a');
+    const c = createTable(m0, s, 'c');
+    const cid = addColumn(m0, c, { id: 'c_cid', name: 'id', type: 'integer', notNull: true });
+    const ca = addColumn(m0, c, { id: 'c_ca', name: 'a', type: 'integer', notNull: true });
+    addPrimaryKey(m0, c, [cid]);
+    addForeignKey(m0, c, [ca], p, [pa]);
+
+    // v1：补上兜底主键
+    const m1 = structuredClone(m0);
+    addPrimaryKey(m1, p, [pa]);
+
+    // v2：将唯一索引改为非唯一（有兜底主键因此允许编辑）
+    const m2 = structuredClone(m1);
+    updateIndex(m2, uqIx, { elements: [{ column: pa }], unique: false });
+    expect(validate(m2)).toEqual([]);
+
+    const steps = plan(m1, m2);
+    const dropFkAt = steps.findIndex((st) => st.kind === 'dropForeignKey');
+    const dropIxAt = steps.findIndex((st) => st.kind === 'dropIndex');
+    const createIxAt = steps.findIndex((st) => st.kind === 'createIndex');
+    const addFkAt = steps.findIndex((st) => st.kind === 'addForeignKey');
+    expect(dropFkAt).toBeGreaterThanOrEqual(0);
+    expect(dropIxAt).toBeGreaterThan(dropFkAt);
+    expect(createIxAt).toBeGreaterThan(dropIxAt);
+    expect(addFkAt).toBeGreaterThan(dropIxAt);
   });
 });
 
