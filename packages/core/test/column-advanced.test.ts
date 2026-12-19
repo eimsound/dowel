@@ -239,11 +239,18 @@ describe('Issue #225.1：setCollation 四方言校验与规范化', () => {
       'regclass',
       'int4range',
       'integer[]',
+      'integer[3]',
+      'integer array',
+      'xid',
+      'jsonpath',
       'uuid[]',
       'pg_catalog.int4',
     ]) {
       expect(columnTypeSupportsCollation('pg', nonColl)).toBe(false);
     }
+    expect(columnTypeSupportsCollation('pg', '', 'enum-id')).toBe(false);
+    expect(columnTypeSupportsCollation('pg', '[]', 'enum-id')).toBe(false);
+    expect(columnTypeSupportsCollation('mssql', '[int]')).toBe(false);
     for (const coll of [
       'text',
       'varchar(50)',
@@ -260,6 +267,47 @@ describe('Issue #225.1：setCollation 四方言校验与规范化', () => {
       '[]',
     ]) {
       expect(columnTypeSupportsCollation('pg', coll)).toBe(true);
+    }
+
+    // R2-1: PG 枚举列（typeRef）不可携带 COLLATE，text(C) -> enum 自动清空 collation
+    {
+      const { m, s, t } = pgSetup();
+      const mood = E.createEnum(m, s, 'mood', ['ok', 'sad'], 'e_mood');
+      expect(() =>
+        E.addColumn(m, t, {
+          id: 'c_enum_bad',
+          name: 'm_bad',
+          type: '',
+          typeRef: mood,
+          collation: 'pg_catalog."C"',
+        }),
+      ).toThrow(/枚举列不支持列级排序规则/);
+      const em = E.addColumn(m, t, { id: 'c_enum', name: 'm', type: '', typeRef: mood });
+      expect(() => E.setCollation(m, em, 'pg_catalog."C"')).toThrow(/枚举列不支持列级排序规则/);
+      const txt = E.addColumn(m, t, {
+        id: 'c_txt',
+        name: 'label',
+        type: 'text',
+        collation: 'pg_catalog."C"',
+      });
+      E.setColumnType(m, txt, '', mood);
+      expect(get(m, txt, 'column').collation).toBeNull();
+      expect(validate(m)).toEqual([]);
+    }
+
+    // R2-2: 非 pg_catalog schema 下的自定义排序规则 public.c / public.posix 合法，仅无 schema 或 pg_catalog 下拒绝未加引号 c/posix
+    {
+      const { m, t } = pgSetup();
+      const c = E.addColumn(m, t, { id: 'c_coll', name: 'title', type: 'text' });
+      E.setCollation(m, c, 'public.c');
+      expect(get(m, c, 'column').collation).toBe('public.c');
+      expect(validate(m)).toEqual([]);
+      E.setCollation(m, c, 'public.posix');
+      expect(get(m, c, 'column').collation).toBe('public.posix');
+      expect(validate(m)).toEqual([]);
+      expect(() => E.setCollation(m, c, 'pg_catalog.c')).toThrow(/双引号/);
+      expect(() => E.setCollation(m, c, 'pg_catalog.posix')).toThrow(/双引号/);
+      expect(() => E.setCollation(m, c, 'public.default')).toThrow(/关键字/);
     }
 
     // MySQL

@@ -58,7 +58,7 @@ export const columnCollationState = (
   if (dialect === 'mssql' && column.generated !== null) {
     return { visible: false, disabled: true };
   }
-  if (!columnTypeSupportsCollation(dialect, column.type)) {
+  if (!columnTypeSupportsCollation(dialect, column.type, column.typeRef)) {
     return { visible: false, disabled: true };
   }
   if (dialect === 'pg' && isPartKey) {

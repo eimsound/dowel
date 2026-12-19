@@ -55,6 +55,7 @@ const PG_NON_COLLATABLE_TYPES: ReadonlySet<string> = new Set([
   'bytea',
   'json',
   'jsonb',
+  'jsonpath',
   'money',
   'inet',
   'cidr',
@@ -64,6 +65,10 @@ const PG_NON_COLLATABLE_TYPES: ReadonlySet<string> = new Set([
   'varbit',
   'bit varying',
   'oid',
+  'xid',
+  'xid8',
+  'cid',
+  'tid',
   'regproc',
   'regprocedure',
   'regoper',
@@ -198,21 +203,31 @@ const MSSQL_NON_COLLATABLE_TYPES: ReadonlySet<string> = new Set([
 
 /**
  * 判断指定方言与列类型是否允许设置列级排序规则（COLLATE）。
- * 采用保守黑名单（仅拒绝明确不可排序的内建类型），确保自定义域、citext、枚举、文本数组及未知类型不被误杀：
+ * 采用保守黑名单（仅拒绝明确不可排序的内建类型及 PG 枚举列），确保自定义域、citext、文本数组及未知类型不被误杀：
  * - SQLite：任意列类型/亲和性均支持 COLLATE；
- * - PostgreSQL：拒绝数值/布尔/时间/UUID/二进制/JSON/网络/几何/范围等内建标量及其数组，放行 text/varchar/char/bpchar/name/citext/text[]/自定义域与枚举；
+ * - PostgreSQL：拒绝枚举列（`typeRef !== null`）及数值/布尔/时间/UUID/二进制/JSON/网络/几何/范围等内建标量及其数组，放行 text/varchar/char/bpchar/name/citext/text[] 与自定义域；
  * - MySQL：拒绝数值/日期时间/二进制/BLOB/JSON/空间/VECTOR，放行 char/varchar/text/enum/set 与未知类型；
  * - MSSQL：拒绝数值/日期时间/二进制/uniqueidentifier/rowversion/xml/json/vector/空间等，放行 char/varchar/nchar/nvarchar/text/ntext/sysname 与未知类型。
  */
-export const columnTypeSupportsCollation = (dialect: Dialect, type: string): boolean => {
+export const columnTypeSupportsCollation = (
+  dialect: Dialect,
+  type: string,
+  typeRef?: string | null,
+): boolean => {
   if (dialect === 'sqlite') return true;
+  if (typeRef !== undefined && typeRef !== null) return false;
   const trimmed = type.trim();
   if (!trimmed) return true;
 
   if (dialect === 'pg') {
     let base = trimmed;
-    while (/\[\s*\]$/.test(base)) {
-      base = base.replace(/\[\s*\]$/, '').trim();
+    for (;;) {
+      const next = base
+        .replace(/\[\s*\d*\s*\]$/, '')
+        .replace(/\s+array(?:\s*\[\s*\d*\s*\])?$/i, '')
+        .trim();
+      if (next === base) break;
+      base = next;
     }
     if (!base) return true;
     if (/^pg_catalog\./i.test(base)) {
@@ -241,6 +256,7 @@ export const columnTypeSupportsCollation = (dialect: Dialect, type: string): boo
     .replace(/\s+/g, ' ')
     .replace(/\s*\([\s\S]*\)$/, '')
     .trim()
+    .replace(/^\[([^\]]+)\]$/, '$1')
     .toLowerCase();
   return !MSSQL_NON_COLLATABLE_TYPES.has(base);
 };
@@ -300,11 +316,11 @@ const parsePgCollationPart = (s: string, start: number): PgCollationPart => {
   return { end: i, raw: part, quoted: false, error: null };
 };
 
-/** 校验 PG 未加引号片段：内建大小写敏感名（C / POSIX）与 SQL 关键字（如 default）在 PG 中未加引号会触发查无此排序规则或语法错误 */
-const checkPgUnquotedPart = (part: PgCollationPart, isCollationName: boolean): string | null => {
+/** 校验 PG 未加引号片段：无 schema 或 pg_catalog 下的内建大小写敏感名（C / POSIX）与 SQL 关键字（如 default）在 PG 中未加引号会触发查无此排序规则或语法错误 */
+const checkPgUnquotedPart = (part: PgCollationPart, isBuiltinCollationName: boolean): string | null => {
   if (part.quoted) return null;
   const low = part.raw.toLowerCase();
-  if (isCollationName && (low === 'c' || low === 'posix')) {
+  if (isBuiltinCollationName && (low === 'c' || low === 'posix')) {
     const canonical = low.toUpperCase();
     return `PostgreSQL 排序规则 ${part.raw} 必须使用双引号（如 pg_catalog."${canonical}" 或 "${canonical}"）`;
   }
@@ -375,7 +391,8 @@ export const validateCollation = (
   if (second.end !== trimmed.length) {
     return { value: null, error: `PostgreSQL 排序规则 ${trimmed} 格式不合法` };
   }
-  const secondErr = checkPgUnquotedPart(second, true);
+  const isPgCatalog = first.raw.toLowerCase() === 'pg_catalog';
+  const secondErr = checkPgUnquotedPart(second, isPgCatalog);
   if (secondErr) return { value: null, error: secondErr };
   return { value: trimmed, error: null };
 };

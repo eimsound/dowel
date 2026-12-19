@@ -44,16 +44,14 @@ export const ColumnDefaultEditor = ({
       ? `seq:${c.default.nextval}`
       : `expr:${c.default.expr}`
     : 'none';
-  const [modeOverride, setModeOverride] = useState<{
-    colId: string;
-    defaultSig: string;
-    mode: ColumnDefaultMode;
-  } | null>(null);
-  const mode: ColumnDefaultMode = !supportsSeq
-    ? 'expr'
-    : modeOverride?.colId === c.id && modeOverride.defaultSig === defaultSig
-      ? modeOverride.mode
-      : actualMode;
+  const overrideKey = `${c.id}|${defaultSig}`;
+  const [prevKey, setPrevKey] = useState(overrideKey);
+  const [modeOverride, setModeOverride] = useState<ColumnDefaultMode | null>(null);
+  if (overrideKey !== prevKey) {
+    setPrevKey(overrideKey);
+    if (modeOverride !== null) setModeOverride(null);
+  }
+  const mode: ColumnDefaultMode = !supportsSeq ? 'expr' : (modeOverride ?? actualMode);
 
   const sequences = useMemo(
     () => (supportsSeq ? availableDefaultSequences(model) : []),
@@ -98,7 +96,7 @@ export const ColumnDefaultEditor = ({
               className="h-[22px] px-1.5 text-[11px]"
               aria-pressed={mode === 'expr'}
               disabled={disabled}
-              onClick={() => setModeOverride({ colId: c.id, defaultSig, mode: 'expr' })}
+              onClick={() => setModeOverride('expr')}
             >
               {t('insp.defaultExpr')}
             </button>
@@ -107,7 +105,7 @@ export const ColumnDefaultEditor = ({
               className="h-[22px] px-1.5 text-[11px]"
               aria-pressed={mode === 'sequence'}
               disabled={disabled}
-              onClick={() => setModeOverride({ colId: c.id, defaultSig, mode: 'sequence' })}
+              onClick={() => setModeOverride('sequence')}
             >
               {t('insp.defaultSeq')}
             </button>

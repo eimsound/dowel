@@ -2,6 +2,7 @@ import {
   addCheck,
   addColumn,
   type Column,
+  createEnum,
   createSchema,
   createSequence,
   createTable,
@@ -60,8 +61,11 @@ describe('列高级属性辅助逻辑（#169 / #225）', () => {
     expect(validateColumnCollation('pg', '"C"')).toBeNull();
     expect(validateColumnCollation('pg', 'pg_catalog."C"')).toBeNull();
     expect(validateColumnCollation('pg', 'pg_catalog."default"')).toBeNull();
+    expect(validateColumnCollation('pg', 'public.c')).toBeNull();
+    expect(validateColumnCollation('pg', 'public.posix')).toBeNull();
     expect(validateColumnCollation('pg', 'C')).not.toBeNull();
     expect(validateColumnCollation('pg', 'POSIX')).not.toBeNull();
+    expect(validateColumnCollation('pg', 'pg_catalog.c')).not.toBeNull();
     expect(validateColumnCollation('pg', 'default')).not.toBeNull();
     expect(validateColumnCollation('pg', '"; DROP TABLE t; --')).not.toBeNull();
     expect(validateColumnCollation('mysql', 'utf8mb4_unicode_ci')).toBeNull();
@@ -101,6 +105,12 @@ describe('列高级属性辅助逻辑（#169 / #225）', () => {
     const pg = emptyModel('pg');
     const pub = createSchema(pg, 'public');
     const pt = createTable(pg, pub, 't');
+    const mood = createEnum(pg, pub, 'mood', ['ok', 'sad']);
+    const enumCol = addColumn(pg, pt, { id: 'ce', name: 'm', type: '', typeRef: mood });
+    expect(columnCollationState('pg', pg.objects[enumCol] as Column, false)).toEqual({
+      visible: false,
+      disabled: true,
+    });
     const pgInt = addColumn(pg, pt, { id: 'p1', name: 'id', type: 'integer' });
     const pgArr = addColumn(pg, pt, { id: 'p2', name: 'tags', type: 'text[]' });
     const pgCitext = addColumn(pg, pt, { id: 'p3', name: 'email', type: 'citext' });

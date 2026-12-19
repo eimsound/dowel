@@ -8,6 +8,7 @@ import {
   addColumn,
   addPrimaryKey,
   type Column,
+  createEnum,
   createPartition,
   createSchema,
   createSequence,
@@ -31,7 +32,7 @@ import { beforeAll, describe, expect, test } from 'vitest';
 import { createTestMssqlDb, getMssqlAdminUrl, MSSQL_VERSION } from '../../../test/mssql.ts';
 import { MYSQL_URL, useMysqlTestDb } from '../../../test/mysql.ts';
 import { PG_URL, useTestDb } from '../../../test/pg.ts';
-import { verify } from '../src/index.ts';
+import { resetShadow, verify } from '../src/index.ts';
 
 const readTestPgMajor = async (db: Db): Promise<number> => {
   const vNum = await getEngine('pg').readVersionNum?.(db);
@@ -281,6 +282,45 @@ describe('四方言真实引擎列高级属性闭环验证（#169 / #225）', ()
       const rLive = await verify(db(), m0, m1);
       expect(rLive.upDiff).toEqual([]);
       expect(rLive.downDiff).toEqual([]);
+    });
+
+    test('text(COLLATE) 改为枚举列自动清空 collation 双向零差异，且自定义 public.c 排序规则导入校验通过（R2-1 / R2-2）', async () => {
+      const m0 = emptyModel('pg');
+      const s = createSchema(m0, 'public');
+      const mood = createEnum(m0, s, 'mood', ['ok', 'sad']);
+      const t = createTable(m0, s, 'status_items');
+      const id = addColumn(m0, t, { id: 'c_id', name: 'id', type: 'integer', notNull: true });
+      const st = addColumn(m0, t, {
+        id: 'c_st',
+        name: 'st',
+        type: 'text',
+        collation: 'pg_catalog."C"',
+      });
+      addPrimaryKey(m0, t, [id]);
+
+      const m1 = structuredClone(m0);
+      setColumnType(m1, st, '', mood);
+      expect((m1.objects[st] as Column).collation).toBeNull();
+      expect(validate(m1)).toEqual([]);
+      const rEnum = await verify(db(), m0, m1);
+      expect(rEnum.upDiff).toEqual([]);
+      expect(rEnum.downDiff).toEqual([]);
+
+      // R2-2: CREATE COLLATION public.c FROM "C" 导入后 validate() === []
+      const conn = db();
+      await resetShadow(conn, 'pg');
+      await conn.exec(`
+        CREATE SCHEMA public;
+        CREATE COLLATION public.c FROM "C";
+        CREATE TABLE public.coll_c (
+          id integer PRIMARY KEY,
+          label text COLLATE public.c
+        );
+      `);
+      const eng = getEngine('pg');
+      const snap = await eng.readSnapshot(conn);
+      const imported = eng.importSnapshot(snap);
+      expect(validate(imported)).toEqual([]);
     });
   });
 

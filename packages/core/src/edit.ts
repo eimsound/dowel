@@ -1349,9 +1349,14 @@ export const addColumn = (m: Model, table: string, spec: ColumnSpec): string => 
       : rawExt;
   const cleanedExt = cleanExt(normalizedRawExt);
   const resolvedType = serialKind ? PG_SERIAL_BASE[serialKind] : type;
+  const resolvedTypeRef = serialKind ? null : (spec.typeRef ?? null);
   const effectiveCollation = m.dialect === 'mssql' && spec.generated ? null : parsedCollation;
-  if (effectiveCollation !== null && !columnTypeSupportsCollation(m.dialect, resolvedType)) {
-    throw new EditError(`列类型 ${resolvedType} 不支持列级排序规则（COLLATE）`);
+  if (effectiveCollation !== null && !columnTypeSupportsCollation(m.dialect, resolvedType, resolvedTypeRef)) {
+    throw new EditError(
+      resolvedTypeRef
+        ? '枚举列不支持列级排序规则（COLLATE）'
+        : `列类型 ${resolvedType} 不支持列级排序规则（COLLATE）`,
+    );
   }
   let resolvedIdentity: Column['identity'] = null;
   if (spec.identity) {
@@ -1732,7 +1737,7 @@ export const setColumnType = (m: Model, id: string, rawType: string, typeRef: st
   }
   c.type = type;
   c.typeRef = typeRef;
-  if (c.collation !== null && !columnTypeSupportsCollation(m.dialect, type)) {
+  if (c.collation !== null && !columnTypeSupportsCollation(m.dialect, type, typeRef)) {
     c.collation = null;
   }
   if (
@@ -1787,8 +1792,10 @@ export const setCollation = (m: Model, id: string, collation: string | null) => 
   if (m.dialect === 'mssql' && c.generated !== null && next !== null) {
     throw new EditError('SQL Server 计算列不支持列级排序规则（COLLATE）');
   }
-  if (next !== null && !columnTypeSupportsCollation(m.dialect, c.type)) {
-    throw new EditError(`列类型 ${c.type} 不支持列级排序规则（COLLATE）`);
+  if (next !== null && !columnTypeSupportsCollation(m.dialect, c.type, c.typeRef)) {
+    throw new EditError(
+      c.typeRef ? '枚举列不支持列级排序规则（COLLATE）' : `列类型 ${c.type} 不支持列级排序规则（COLLATE）`,
+    );
   }
   if (m.dialect === 'pg' && next !== c.collation) {
     assertNotPartitionKeyCol(m, id, '修改排序规则');
