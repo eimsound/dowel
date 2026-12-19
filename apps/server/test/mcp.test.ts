@@ -2591,6 +2591,7 @@ describe.each([
         kind: 'extension',
         parent: ids.publicId,
         name: 'citext',
+        version: null,
         comment: null,
       };
       m.objects[ids.pgcrypto] = {
@@ -2598,6 +2599,7 @@ describe.each([
         kind: 'extension',
         parent: ids.auditId,
         name: 'pgcrypto',
+        version: null,
         comment: '加密函数',
       };
       const table = (id: string, parent: string, name: string, extra: Record<string, unknown> = {}) => {
@@ -3624,6 +3626,102 @@ describe.each([
           options: { start: '50', increment: '2', cache: '4', cycle: true },
         },
       });
+    },
+  );
+
+  test.skipIf(skip)(
+    'Wave 5 (#226)：list_mutators 暴露扩展/枚举值/跨 schema 移动，apply_changes 与 get_model 完整往返',
+    async () => {
+      const f = await setupEnv();
+      const tokAlice = await f.issueToken(f.alice.id, ['read', 'write']);
+
+      // 1. list_mutators 暴露 createExtension / dropExtension / setEnumValues / moveToSchema
+      const catalog = await f.callTool(tokAlice.token, 'list_mutators', {
+        names: ['createExtension', 'dropExtension', 'setEnumValues', 'moveToSchema', 'dropSchema'],
+      });
+      expect(catalog.isError).toBeFalsy();
+      const listed = (catalog.structuredContent!.mutators as { name: string }[]).map((x) => x.name);
+      expect(listed).toEqual([
+        'createExtension',
+        'dropExtension',
+        'setEnumValues',
+        'moveToSchema',
+        'dropSchema',
+      ]);
+
+      const head0 = await f.callTool(tokAlice.token, 'get_model', { project: f.p1Id });
+      const seq0 = head0.structuredContent!.seq as number;
+      const pubId = (head0.structuredContent!.schemas as { id: string; name: string }[]).find(
+        (s) => s.name === 'public',
+      )!.id;
+
+      // 2. apply_changes：新建 schema、扩展（带版本与注释）、枚举、表、序列，再移动表/枚举/序列并重排枚举值
+      const step1 = await f.callTool(tokAlice.token, 'apply_changes', {
+        project: f.p1Id,
+        baseSeq: seq0,
+        summary: 'Add extension, enum, schema and move objects',
+        ops: [
+          { name: 'createSchema', args: { id: '$ref:app', name: 'app' } },
+          {
+            name: 'createExtension',
+            args: { id: '$ref:trgm', schema: pubId, name: 'pg_trgm', version: '1.6' },
+          },
+          { name: 'setComment', args: { id: '$ref:trgm', comment: 'trigram' } },
+          {
+            name: 'createEnum',
+            args: { id: '$ref:status', schema: pubId, name: 'status', values: ['a', 'b', 'c'] },
+          },
+          { name: 'createSequence', args: { id: '$ref:seq', schema: pubId, name: 'order_seq' } },
+          { name: 'createTable', args: { id: '$ref:tbl', schema: pubId, name: 'orders' } },
+          {
+            name: 'addColumn',
+            args: { table: '$ref:tbl', column: { id: '$ref:id', name: 'id', type: 'serial' } },
+          },
+          { name: 'moveToSchema', args: { id: '$ref:tbl', schema: '$ref:app' } },
+          { name: 'moveToSchema', args: { id: '$ref:status', schema: '$ref:app' } },
+          { name: 'moveToSchema', args: { id: '$ref:seq', schema: '$ref:app' } },
+          { name: 'setEnumValues', args: { id: '$ref:status', values: ['c', 'a'] } },
+        ],
+      });
+      expect(step1.isError).toBeFalsy();
+      const refs = step1.structuredContent!.refs as Record<string, string>;
+      const seq1 = step1.structuredContent!.seq as number;
+
+      // 3. get_model 返回 extension version 与更新后的 schema 归属与枚举值
+      const after1 = await f.callTool(tokAlice.token, 'get_model', { project: f.p1Id });
+      const exts = after1.structuredContent!.extensions as {
+        id: string;
+        name: string;
+        version: string | null;
+        comment: string | null;
+      }[];
+      expect(exts).toContainEqual(
+        expect.objectContaining({ id: refs.trgm, name: 'pg_trgm', version: '1.6', comment: 'trigram' }),
+      );
+      const enums = after1.structuredContent!.enums as {
+        id: string;
+        schema: string;
+        values: string[];
+      }[];
+      expect(enums).toContainEqual(
+        expect.objectContaining({ id: refs.status, schema: 'app', values: ['c', 'a'] }),
+      );
+
+      // 4. dropExtension & dropSchema 干净清理
+      const step2 = await f.callTool(tokAlice.token, 'apply_changes', {
+        project: f.p1Id,
+        baseSeq: seq1,
+        ops: [
+          { name: 'dropExtension', args: { id: refs.trgm! } },
+          { name: 'dropSchema', args: { id: refs.app! } },
+        ],
+      });
+      expect(step2.isError).toBeFalsy();
+      const after2 = await f.callTool(tokAlice.token, 'get_model', { project: f.p1Id });
+      expect((after2.structuredContent!.extensions as unknown[]).length).toBe(0);
+      expect((after2.structuredContent!.schemas as { name: string }[]).map((s) => s.name)).toEqual([
+        'public',
+      ]);
     },
   );
 });

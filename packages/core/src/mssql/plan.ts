@@ -970,20 +970,97 @@ export const mssqlPlan = (from: Model, to: Model, opts?: MssqlPlanOptions): Step
       }
 
       // ───── P6c 跨 schema 迁移表、序列或非触发器不透明对象（ALTER SCHEMA [new] TRANSFER [old].[obj]） ─────
-      for (const o of common) {
-        const canTransfer =
-          o.kind === 'table' || o.kind === 'sequence' || (o.kind === 'opaque' && o.objType !== 'trigger');
-        if (!canTransfer) continue;
-        const c = cur.objects[o.id];
-        if (!c || !('parent' in c) || c.parent === o.parent) continue;
-        const oldSch = schemaOf(c.parent);
-        const newSch = schemaOf(o.parent);
-        emit(
-          'transferSchema',
-          o.id,
-          `ALTER SCHEMA ${mssqlIdent(newSch)} TRANSFER ${mssqlQualified(oldSch, c.name)}`,
-        );
-        c.parent = o.parent;
+      const movingInMssql = common.filter(
+        (o): o is Extract<Obj, { kind: 'table' | 'sequence' | 'opaque' }> => {
+          const canTransfer =
+            o.kind === 'table' || o.kind === 'sequence' || (o.kind === 'opaque' && o.objType !== 'trigger');
+          if (!canTransfer) return false;
+          const c = cur.objects[o.id];
+          return Boolean(c && 'parent' in c && c.parent !== o.parent);
+        },
+      );
+      if (movingInMssql.length > 0) {
+        const schemaObjNamesInCur = (schId: string, exclude: Set<string>): Set<string> => {
+          const names = new Set<string>();
+          for (const obj of Object.values(cur.objects)) {
+            if (exclude.has(obj.id)) continue;
+            if ((obj.kind === 'table' || obj.kind === 'sequence') && obj.parent === schId) {
+              names.add(obj.name.toLowerCase());
+            } else if (
+              (obj.kind === 'primaryKey' ||
+                obj.kind === 'unique' ||
+                obj.kind === 'foreignKey' ||
+                obj.kind === 'check') &&
+              tableOf(obj.parent).parent === schId
+            ) {
+              names.add(obj.name.toLowerCase());
+            } else if (obj.kind === 'column' && obj.default && !exclude.has(`${obj.id}#df`)) {
+              const tbl = tableOf(obj.parent);
+              if (tbl.parent === schId) names.add(mssqlDefaultNameOf(obj, tbl.name).toLowerCase());
+            } else if (obj.kind === 'opaque') {
+              const p = cur.objects[obj.parent];
+              const pSch = p?.kind === 'table' ? p.parent : obj.parent;
+              if (pSch === schId) names.add(obj.name.toLowerCase());
+            }
+          }
+          return names;
+        };
+        for (const o of movingInMssql) {
+          const c = cur.objects[o.id];
+          if (!c || !('parent' in c) || c.parent === o.parent) continue;
+          const oldSch = schemaOf(c.parent);
+          const newSch = schemaOf(o.parent);
+          const exclude = new Set<string>([c.id]);
+          const tableKeys: Obj[] = [];
+          const tableDfCols: Column[] = [];
+          if (c.kind === 'table') {
+            for (const obj of Object.values(cur.objects)) {
+              if (!('parent' in obj) || obj.parent !== c.id) continue;
+              if (
+                obj.kind === 'primaryKey' ||
+                obj.kind === 'unique' ||
+                obj.kind === 'foreignKey' ||
+                obj.kind === 'check'
+              ) {
+                exclude.add(obj.id);
+                tableKeys.push(obj);
+              } else if (obj.kind === 'column' && obj.default) {
+                exclude.add(`${obj.id}#df`);
+                tableDfCols.push(obj);
+              } else if (obj.kind === 'opaque') {
+                exclude.add(obj.id);
+              }
+            }
+          }
+          const takenInTarget = schemaObjNamesInCur(o.parent, exclude);
+          // 先临时改名所有与目标 schema 当前占用冲突的对象/约束，避免互换或迁移+改名撞名（P6d 会统一改到最终名）
+          if (c.kind === 'table') {
+            for (const k of tableKeys) {
+              if (!takenInTarget.has(k.name.toLowerCase())) continue;
+              const tmpName = `_dowel_tmp_${++tmp}`;
+              emit('rename', k.id, spRename(mssqlQualified(oldSch, k.name), tmpName, 'OBJECT'));
+              k.name = tmpName;
+            }
+            for (const col of tableDfCols) {
+              const curDf = mssqlDefaultNameOf(col, c.name);
+              if (!takenInTarget.has(curDf.toLowerCase())) continue;
+              const tmpName = `_dowel_tmp_${++tmp}`;
+              emit('rename', `${col.id}#df`, spRename(mssqlQualified(oldSch, curDf), tmpName, 'OBJECT'));
+              col.ext = { ...col.ext, mssql: { ...col.ext?.mssql, defaultName: tmpName } };
+            }
+          }
+          if (c.kind !== 'opaque' && takenInTarget.has(c.name.toLowerCase())) {
+            const tmpName = `_dowel_tmp_${++tmp}`;
+            emit('rename', c.id, spRename(mssqlQualified(oldSch, c.name), tmpName, 'OBJECT'));
+            c.name = tmpName;
+          }
+          emit(
+            'transferSchema',
+            o.id,
+            `ALTER SCHEMA ${mssqlIdent(newSch)} TRANSFER ${mssqlQualified(oldSch, c.name)}`,
+          );
+          c.parent = o.parent;
+        }
       }
 
       // ───── P6d 对象/列/约束/索引/默认约束改名（sp_rename + 两阶段临时名防冲突） ─────

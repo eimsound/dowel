@@ -237,10 +237,10 @@ export interface EngineAdapter {
   importSnapshot(snap: TargetSnapshot): Model;
   normalizeSnapshot(snap: TargetSnapshot): unknown;
   normalizeLiveSnapshot(snap: TargetSnapshot, reference: Model): TargetSnapshot;
-  /** 验证比对前对快照做模型相关的归一化（如 PG 15–17 衍生非空约束名归一化） */
+  /** 验证比对前对快照做模型相关的归一化（如 PG 15–17 衍生非空约束名与未锁定版本扩展归一化） */
   normalizeForVerify?(snap: TargetSnapshot, model: Model): TargetSnapshot;
-  /** 导入线上结构后的方言对齐（如 PG 衍生非空约束名对齐） */
-  alignImportedLive?(live: Model, reference: Model): Model;
+  /** 导入线上结构后的方言对齐（如 PG 衍生非空约束名与锁定版本扩展对齐） */
+  alignImportedLive?(live: Model, reference: Model, snapshot?: TargetSnapshot): Model;
   diffSnapshots(a: TargetSnapshot, b: TargetSnapshot): string[];
   fingerprint(snap: TargetSnapshot): string;
 

@@ -9,6 +9,7 @@ import type {
   Column,
   Constraint,
   Enum,
+  Extension,
   ForeignKey,
   Index,
   Model,
@@ -185,7 +186,11 @@ const sameDef = (a: Obj, b: Obj, mA?: Model, mB?: Model, fallbackA?: Model): boo
       return typeof pa === 'string' || typeof pb === 'string' ? pa === pb : same(pa, pb);
     }
     case 'extension':
-      return a.name === (b as typeof a).name && a.parent === (b as typeof a).parent;
+      return (
+        a.name === (b as typeof a).name &&
+        a.parent === (b as typeof a).parent &&
+        (a.version ?? null) === ((b as typeof a).version ?? null)
+      );
     case 'opaque': {
       const ob = b as Opaque;
       return (
@@ -633,7 +638,38 @@ const planWithIndexes = (
     if (!m) exprTypeMap.set(fromSchema, (m = new Map()));
     m.set(e.name, target);
   }
-  const exprRemap: QualifiedRemap = { schemas: exprSchemaMap, types: exprTypeMap };
+  const exprRelMap = new Map<string, Map<string, { schema: string; name: string }>>();
+  const addRelRemap = (fromSchema: string, fromName: string, target: { schema: string; name: string }) => {
+    if (target.schema === fromSchema && target.name === fromName) return;
+    let m = exprRelMap.get(fromSchema);
+    if (!m) exprRelMap.set(fromSchema, (m = new Map()));
+    m.set(fromName, target);
+  };
+  for (const q of fromIdx.allRef('sequence')) {
+    const fromSchema = get(from, q.parent, 'schema').name;
+    const now = to.objects[q.id];
+    if (now?.kind !== 'sequence') continue;
+    addRelRemap(fromSchema, q.name, { schema: get(to, now.parent, 'schema').name, name: now.name });
+  }
+  for (const t of fromIdx.allRef('table')) {
+    const fromSchema = get(from, t.parent, 'schema').name;
+    const now = to.objects[t.id];
+    if (now?.kind !== 'table') continue;
+    addRelRemap(fromSchema, t.name, { schema: get(to, now.parent, 'schema').name, name: now.name });
+  }
+  for (const c of fromIdx.allRef('column')) {
+    if (!c.identity) continue;
+    const now = to.objects[c.id];
+    if (now?.kind !== 'column' || !now.identity) continue;
+    const fromTbl = find(from, c.parent);
+    const toTbl = find(to, now.parent);
+    if (fromTbl?.kind !== 'table' || toTbl?.kind !== 'table') continue;
+    addRelRemap(get(from, fromTbl.parent, 'schema').name, c.identity.sequenceName, {
+      schema: get(to, toTbl.parent, 'schema').name,
+      name: now.identity.sequenceName,
+    });
+  }
+  const exprRemap: QualifiedRemap = { schemas: exprSchemaMap, types: exprTypeMap, relations: exprRelMap };
   /** 仅映射处于类型位置的枚举类型名（与 edit.ts 共用，不误改列引用、表别名或同名函数名）：供不透明对象检测换绑定与同步 P6 改名后状态 */
   const migratedOpaque = (w: Opaque): Opaque => remapOpaqueObjectEnumRefs(w, exprTypeMap);
   const postP6Opaque = (w: Opaque): Opaque => remapOpaqueObjectEnumRefs(w, curEnumRenameTypeMap);
@@ -655,7 +691,7 @@ const planWithIndexes = (
     if (tc.name !== rc.name)
       colRenames.set(tc.parent, [...(colRenames.get(tc.parent) ?? []), [rc.name, tc.name]]);
   }
-  const hasGlobalRename = exprSchemaMap.size > 0 || exprTypeMap.size > 0;
+  const hasGlobalRename = exprSchemaMap.size > 0 || exprTypeMap.size > 0 || exprRelMap.size > 0;
   const hasAnyExprMigration =
     hasGlobalRename || colRenames.size > 0 || willDetach.size > 0 || willAttach.size > 0;
   const migrateExpr = (expr: string, table: string): string => {
@@ -738,10 +774,19 @@ const planWithIndexes = (
 
   for (const o of common) {
     if (o.kind !== was(o).kind) throw new PlanError(`对象 ${o.id} 的种类从 ${was(o).kind} 变成了 ${o.kind}`);
-    if ('parent' in o && o.parent !== (was(o) as typeof o).parent && o.kind !== 'column')
-      throw new PlanError(`暂不支持把 ${o.kind} ${o.name} 移到其他 schema 或表`);
-    if (o.kind === 'column' && o.parent !== was(o).parent)
-      throw new PlanError(`不能把列 ${o.name} 移到其他表`);
+    if ('parent' in o && o.parent !== (was(o) as typeof o).parent) {
+      if (o.kind === 'column') throw new PlanError(`不能把列 ${o.name} 移到其他表`);
+      if (o.kind !== 'table' && o.kind !== 'sequence' && o.kind !== 'enum' && o.kind !== 'extension') {
+        throw new PlanError(`暂不支持把 ${o.kind} ${o.name} 移到其他 schema 或表`);
+      }
+    }
+    if (o.kind === 'sequence' && o.ownedBy !== null) {
+      const ownerCol = find(to, o.ownedBy);
+      const ownerTbl = ownerCol?.kind === 'column' ? find(to, ownerCol.parent) : undefined;
+      if (ownerTbl?.kind === 'table' && ownerTbl.parent !== o.parent) {
+        throw new PlanError(`序列 ${o.name} 归属于不同 schema 的列，PG 不允许将归属序列单独移到其他 schema`);
+      }
+    }
     if (o.kind === 'table') {
       const w = was(o);
       if ((w.partitionBy === null) !== (o.partitionBy === null)) {
@@ -806,7 +851,9 @@ const planWithIndexes = (
         }
       }
     }
-    if (o.kind === 'extension' && !sameDef(o, was(o))) throw new PlanError(`扩展暂不支持修改：${o.name}`);
+    if (o.kind === 'extension' && o.name !== was(o).name) {
+      throw new PlanError(`PG 不支持重命名扩展：${was(o).name} → ${o.name}`);
+    }
   }
 
   // ───── 渲染（都基于 cur） ─────
@@ -1271,11 +1318,21 @@ const planWithIndexes = (
         (w.kind === 'unique' || w.kind === 'index') &&
         (to.objects[o.parent] as Table).partitionBy !== null &&
         usesRenamedDirectCol(w);
+      const enumColExprHit =
+        enumCols.size > 0 &&
+        (w.kind === 'check'
+          ? usesCols(w, enumCols)
+          : w.kind === 'index' &&
+            ((w.where !== null && exprTouches(w.where, colsOfTable(w.parent, enumCols))) ||
+              w.elements.some(
+                (e) => e.expr !== null && exprTouches(e.expr, colsOfTable(w.parent, enumCols)),
+              )));
       if (
         !sameDef(o, migrated(w)) ||
         (regen.size > 0 && usesCols(w, regen)) ||
         (typeChanged.size > 0 && usesCols(w, typeChanged)) ||
         (exprs.length > 0 && exprs.some(mentionsRebuiltEnum)) ||
+        enumColExprHit ||
         partParentRenamedKeyCol
       ) {
         rebuild.add(o.id);
@@ -2098,7 +2155,265 @@ const planWithIndexes = (
     }
   }
 
-  // ───── P6 改名（含为腾出名字而临时改名） ─────
+  // ───── P6a Schema 改名（含待删 schema 腾名）+ P7a 建 schema + P7b 跨 schema 移动（SET SCHEMA） ─────
+  const runSchemaRenames = () => {
+    type SchemaItem = { id: string; target: string };
+    const sItems: SchemaItem[] = [];
+    for (const o of common) {
+      if (o.kind !== 'schema') continue;
+      const c = cur.objects[o.id];
+      if (c && c.name !== o.name) sItems.push({ id: o.id, target: o.name });
+    }
+    const targetSchemaNames = new Set(toIdx.allRef('schema').map((s) => s.name));
+    for (const o of removed) {
+      if (o.kind !== 'schema') continue;
+      const c = cur.objects[o.id];
+      if (c && targetSchemaNames.has(c.name)) sItems.push({ id: o.id, target: '' });
+    }
+    if (sItems.length === 0) return;
+    const byId = new Map(sItems.map((x) => [x.id, x]));
+    const apply = (it: SchemaItem, nextName: string) => {
+      const c = get(cur, it.id, 'schema');
+      emit('rename', it.id, `ALTER SCHEMA ${ident(c.name)} RENAME TO ${ident(nextName)}`);
+      c.name = nextName;
+    };
+    const occ = (name: string, selfId: string): string | undefined => {
+      for (const s of all(cur, 'schema')) if (s.id !== selfId && s.name === name) return s.id;
+      return undefined;
+    };
+    for (const it of sItems) if (!it.target) apply(it, `_dowel_tmp_${++tmp}`);
+    for (let changed = true; changed;) {
+      changed = false;
+      for (const it of sItems) {
+        if (!it.target) continue;
+        const hit = occ(it.target, it.id);
+        if (hit) {
+          const blocker = byId.get(hit);
+          if (!blocker) throw new PlanError(`名字 ${it.target} 已被占用，无法改名`);
+          if (blocker.target === it.target) throw new PlanError(`名字冲突：${it.target}`);
+          apply(blocker, `_dowel_tmp_${++tmp}`);
+          changed = true;
+        }
+      }
+    }
+    for (const it of sItems) {
+      if (!it.target) continue;
+      if (get(cur, it.id, 'schema').name !== it.target) apply(it, it.target);
+    }
+  };
+  runSchemaRenames();
+
+  for (const o of added) {
+    if (o.kind !== 'schema') continue;
+    emit('createSchema', o.id, `CREATE SCHEMA ${ident(o.name)}`);
+    cur.objects[o.id] = fresh(o);
+  }
+
+  // P7b：跨 schema 移动表、独立序列与枚举（ALTER TABLE / SEQUENCE / TYPE ... SET SCHEMA ...）
+  const movedImplicitNames = new Map<string, string>();
+  const movingSchemaObjs = common.filter((o) => {
+    if (o.kind !== 'table' && o.kind !== 'sequence' && o.kind !== 'enum') return false;
+    const c = cur.objects[o.id];
+    return Boolean(c && 'parent' in c && c.parent !== o.parent);
+  });
+  if (movingSchemaObjs.length > 0) {
+    // 1) 若归属序列与所属表在迁移后不再绑定或不在同一 schema，先解除 OWNED BY，避免 PG 拒绝或误带走序列
+    for (const s of all(cur, 'sequence')) {
+      if (s.ownedBy === null) continue;
+      const ownerCol = find(cur, s.ownedBy);
+      const ownerTbl = ownerCol?.kind === 'column' ? find(cur, ownerCol.parent) : undefined;
+      if (ownerTbl?.kind !== 'table') continue;
+      const toSeq = to.objects[s.id];
+      const toTbl = to.objects[ownerTbl.id];
+      const tblMoves = toTbl?.kind === 'table' && toTbl.parent !== ownerTbl.parent;
+      const seqMoves = toSeq?.kind === 'sequence' && toSeq.parent !== s.parent;
+      if (!tblMoves && !seqMoves) continue;
+      const staysTogether =
+        toSeq?.kind === 'sequence' &&
+        toTbl?.kind === 'table' &&
+        toSeq.ownedBy === s.ownedBy &&
+        toSeq.parent === toTbl.parent;
+      if (!staysTogether) {
+        emit('sequenceOwnedBy', s.id, `ALTER SEQUENCE ${qname(cur, s)} OWNED BY NONE`);
+        s.ownedBy = null;
+      }
+    }
+
+    const schemaOfCurTable = (tableId: string) => get(cur, tableId, 'table').parent;
+    const isOccupiedInSchema = (
+      schId: string,
+      name: string,
+      space: 'rel' | 'type',
+      exclude: Set<string>,
+    ): boolean => {
+      for (const id in cur.objects) {
+        const obj = cur.objects[id]!;
+        if (exclude.has(obj.id)) continue;
+        if (space === 'rel') {
+          if (
+            (obj.kind === 'table' || obj.kind === 'sequence') &&
+            obj.parent === schId &&
+            obj.name === name
+          ) {
+            return true;
+          }
+          if (
+            (obj.kind === 'index' || obj.kind === 'primaryKey' || obj.kind === 'unique') &&
+            schemaOfCurTable(obj.parent) === schId &&
+            obj.name === name
+          ) {
+            return true;
+          }
+          if (
+            obj.kind === 'column' &&
+            obj.identity &&
+            !exclude.has(`${obj.id}#seq`) &&
+            schemaOfCurTable(obj.parent) === schId &&
+            obj.identity.sequenceName === name
+          ) {
+            return true;
+          }
+        } else {
+          if ((obj.kind === 'table' || obj.kind === 'enum') && obj.parent === schId && obj.name === name) {
+            return true;
+          }
+        }
+      }
+      if (space === 'rel') {
+        for (const [k, impName] of fromImplicitNames) {
+          const curName = movedImplicitNames.get(k) ?? impName;
+          if (curName !== name) continue;
+          const descId = k.slice(0, k.indexOf('#imp#'));
+          if (exclude.has(k)) continue;
+          const desc = cur.objects[descId];
+          if (desc?.kind === 'table' && desc.partitionOf !== null && desc.parent === schId) return true;
+        }
+      }
+      return false;
+    };
+
+    const movingTables = movingSchemaObjs.filter((o): o is Table => o.kind === 'table');
+    const movingSeqs = movingSchemaObjs.filter((o): o is Sequence => o.kind === 'sequence');
+    const movingEnums = movingSchemaObjs.filter((o): o is Enum => o.kind === 'enum');
+
+    for (const o of movingTables) {
+      const c = get(cur, o.id, 'table');
+      if (c.parent === o.parent) continue;
+      const targetSchName = get(cur, o.parent, 'schema').name;
+      const cols = columnsOf(cur, c.id);
+      const colIds = new Set(cols.map((x) => x.id));
+      const ownedSeqs = all(cur, 'sequence').filter((s) => s.ownedBy !== null && colIds.has(s.ownedBy));
+      const relKeys = [
+        ...childrenOf(cur, c.id, 'index'),
+        ...childrenOf(cur, c.id, 'primaryKey'),
+        ...childrenOf(cur, c.id, 'unique'),
+      ];
+      const implicitKeys: { mapKey: string; kind: 'index' | 'constraint'; curName: string }[] = [];
+      if (c.partitionOf !== null) {
+        for (const [k, impName] of fromImplicitNames) {
+          if (!k.startsWith(`${c.id}#imp#`)) continue;
+          const origId = k.slice(`${c.id}#imp#`.length);
+          const origObj = from.objects[origId] ?? cur.objects[origId];
+          if (!origObj) continue;
+          implicitKeys.push({
+            mapKey: k,
+            kind: origObj.kind === 'index' ? 'index' : 'constraint',
+            curName: movedImplicitNames.get(k) ?? impName,
+          });
+        }
+      }
+      const exclude = new Set<string>([
+        c.id,
+        ...relKeys.map((k) => k.id),
+        ...cols.filter((x) => x.identity).map((x) => `${x.id}#seq`),
+        ...ownedSeqs.map((s) => s.id),
+        ...implicitKeys.map((x) => x.mapKey),
+      ]);
+      if (
+        isOccupiedInSchema(o.parent, c.name, 'rel', exclude) ||
+        isOccupiedInSchema(o.parent, c.name, 'type', exclude)
+      ) {
+        const tmpName = `_dowel_tmp_${++tmp}`;
+        emit('rename', c.id, `ALTER TABLE ${T(c.id)} RENAME TO ${ident(tmpName)}`);
+        c.name = tmpName;
+      }
+      for (const k of relKeys) {
+        if (!isOccupiedInSchema(o.parent, k.name, 'rel', exclude)) continue;
+        const tmpName = `_dowel_tmp_${++tmp}`;
+        emit(
+          'rename',
+          k.id,
+          k.kind === 'index'
+            ? `ALTER INDEX ${relIn(c.id, k.name)} RENAME TO ${ident(tmpName)}`
+            : `ALTER TABLE ${T(c.id)} RENAME CONSTRAINT ${ident(k.name)} TO ${ident(tmpName)}`,
+        );
+        k.name = tmpName;
+      }
+      for (const col of cols) {
+        if (!col.identity || !isOccupiedInSchema(o.parent, col.identity.sequenceName, 'rel', exclude))
+          continue;
+        const tmpName = `_dowel_tmp_${++tmp}`;
+        emit(
+          'rename',
+          `${col.id}#seq`,
+          `ALTER SEQUENCE ${relIn(c.id, col.identity.sequenceName)} RENAME TO ${ident(tmpName)}`,
+        );
+        col.identity.sequenceName = tmpName;
+      }
+      for (const s of ownedSeqs) {
+        if (!isOccupiedInSchema(o.parent, s.name, 'rel', exclude)) continue;
+        const tmpName = `_dowel_tmp_${++tmp}`;
+        emit('rename', s.id, `ALTER SEQUENCE ${qname(cur, s)} RENAME TO ${ident(tmpName)}`);
+        s.name = tmpName;
+      }
+      for (const imp of implicitKeys) {
+        if (!isOccupiedInSchema(o.parent, imp.curName, 'rel', exclude)) continue;
+        const tmpName = `_dowel_tmp_${++tmp}`;
+        emit(
+          'rename',
+          imp.mapKey,
+          imp.kind === 'index'
+            ? `ALTER INDEX ${relIn(c.id, imp.curName)} RENAME TO ${ident(tmpName)}`
+            : `ALTER TABLE ${T(c.id)} RENAME CONSTRAINT ${ident(imp.curName)} TO ${ident(tmpName)}`,
+        );
+        movedImplicitNames.set(imp.mapKey, tmpName);
+      }
+      emit('setSchema', o.id, `ALTER TABLE ${T(c.id)} SET SCHEMA ${ident(targetSchName)}`);
+      c.parent = o.parent;
+      // PG 执行 ALTER TABLE ... SET SCHEMA 时会自动把归属于表列的序列一并移到目标 schema
+      for (const s of ownedSeqs) s.parent = o.parent;
+    }
+
+    for (const o of movingSeqs) {
+      const c = get(cur, o.id, 'sequence');
+      if (c.parent === o.parent) continue;
+      const targetSchName = get(cur, o.parent, 'schema').name;
+      const exclude = new Set<string>([c.id]);
+      if (isOccupiedInSchema(o.parent, c.name, 'rel', exclude)) {
+        const tmpName = `_dowel_tmp_${++tmp}`;
+        emit('rename', c.id, `ALTER SEQUENCE ${qname(cur, c)} RENAME TO ${ident(tmpName)}`);
+        c.name = tmpName;
+      }
+      emit('setSchema', o.id, `ALTER SEQUENCE ${qname(cur, c)} SET SCHEMA ${ident(targetSchName)}`);
+      c.parent = o.parent;
+    }
+
+    for (const o of movingEnums) {
+      const c = get(cur, o.id, 'enum');
+      if (c.parent === o.parent) continue;
+      const targetSchName = get(cur, o.parent, 'schema').name;
+      const exclude = new Set<string>([c.id]);
+      if (isOccupiedInSchema(o.parent, c.name, 'type', exclude)) {
+        const tmpName = `_dowel_tmp_${++tmp}`;
+        emit('rename', c.id, `ALTER TYPE ${qname(cur, c)} RENAME TO ${ident(tmpName)}`);
+        c.name = tmpName;
+      }
+      emit('setSchema', o.id, `ALTER TYPE ${qname(cur, c)} SET SCHEMA ${ident(targetSchName)}`);
+      c.parent = o.parent;
+    }
+  }
+
+  // ───── P6b 改名（含为腾出名字而临时改名；schema 改名已在 P6a 完成） ─────
   type Renamable = {
     id: string;
     spaces: string[];
@@ -2191,7 +2506,7 @@ const planWithIndexes = (
     const o = to.objects[id]!;
     const c = cur.objects[id];
     if (!c) continue; // 已在前面被删掉重建
-    if (c.name !== o.name && c.kind !== 'opaque' && c.kind !== 'extension') {
+    if (c.name !== o.name && c.kind !== 'opaque' && c.kind !== 'extension' && c.kind !== 'schema') {
       items.push({
         id: o.id,
         spaces: spacesOf(c),
@@ -2278,7 +2593,8 @@ const planWithIndexes = (
         ancObjs.sort((a, b) => cmpKeyIn(cur, a, b));
         for (const ancObj of ancObjs) {
           const origId = detachedOrigin.get(ancObj.id) ?? ancObj.id;
-          const oldName = oldNameMap.get(`${desc.id}#imp#${origId}`);
+          const impOrigKey = `${desc.id}#imp#${origId}`;
+          const oldName = movedImplicitNames.get(impOrigKey) ?? oldNameMap.get(impOrigKey);
           const newName = newNameMap.get(`${desc.id}#imp#${ancObj.id}`);
           if (!oldName || !newName) continue;
           const impId = `${desc.id}#imp#${ancObj.id}`;
@@ -2331,9 +2647,9 @@ const planWithIndexes = (
       }
     }
   }
-  // 后面才删除的对象（枚举、序列、schema）如果占着新对象要用的名字，先改成临时名腾出来
+  // 后面才删除的对象（枚举、序列）如果占着新对象要用的名字，先改成临时名腾出来（schema 已在 P6a 处理）
   const removedNeedTmp = removed.filter(
-    (o) => (o.kind === 'enum' || o.kind === 'sequence' || o.kind === 'schema') && cur.objects[o.id],
+    (o) => (o.kind === 'enum' || o.kind === 'sequence') && cur.objects[o.id],
   );
   if (removedNeedTmp.length > 0) {
     const toNames = new Set<string>();
@@ -2505,17 +2821,54 @@ const planWithIndexes = (
     }
   }
 
-  // ───── P7 建 schema ─────
-  for (const o of added) {
-    if (o.kind !== 'schema') continue;
-    emit('createSchema', o.id, `CREATE SCHEMA ${ident(o.name)}`);
-    cur.objects[o.id] = fresh(o);
+  // ───── P7c 扩展：原地修改（SET SCHEMA / UPDATE TO）、同名删建配对与新建（schema 已在 P7a 创建） ─────
+  const removedExtByName = new Map<string, Extension>();
+  for (const o of removed) {
+    if (o.kind === 'extension' && Object.hasOwn(cur.objects, o.id)) {
+      removedExtByName.set(o.name, cur.objects[o.id] as Extension);
+    }
+  }
+  const updateExtension = (c: Extension, o: Extension) => {
+    if (c.parent !== o.parent) {
+      const targetSch = ident(get(cur, o.parent, 'schema').name);
+      emit('setSchema', o.id, `ALTER EXTENSION ${ident(c.name)} SET SCHEMA ${targetSch}`);
+      c.parent = o.parent;
+    }
+    const curVer = c.version ?? null;
+    const targetVer = o.version ?? null;
+    if (curVer !== null && targetVer !== null && targetVer !== curVer) {
+      throw new PlanError(
+        `PostgreSQL 扩展 ${c.name} 不支持直接从锁定版本 ${curVer} 变更为 ${targetVer}（PG 扩展通常无降级路径，回滚验证无法通过）；请先取消版本锁定（将 version 设为 null），再锁定新版本 ${targetVer}`,
+      );
+    }
+    if (targetVer !== null && targetVer !== curVer) {
+      emit('alterExtension', o.id, `ALTER EXTENSION ${ident(c.name)} UPDATE TO ${literal(targetVer)}`);
+      c.version = targetVer;
+    } else if (targetVer === null && curVer !== null) {
+      // 取消版本锁定不发射 SQL，仅同步内存状态
+      c.version = null;
+    }
+  };
+  for (const o of common) {
+    if (o.kind !== 'extension') continue;
+    const c = cur.objects[o.id];
+    if (c?.kind !== 'extension') continue;
+    updateExtension(c, o);
   }
   for (const o of added) {
     if (o.kind !== 'extension') continue;
+    const oldExt = removedExtByName.get(o.name);
+    if (oldExt) {
+      delete cur.objects[oldExt.id];
+      const rekeyed: Extension = { ...oldExt, id: o.id };
+      cur.objects[o.id] = rekeyed;
+      updateExtension(rekeyed, o);
+      continue;
+    }
     cur.objects[o.id] = fresh(o);
     const schema = ident(get(cur, o.parent, 'schema').name);
-    emit('createExtension', o.id, `CREATE EXTENSION ${ident(o.name)} WITH SCHEMA ${schema}`);
+    const ver = o.version ? ` VERSION ${literal(o.version)}` : '';
+    emit('createExtension', o.id, `CREATE EXTENSION ${ident(o.name)} WITH SCHEMA ${schema}${ver}`);
   }
   // ───── P8 建枚举、给枚举加值 ─────
   const dropDefaultCascade = (col: Column) => {

@@ -23,6 +23,7 @@ import {
   type ColumnExt,
   type Dialect,
   type Enum,
+  type Extension,
   type ForeignKey,
   type Index,
   type IndexElement,
@@ -56,6 +57,7 @@ import {
   requiredUniquePartitionKeys,
   rootTableId,
 } from './model.ts';
+import { mssqlDerivedNames } from './mssql/naming.ts';
 import { effectiveNotNull, setMssqlInferredNotNull, stripMssqlInferredNotNull } from './mssql/nullability.ts';
 import { MYSQL_SAFE_IDENT_RE } from './mysql/naming.ts';
 import { isMysqlUnsignedEligibleType } from './mysql/types.ts';
@@ -63,6 +65,7 @@ import {
   exprReferences,
   type QualifiedTypeRemap,
   remapOpaqueObjectEnumRefs,
+  remapQualifiedInExpr,
   renameInExpr,
   renameQualifiedInExpr,
   type Token,
@@ -208,15 +211,18 @@ export const renameSchema = (m: Model, id: string, name: string) => {
   if (!getDialect(m.dialect).capabilities.schemas) {
     throw new EditError('当前方言不支持重命名 schema');
   }
+  const s = get(m, id, 'schema');
+  if (m.dialect === 'mssql' && s.name.toLowerCase() === 'dbo' && name.toLowerCase() !== 'dbo') {
+    throw new EditError('SQL Server 内置 schema dbo 不能重命名');
+  }
   assertIdent(m, name, 'schema');
   const ci = m.dialect === 'sqlite' || m.dialect === 'mssql';
   if (
     all(m, 'schema').some(
-      (s) => (ci ? s.name.toLowerCase() === name.toLowerCase() : s.name === name) && s.id !== id,
+      (x) => (ci ? x.name.toLowerCase() === name.toLowerCase() : x.name === name) && x.id !== id,
     )
   )
     throw new EditError(`schema ${name} 已存在`);
-  const s = get(m, id, 'schema');
   const old = s.name;
   s.name = name;
   const d = getDialect(m.dialect);
@@ -236,13 +242,108 @@ export const dropSchema = (m: Model, id: string) => {
   if (!getDialect(m.dialect).capabilities.schemas) {
     throw new EditError('当前方言不支持删除默认 schema');
   }
-  for (const t of childrenOf(m, id, 'table')) dropTable(m, t.id);
-  for (const s of childrenOf(m, id, 'sequence')) dropSequence(m, s.id);
-  for (const e of childrenOf(m, id, 'enum')) dropEnum(m, e.id);
+  const sch = get(m, id, 'schema');
+  if (m.dialect === 'mssql' && sch.name.toLowerCase() === 'dbo') {
+    throw new EditError('SQL Server 内置 schema dbo 不能删除');
+  }
+  if (all(m, 'schema').length <= 1) {
+    throw new EditError('至少需要保留一个 schema，不能删除最后一个 schema');
+  }
+  const tablesInSchema = childrenOf(m, id, 'table');
+  const droppedTableIds = new Set<string>();
+  for (const t of tablesInSchema) {
+    droppedTableIds.add(t.id);
+    for (const desc of partitionDescendants(m, t.id)) droppedTableIds.add(desc.id);
+  }
+  const enumsInSchema = new Set(childrenOf(m, id, 'enum').map((e) => e.id));
+  if (enumsInSchema.size > 0) {
+    const usedOutside = all(m, 'column').find(
+      (c) => c.typeRef !== null && enumsInSchema.has(c.typeRef) && !droppedTableIds.has(c.parent),
+    );
+    if (usedOutside) {
+      const eName = get(m, usedOutside.typeRef!, 'enum').name;
+      throw new EditError(`schema ${sch.name} 中的枚举 ${eName} 仍被其他 schema 的列使用，无法删除`);
+    }
+    const opaqueOutside = all(m, 'opaque').find(
+      (o) => o.parent !== id && !droppedTableIds.has(o.parent) && o.deps.some((d) => enumsInSchema.has(d)),
+    );
+    if (opaqueOutside) {
+      const enumId = opaqueOutside.deps.find((d) => enumsInSchema.has(d))!;
+      const eName = get(m, enumId, 'enum').name;
+      throw new EditError(
+        `schema ${sch.name} 中的枚举 ${eName} 仍被其他 schema 的对象 ${opaqueOutside.name} 依赖，无法删除`,
+      );
+    }
+  }
+  for (const t of tablesInSchema) {
+    if (Object.hasOwn(m.objects, t.id)) dropTable(m, t.id);
+  }
+  for (const s of childrenOf(m, id, 'sequence')) {
+    if (Object.hasOwn(m.objects, s.id)) dropSequence(m, s.id);
+  }
+  const extIds = childrenOf(m, id, 'extension').map((x) => x.id);
+  for (const xId of extIds) {
+    delete m.objects[xId];
+  }
+  const schemaOpaques = childrenOf(m, id, 'opaque').map((o) => o.id);
+  dropDependentOpaques(m, new Set([id, ...schemaOpaques, ...extIds]));
+  for (const e of childrenOf(m, id, 'enum')) {
+    if (Object.hasOwn(m.objects, e.id)) dropEnum(m, e.id);
+  }
   delete m.objects[id];
 };
 
+// ───── 扩展（PG） ─────
+
+export const createExtension = (
+  m: Model,
+  schema: string,
+  name: string,
+  version: string | null = null,
+  id = newId(),
+): string => {
+  if (m.dialect !== 'pg') throw new EditError('当前方言不支持扩展（Extension）');
+  get(m, schema, 'schema');
+  assertIdent(m, name, 'extension');
+  if (isReservedId(id)) throw new EditError(`对象 ID ${id} 是保留名`);
+  if (Object.hasOwn(m.objects, id)) throw new EditError(`对象 ID ${id} 已存在`);
+  if (all(m, 'extension').some((x) => x.name === name)) throw new EditError(`扩展 ${name} 已存在`);
+  let normalizedVersion: string | null = null;
+  if (version !== null) {
+    const trimmed = version.trim();
+    if (!trimmed) throw new EditError('扩展版本不能为空字符串');
+    normalizedVersion = trimmed;
+  }
+  const o: Extension = {
+    id,
+    kind: 'extension',
+    name,
+    parent: schema,
+    version: normalizedVersion,
+    comment: null,
+  };
+  m.objects[o.id] = o;
+  return o.id;
+};
+
+export const dropExtension = (m: Model, id: string) => {
+  if (m.dialect !== 'pg') throw new EditError('当前方言不支持扩展（Extension）');
+  get(m, id, 'extension');
+  delete m.objects[id];
+  dropDependentOpaques(m, new Set([id]));
+};
+
 // ───── 枚举、序列 ─────
+
+const PG_ENUM_LABEL_MAX_BYTES = 63;
+const enumLabelEncoder = new TextEncoder();
+
+const assertPgEnumLabel = (value: string) => {
+  if (!value) throw new EditError('枚举值不能为空');
+  if (enumLabelEncoder.encode(value).length > PG_ENUM_LABEL_MAX_BYTES) {
+    throw new EditError(`枚举值 ${value} 超出 PostgreSQL 长度上限（${PG_ENUM_LABEL_MAX_BYTES} 字节）`);
+  }
+};
 
 export const createEnum = (
   m: Model,
@@ -256,7 +357,8 @@ export const createEnum = (
   assertIdent(m, name, 'enum');
   if (typeTaken(m, schema, name, '')) throw new EditError(`类型名 ${name} 已被占用`);
   if (!values.length || new Set(values).size !== values.length) throw new EditError('枚举值不能为空或重复');
-  const o: Enum = { id, kind: 'enum', parent: schema, name, values, comment: null };
+  for (const v of values) assertPgEnumLabel(v);
+  const o: Enum = { id, kind: 'enum', parent: schema, name, values: [...values], comment: null };
   m.objects[o.id] = o;
   return o.id;
 };
@@ -276,19 +378,162 @@ export const renameEnum = (m: Model, id: string, name: string) => {
   }
 };
 
-/** 在第 index 个位置插入新值（PG 只支持新增，不支持删除或重排） */
+/** 在第 index 个位置插入新值 */
 export const addEnumValue = (m: Model, id: string, value: string, index?: number) => {
   if (!getDialect(m.dialect).capabilities.enums) throw new EditError('当前方言不支持独立枚举类型');
+  assertPgEnumLabel(value);
   const e = get(m, id, 'enum');
   if (e.values.includes(value)) throw new EditError(`枚举值 ${value} 已存在`);
   e.values.splice(index ?? e.values.length, 0, value);
+};
+
+/** 替换枚举的完整值列表（支持重排、编辑、删除值；迁移规划期由 enumRebuild 安全重建类型） */
+export const setEnumValues = (m: Model, id: string, values: string[]) => {
+  if (!getDialect(m.dialect).capabilities.enums) throw new EditError('当前方言不支持独立枚举类型');
+  const e = get(m, id, 'enum');
+  if (!values.length) throw new EditError('枚举至少需要保留一个值');
+  for (const v of values) assertPgEnumLabel(v);
+  if (new Set(values).size !== values.length) throw new EditError('枚举值不能重复');
+  e.values = [...values];
 };
 
 export const dropEnum = (m: Model, id: string) => {
   if (!getDialect(m.dialect).capabilities.enums) throw new EditError('当前方言不支持独立枚举类型');
   get(m, id, 'enum');
   if (all(m, 'column').some((c) => c.typeRef === id)) throw new EditError('枚举仍被列使用');
+  if (all(m, 'opaque').some((o) => o.deps.includes(id))) throw new EditError('枚举仍被其他对象依赖');
   delete m.objects[id];
+};
+
+/** 将表、序列或（PG）枚举移动到目标 schema */
+export const moveToSchema = (m: Model, id: string, schema: string) => {
+  const d = getDialect(m.dialect);
+  if (!d.capabilities.schemas) throw new EditError('当前方言不支持跨 schema 移动对象');
+  const o = get(m, id);
+  const allowed = o.kind === 'table' || o.kind === 'sequence' || (o.kind === 'enum' && d.capabilities.enums);
+  if (!allowed) throw new EditError(`不支持将 ${o.kind} 移动到其他 schema`);
+  const targetSchema = get(m, schema, 'schema');
+  if (o.parent === schema) return;
+  const oldSchemaName = get(m, o.parent, 'schema').name;
+
+  if (o.kind === 'enum') {
+    if (typeTaken(m, schema, o.name, o.id)) {
+      throw new EditError(`目标 schema ${targetSchema.name} 中类型名 ${o.name} 已被占用`);
+    }
+    o.parent = schema;
+    rewriteExprs(m, (e) =>
+      d.renameQualifiedInExpr(e, oldSchemaName, o.name, { schema: targetSchema.name, name: o.name }),
+    );
+    rewriteOpaqueEnumRefs(
+      m,
+      new Map([[oldSchemaName, new Map([[o.name, { schema: targetSchema.name, name: o.name }]])]]),
+    );
+    return;
+  }
+
+  if (o.kind === 'sequence') {
+    if (m.dialect === 'pg' && o.ownedBy !== null) {
+      throw new EditError('序列归属于列，不能单独跨 schema 移动（随所属表移动或先解除序列归属）');
+    }
+    if (relTaken(m, schema, o.name, o.id)) {
+      throw new EditError(`目标 schema ${targetSchema.name} 中名字 ${o.name} 已被占用`);
+    }
+    o.parent = schema;
+    if (m.dialect === 'pg') {
+      const relMap = new Map([
+        [oldSchemaName, new Map([[o.name, { schema: targetSchema.name, name: o.name }]])],
+      ]);
+      rewriteExprs(m, (e) =>
+        remapQualifiedInExpr(e, { schemas: new Map(), types: new Map(), relations: relMap }),
+      );
+    } else {
+      rewriteExprs(m, (e) =>
+        d.renameQualifiedInExpr(e, oldSchemaName, o.name, { schema: targetSchema.name, name: o.name }),
+      );
+    }
+    return;
+  }
+
+  // table
+  normalizePartitionFamily(m, o.id);
+  if (m.dialect === 'pg') {
+    if (relTaken(m, schema, o.name, o.id) || typeTaken(m, schema, o.name, o.id)) {
+      throw new EditError(`目标 schema ${targetSchema.name} 中名字 ${o.name} 已被占用`);
+    }
+    for (const k of [
+      ...childrenOf(m, o.id, 'index'),
+      ...childrenOf(m, o.id, 'primaryKey'),
+      ...childrenOf(m, o.id, 'unique'),
+    ]) {
+      if (relTaken(m, schema, k.name, k.id)) {
+        throw new EditError(`目标 schema ${targetSchema.name} 中名字 ${k.name} 已被占用`);
+      }
+    }
+    const cols = columnsOf(m, o.id);
+    const colIds = new Set(cols.map((c) => c.id));
+    for (const c of cols) {
+      if (c.identity && relTaken(m, schema, c.identity.sequenceName, `${c.id}#seq`)) {
+        throw new EditError(`目标 schema ${targetSchema.name} 中名字 ${c.identity.sequenceName} 已被占用`);
+      }
+    }
+    const ownedSeqs = all(m, 'sequence').filter((s) => s.ownedBy !== null && colIds.has(s.ownedBy));
+    for (const s of ownedSeqs) {
+      if (relTaken(m, schema, s.name, s.id)) {
+        throw new EditError(`目标 schema ${targetSchema.name} 中名字 ${s.name} 已被占用`);
+      }
+    }
+    o.parent = schema;
+    const relEntries = new Map<string, { schema: string; name: string }>([
+      [o.name, { schema: targetSchema.name, name: o.name }],
+    ]);
+    for (const c of cols) {
+      if (c.identity) {
+        relEntries.set(c.identity.sequenceName, {
+          schema: targetSchema.name,
+          name: c.identity.sequenceName,
+        });
+      }
+    }
+    for (const s of ownedSeqs) {
+      s.parent = schema;
+      relEntries.set(s.name, { schema: targetSchema.name, name: s.name });
+    }
+    const relMap = new Map([[oldSchemaName, relEntries]]);
+    rewriteExprs(m, (e) =>
+      remapQualifiedInExpr(e, { schemas: new Map(), types: new Map(), relations: relMap }),
+    );
+    refreshDerivedNames(m, o.id);
+    return;
+  }
+
+  // mssql table
+  if (relTaken(m, schema, o.name, o.id)) {
+    throw new EditError(`目标 schema ${targetSchema.name} 中名字 ${o.name} 已被占用`);
+  }
+  for (const k of [
+    ...childrenOf(m, o.id, 'primaryKey'),
+    ...childrenOf(m, o.id, 'unique'),
+    ...childrenOf(m, o.id, 'foreignKey'),
+    ...childrenOf(m, o.id, 'check'),
+  ]) {
+    if (relTaken(m, schema, k.name, k.id)) {
+      throw new EditError(`目标 schema ${targetSchema.name} 中名字 ${k.name} 已被占用`);
+    }
+  }
+  for (const c of columnsOf(m, o.id)) {
+    if (!c.default) continue;
+    const dfName = c.ext?.mssql?.defaultName ?? mssqlDerivedNames.default(o.name, c.name);
+    if (relTaken(m, schema, dfName, `${c.id}#df`)) {
+      throw new EditError(`目标 schema ${targetSchema.name} 中名字 ${dfName} 已被占用`);
+    }
+  }
+  for (const op of childrenOf(m, o.id, 'opaque')) {
+    if (relTaken(m, schema, op.name, op.id)) {
+      throw new EditError(`目标 schema ${targetSchema.name} 中名字 ${op.name} 已被占用`);
+    }
+  }
+  o.parent = schema;
+  refreshDerivedNames(m, o.id);
 };
 
 const mergeSequenceOptions = (base: SequenceOptions, patch: Partial<SequenceOptions>): SequenceOptions => {
@@ -357,8 +602,16 @@ export const renameSequence = (m: Model, id: string, name: string) => {
   assertIdent(m, name, 'sequence');
   const s = get(m, id, 'sequence');
   if (relTaken(m, s.parent, name, id)) throw new EditError(`名字 ${name} 已被占用`);
+  const old = s.name;
   s.name = name;
   s.nameMode = 'explicit';
+  if (old !== name && m.dialect === 'pg') {
+    const schema = get(m, s.parent, 'schema').name;
+    const relMap = new Map([[schema, new Map([[old, { schema, name }]])]]);
+    rewriteExprs(m, (e) =>
+      remapQualifiedInExpr(e, { schemas: new Map(), types: new Map(), relations: relMap }),
+    );
+  }
 };
 
 export const dropSequence = (m: Model, id: string) => {
@@ -372,6 +625,7 @@ export const dropSequence = (m: Model, id: string) => {
     }
   }
   delete m.objects[id];
+  dropDependentOpaques(m, new Set([id]));
   for (const tid of affectedTables) refreshDerivedNames(m, tid);
 };
 
@@ -505,8 +759,48 @@ export const renameTable = (m: Model, id: string, name: string) => {
   normalizePartitionFamily(m, id);
   if (relTaken(m, t.parent, name, id) || typeTaken(m, t.parent, name, id))
     throw new EditError(`名字 ${name} 已被占用`);
+  const old = t.name;
+  const oldIdentitySeqs =
+    m.dialect === 'pg'
+      ? columnsOf(m, id)
+          .filter((c) => c.identity)
+          .map((c) => [c.id, c.identity!.sequenceName] as const)
+      : [];
+  const oldOwnedSeqs =
+    m.dialect === 'pg'
+      ? all(m, 'sequence')
+          .filter((s) => {
+            if (s.ownedBy === null) return false;
+            const owner = find(m, s.ownedBy);
+            return owner?.kind === 'column' && owner.parent === id;
+          })
+          .map((s) => [s.id, s.name] as const)
+      : [];
   t.name = name;
   refreshDerivedNames(m, id);
+  if (m.dialect === 'pg') {
+    const schema = get(m, t.parent, 'schema').name;
+    const relEntries = new Map<string, { schema: string; name: string }>();
+    if (old !== name) relEntries.set(old, { schema, name });
+    for (const [cid, oldSeq] of oldIdentitySeqs) {
+      const col = find(m, cid);
+      if (col?.kind === 'column' && col.identity && col.identity.sequenceName !== oldSeq) {
+        relEntries.set(oldSeq, { schema, name: col.identity.sequenceName });
+      }
+    }
+    for (const [sid, oldSeq] of oldOwnedSeqs) {
+      const seq = find(m, sid);
+      if (seq?.kind === 'sequence' && seq.name !== oldSeq) {
+        relEntries.set(oldSeq, { schema, name: seq.name });
+      }
+    }
+    if (relEntries.size > 0) {
+      const relMap = new Map([[schema, relEntries]]);
+      rewriteExprs(m, (e) =>
+        remapQualifiedInExpr(e, { schemas: new Map(), types: new Map(), relations: relMap }),
+      );
+    }
+  }
 };
 
 /** 删除依赖这些对象的不透明对象（视图、触发器等），与 PG 的 CASCADE 一致 */
@@ -529,7 +823,12 @@ export const dropTable = (m: Model, id: string, seen = new Set<string>()) => {
   get(m, id, 'table');
   // 级联删除其下所有子分区（支持多级），带环保护，不留悬空 partitionOf
   for (const child of partitionsOf(m, id)) dropTable(m, child.id, seen);
-  dropDependentOpaques(m, new Set([id, ...childrenOf(m, id, 'column').map((c) => c.id)]));
+  const colIds = childrenOf(m, id, 'column').map((c) => c.id);
+  const colIdSet = new Set(colIds);
+  const ownedSeqIds = all(m, 'sequence')
+    .filter((s) => s.ownedBy !== null && colIdSet.has(s.ownedBy))
+    .map((s) => s.id);
+  dropDependentOpaques(m, new Set([id, ...colIds, ...ownedSeqIds]));
   for (const fk of all(m, 'foreignKey')) if (fk.refTable === id && fk.parent !== id) delete m.objects[fk.id];
   for (const c of childrenOf(m, id, 'column')) {
     for (const s of all(m, 'sequence')) if (s.ownedBy === c.id) delete m.objects[s.id];
@@ -1556,8 +1855,12 @@ const dropColumnCascade = (m: Model, id: string, visited: Set<string>) => {
   for (const o of all(m, 'foreignKey')) {
     if (o.columns.includes(id) || o.refColumns.includes(id)) delete m.objects[o.id];
   }
+  const droppedOwnedSeqIds: string[] = [];
   for (const s of all(m, 'sequence')) {
-    if (s.ownedBy === id) delete m.objects[s.id];
+    if (s.ownedBy === id) {
+      droppedOwnedSeqIds.push(s.id);
+      delete m.objects[s.id];
+    }
   }
   for (const tid of affected) {
     for (const o of allChildrenOf(m, tid)) {
@@ -1582,7 +1885,7 @@ const dropColumnCascade = (m: Model, id: string, visited: Set<string>) => {
       }
     }
   }
-  dropDependentOpaques(m, new Set([id]));
+  dropDependentOpaques(m, new Set([id, ...droppedOwnedSeqIds]));
   delete m.objects[id];
 };
 

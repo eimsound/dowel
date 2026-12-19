@@ -7,10 +7,12 @@ import {
   Eye,
   FileCode,
   Focus,
+  Folder,
   Hash,
   Layers,
   List,
   Plus,
+  Puzzle,
   Search,
   Settings2,
   Sparkles,
@@ -43,11 +45,10 @@ export interface SelectedStore {
 
 const NOOP_SUBSCRIBE = () => () => {};
 
-const useIsSelected = (id: string, selectedProp: string | null, selectedStore?: SelectedStore): boolean =>
-  useSyncExternalStore(
-    selectedStore ? selectedStore.subscribe : NOOP_SUBSCRIBE,
-    () => (selectedStore ? selectedStore.getSnapshot() : selectedProp) === id,
-  );
+const useIsSelected = (id: string, selectedProp: string | null, selectedStore?: SelectedStore): boolean => {
+  const getSnap = () => (selectedStore ? selectedStore.getSnapshot() : selectedProp) === id;
+  return useSyncExternalStore(selectedStore ? selectedStore.subscribe : NOOP_SUBSCRIBE, getSnap, getSnap);
+};
 
 const VIRTUAL_THRESHOLD = 80;
 const OVERSCAN_PX = 360;
@@ -382,7 +383,10 @@ export const Sidebar = memo(
     selectedStore,
     modelIndex,
     onSelect,
+    onAddSchema,
+    onAddEnum,
     onAddSequence,
+    onAddExtension,
     sections = [],
     grouping,
     defaultGrouping,
@@ -398,7 +402,10 @@ export const Sidebar = memo(
     selectedStore?: SelectedStore;
     modelIndex?: ModelIndex;
     onSelect: (id: string) => void;
+    onAddSchema?: () => void;
+    onAddEnum?: () => void;
     onAddSequence?: () => void;
+    onAddExtension?: () => void;
     sections?: CanvasSection[];
     grouping?: SidebarGrouping;
     defaultGrouping?: SidebarGrouping;
@@ -509,11 +516,36 @@ export const Sidebar = memo(
         action?: ReactNode;
         items: { id: string; label: string; icon: ReactNode; hint?: string }[];
       }[] = [
+        ...(uiSpec.schemas
+          ? [
+              {
+                key: 'other:schemas',
+                title: t('ws.schemas'),
+                showEmpty: true,
+                action: onAddSchema ? (
+                  <IconButton label={t('ws.addSchema')} size="sm" onClick={onAddSchema}>
+                    <Plus size={13} aria-hidden="true" />
+                  </IconButton>
+                ) : undefined,
+                items: byName(effectiveIndex.allRef('schema')).map((x) => ({
+                  id: x.id,
+                  label: x.name,
+                  icon: <Folder size={16} aria-hidden="true" />,
+                })),
+              },
+            ]
+          : []),
         ...(uiSpec.enums
           ? [
               {
                 key: 'other:enums',
                 title: t('ws.enums'),
+                showEmpty: Boolean(onAddEnum),
+                action: onAddEnum ? (
+                  <IconButton label={t('ws.addEnum')} size="sm" onClick={onAddEnum}>
+                    <Plus size={13} aria-hidden="true" />
+                  </IconButton>
+                ) : undefined,
                 items: byName(effectiveIndex.allRef('enum')).map((x) => ({
                   id: x.id,
                   label: qname(x),
@@ -541,6 +573,26 @@ export const Sidebar = memo(
               },
             ]
           : []),
+        ...(model.dialect === 'pg'
+          ? [
+              {
+                key: 'other:extensions',
+                title: t('ws.extensions'),
+                showEmpty: Boolean(onAddExtension),
+                action: onAddExtension ? (
+                  <IconButton label={t('ws.addExtension')} size="sm" onClick={onAddExtension}>
+                    <Plus size={13} aria-hidden="true" />
+                  </IconButton>
+                ) : undefined,
+                items: byName(effectiveIndex.allRef('extension')).map((x) => ({
+                  id: x.id,
+                  label: x.name,
+                  hint: x.version ?? undefined,
+                  icon: <Puzzle size={16} aria-hidden="true" />,
+                })),
+              },
+            ]
+          : []),
         {
           key: 'other:opaque',
           title: t('ws.others'),
@@ -551,7 +603,20 @@ export const Sidebar = memo(
         },
       ];
       return groups.map((g) => ({ ...g, items: g.items.filter((i) => match(i.label)) }));
-    }, [model, effectiveIndex, uiSpec.enums, uiSpec.sequences, defSchema, qLower, onAddSequence, t]);
+    }, [
+      model,
+      effectiveIndex,
+      uiSpec.schemas,
+      uiSpec.enums,
+      uiSpec.sequences,
+      defSchema,
+      qLower,
+      onAddSchema,
+      onAddEnum,
+      onAddSequence,
+      onAddExtension,
+      t,
+    ]);
 
     const toggleGroupOpen = useCallback((groupKey: string) => {
       setCollapsedGroups((prev) => ({ ...prev, [groupKey]: !prev[groupKey] }));

@@ -66,6 +66,8 @@ export interface MenuItem {
   onSelect: () => void;
   danger?: boolean;
   checked?: boolean;
+  disabled?: boolean;
+  title?: string;
   separatorBefore?: boolean;
 }
 
@@ -210,10 +212,14 @@ const MenuButton = ({ item, onDone }: { item: MenuItem; onDone: () => void }) =>
   const props = {
     type: 'button' as const,
     tabIndex: nativeFocusgroup ? undefined : -1,
+    disabled: item.disabled,
+    title: item.title,
     className: cx(item.danger && 'danger'),
-    onPointerMove: (e: React.PointerEvent<HTMLButtonElement>) =>
-      e.currentTarget.focus({ focusVisible: false } as FocusOptions),
+    onPointerMove: (e: React.PointerEvent<HTMLButtonElement>) => {
+      if (!item.disabled) e.currentTarget.focus({ focusVisible: false } as FocusOptions);
+    },
     onClick: () => {
+      if (item.disabled) return;
       onDone();
       item.onSelect();
     },

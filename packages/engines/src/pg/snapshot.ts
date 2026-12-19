@@ -90,7 +90,7 @@ export interface TableSnap {
 export interface Snapshot {
   version: number;
   schemas: Record<string, { comment: string | null }>;
-  extensions: Record<string, { schema: string; comment: string | null }>;
+  extensions: Record<string, { schema: string; extVersion?: string | null; comment: string | null }>;
   opaques: Record<string, OpaqueSnap>;
   enums: Record<string, { schema: string; name: string; values: string[]; comment: string | null }>;
   sequences: Record<
@@ -154,11 +154,22 @@ export const readSnapshot = async (db: Db, only?: string[] | null): Promise<Snap
   ))
     snap.schemas[r.name] = { comment: r.comment };
 
-  for (const r of await db.query<{ name: string; schema: string; comment: string | null }>(
-    `select x.extname as name, n.nspname as schema, obj_description(x.oid, 'pg_extension') as comment
-       from pg_extension x join pg_namespace n on n.oid = x.extnamespace where ${ns}`,
+  for (const r of await db.query<{
+    name: string;
+    schema: string;
+    extVersion: string | null;
+    comment: string | null;
+  }>(
+    `select x.extname as name, n.nspname as schema, x.extversion as "extVersion",
+            case when obj_description(x.oid, 'pg_extension') is distinct from ae.comment
+                 then obj_description(x.oid, 'pg_extension')
+                 else null end as comment
+       from pg_extension x
+       join pg_namespace n on n.oid = x.extnamespace
+       left join pg_available_extensions ae on ae.name = x.extname
+      where ${ns}`,
   ))
-    snap.extensions[r.name] = { schema: r.schema, comment: r.comment };
+    snap.extensions[r.name] = { schema: r.schema, extVersion: r.extVersion, comment: r.comment };
 
   const enumByOid = new Map<number, string>();
   for (const r of await db.query<{

@@ -10,6 +10,7 @@ import {
   type HistoryStore,
   NON_TRANSACTIONAL_NOTE,
   type StepRisk,
+  type TargetSnapshot,
   type TimeoutInfo,
   type TxHooks,
 } from '../types.ts';
@@ -49,8 +50,8 @@ export const ignoreDefaultPublicCommentSnap = (snapshot: Snapshot, model: Model)
   return { ...snapshot, schemas: { ...snapshot.schemas, public: { ...pub, comment: null } } };
 };
 
-/** 对齐 PG 15–17 与 PG 18+ 非显式 NOT NULL 约束名（验证比对用） */
-const normalizeDerivedNotNullNames = (snap: Snapshot, model: Model): Snapshot => {
+/** 对齐 PG 15–17 与 PG 18+ 非显式 NOT NULL 约束名，以及未锁定版本的扩展版本（验证比对用） */
+const normalizeForVerifySnap = (snap: Snapshot, model: Model): Snapshot => {
   const explicitCols = new Set<string>();
   for (const col of all(model, 'column')) {
     if (!col.notNull || col.notNullName === null || col.notNullNameMode !== 'explicit') continue;
@@ -71,13 +72,42 @@ const normalizeDerivedNotNullNames = (snap: Snapshot, model: Model): Snapshot =>
     }
     tables[tableKey] = { ...table, columns };
   }
-  return { ...snap, tables };
+  const pinnedExtVersions = new Set<string>();
+  for (const ext of all(model, 'extension')) {
+    if ((ext.version ?? null) !== null) pinnedExtVersions.add(ext.name);
+  }
+  const extensions: Snapshot['extensions'] = {};
+  for (const [name, ext] of Object.entries(snap.extensions)) {
+    extensions[name] = pinnedExtVersions.has(name) ? ext : { ...ext, extVersion: null };
+  }
+  return { ...snap, tables, extensions };
 };
 
-/** 对齐线上导入模型的非显式 NOT NULL 约束名 */
-const alignDerivedNotNullNames = (live: Model, target: Model): Model => {
+/** 对齐线上导入模型的非显式 NOT NULL 约束名与显式锁定版本的扩展版本 */
+const alignImportedLiveModel = (live: Model, target: Model, snapshot?: TargetSnapshot): Model => {
+  const snapExts = (snapshot?.payload as Snapshot | undefined)?.extensions;
   let objects: Model['objects'] | null = null;
   for (const tObj of Object.values(target.objects)) {
+    if (tObj.kind === 'extension') {
+      const lObj = live.objects[tObj.id];
+      if (lObj?.kind !== 'extension') continue;
+      if ((tObj.version ?? null) === null) {
+        if ((lObj.version ?? null) !== null) {
+          objects ??= { ...live.objects };
+          objects[tObj.id] = { ...lObj, version: null };
+        }
+      } else {
+        const installed = snapExts?.[lObj.name]?.extVersion ?? null;
+        // 实装版本与目标锁定版本一致时对齐为相同值（零漂移）；不一致时保持 null，
+        // 让 plan(live, target) 发射 ALTER EXTENSION ... UPDATE TO 而不触发锁定版本互转的规划期拦截。
+        const alignedVer = installed !== null && installed === tObj.version ? installed : null;
+        if ((lObj.version ?? null) !== alignedVer) {
+          objects ??= { ...live.objects };
+          objects[tObj.id] = { ...lObj, version: alignedVer };
+        }
+      }
+      continue;
+    }
     if (tObj.kind !== 'column' || !tObj.notNull) continue;
     if (tObj.notNullNameMode === 'explicit' && tObj.notNullName !== null) continue;
     const lObj = live.objects[tObj.id];
@@ -412,10 +442,10 @@ export const pgEngine: EngineAdapter = {
 
   normalizeForVerify: (snap, model) => ({
     ...snap,
-    payload: normalizeDerivedNotNullNames(snap.payload as Snapshot, model),
+    payload: normalizeForVerifySnap(snap.payload as Snapshot, model),
   }),
 
-  alignImportedLive: alignDerivedNotNullNames,
+  alignImportedLive: alignImportedLiveModel,
 
   diffSnapshots: (a, b) => diffSnapshots(a.payload as Snapshot, b.payload as Snapshot),
 

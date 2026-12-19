@@ -13,13 +13,23 @@ import {
   ident,
   literal,
   type Model,
+  moveToSchema,
+  type Opaque,
+  renameTable,
   runMutator,
   setColumnType,
   setPartitionBy,
   type Table,
+  validate,
 } from '@dowel/core';
-import type { Db } from '@dowel/engines';
-import { analyze, InstanceLevelStatementError, NON_TRANSACTIONAL_NOTE, StepError } from '@dowel/verifier';
+import { type Db, getEngine } from '@dowel/engines';
+import {
+  analyze,
+  InstanceLevelStatementError,
+  NON_TRANSACTIONAL_NOTE,
+  StepError,
+  verify,
+} from '@dowel/verifier';
 import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
 
 import { connect, createTestDb, dbUrl, PG_URL } from '../../../test/pg.ts';
@@ -1735,4 +1745,91 @@ describe.skipIf(!PG_URL)('待规范化判定与真实 PG 读回一致：表达�
       await shadowDb.close();
     }
   });
+});
+
+describe.skipIf(!PG_URL)('canonicalize 写回不透明对象 drop（B4：触发器与 RLS 策略）', () => {
+  test('PG 表带触发器与 RLS 策略：moveToSchema 与 renameTable 经 canonicalize 写回 ddl 与 drop 后双向 verify() 零差异', async () => {
+    const shadowDb = await createTestDb('canonicalize_opaque_drop');
+    await claimShadow(shadowDb.url);
+    const shadow = pgShadow(shadowDb.url);
+    const verDb = await createTestDb('canonicalize_opaque_drop_ver');
+    try {
+      const conn = connect(verDb.url);
+      let prev: Model;
+      try {
+        await conn.db.exec(`
+          CREATE SCHEMA a;
+          CREATE SCHEMA b;
+          CREATE TABLE a.k (id bigint PRIMARY KEY, tenant_id bigint NOT NULL);
+          ALTER TABLE a.k ENABLE ROW LEVEL SECURITY;
+          CREATE FUNCTION a.noop_trig() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NEW; END;$$;
+          CREATE TRIGGER tg_k BEFORE INSERT ON a.k FOR EACH ROW EXECUTE FUNCTION a.noop_trig();
+          CREATE POLICY pol_k ON a.k FOR SELECT USING (tenant_id > 0);
+        `);
+        const pgEng = getEngine('pg');
+        prev = pgEng.importSnapshot(await pgEng.readSnapshot(conn.db));
+      } finally {
+        await conn.close();
+      }
+
+      const tbl = Object.values(prev.objects).find((o) => o.kind === 'table' && o.name === 'k')!;
+      const schB = Object.values(prev.objects).find((o) => o.kind === 'schema' && o.name === 'b')!;
+      const trig = Object.values(prev.objects).find(
+        (o): o is Opaque => o.kind === 'opaque' && o.objType === 'trigger',
+      )!;
+      const pol = Object.values(prev.objects).find(
+        (o): o is Opaque => o.kind === 'opaque' && o.objType === 'policy',
+      )!;
+      expect(trig.drop).toContain('a.k');
+      expect(pol.drop).toContain('a.k');
+
+      // 1) moveToSchema(a.k → b.k) → canonicalize 必须同步写回 ddl 和 drop
+      const moved = structuredClone(prev);
+      moveToSchema(moved, tbl.id, schB.id);
+      expect(pendingRefreshIds(prev, moved)).toEqual(expect.arrayContaining([trig.id, pol.id]));
+      const movedPatched = await shadow.canonicalize(prev, moved);
+      const movedCanon = structuredClone(moved);
+      for (const o of movedPatched) movedCanon.objects[o.id] = o;
+      expect((movedCanon.objects[trig.id] as Opaque).drop).toContain('b.k');
+      expect((movedCanon.objects[pol.id] as Opaque).drop).toContain('b.k');
+      expect(validate(movedCanon)).toEqual([]);
+
+      const verConn1 = connect(verDb.url);
+      try {
+        const rMove = await verify(verConn1.db, prev, movedCanon);
+        expect(rMove.upDiff).toEqual([]);
+        expect(rMove.downDiff).toEqual([]);
+        expect(rMove.readback?.up.total).toBe(0);
+        expect(rMove.readback?.down.total).toBe(0);
+      } finally {
+        await verConn1.close();
+      }
+
+      // 2) renameTable(a.k → a.k2) → canonicalize 必须同步写回 ddl 和 drop
+      const renamed = structuredClone(prev);
+      renameTable(renamed, tbl.id, 'k2');
+      expect(pendingRefreshIds(prev, renamed)).toEqual(expect.arrayContaining([trig.id, pol.id]));
+      const renPatched = await shadow.canonicalize(prev, renamed);
+      const renCanon = structuredClone(renamed);
+      for (const o of renPatched) renCanon.objects[o.id] = o;
+      expect((renCanon.objects[trig.id] as Opaque).drop).toContain('a.k2');
+      expect((renCanon.objects[pol.id] as Opaque).drop).toContain('a.k2');
+      expect(validate(renCanon)).toEqual([]);
+
+      const verConn2 = connect(verDb.url);
+      try {
+        const rRen = await verify(verConn2.db, prev, renCanon);
+        expect(rRen.upDiff).toEqual([]);
+        expect(rRen.downDiff).toEqual([]);
+        expect(rRen.readback?.up.total).toBe(0);
+        expect(rRen.readback?.down.total).toBe(0);
+      } finally {
+        await verConn2.close();
+      }
+    } finally {
+      await shadow.close();
+      await shadowDb.close();
+      await verDb.close();
+    }
+  }, 120_000);
 });

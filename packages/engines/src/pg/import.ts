@@ -65,6 +65,8 @@ export const importSnapshot = (snap: Snapshot): Model => {
       kind: 'extension' as const,
       name,
       parent: schemaId.get(x.schema)!,
+      // 导入扩展默认不锁定版本（快照保留 extVersion 供展示/读回核对，仅显式创建时才锁定版本）
+      version: null,
       comment: x.comment,
     });
 

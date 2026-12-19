@@ -57,7 +57,7 @@ export const exprsOf = (o: Obj | undefined): unknown => {
     case 'column':
       return o.generated || (o.default && 'expr' in o.default) ? [o.generated, o.default] : null;
     case 'opaque':
-      return o.ddl;
+      return [o.ddl, o.drop];
     default:
       return null;
   }
