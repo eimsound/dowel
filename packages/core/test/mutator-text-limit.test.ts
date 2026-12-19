@@ -149,6 +149,48 @@ describe('mutator 自由文本字段上限', () => {
         },
       ],
     });
+
+    const beforeUpdate = structuredClone(m);
+    expect(() =>
+      runMutator(m, 'updateIndex', {
+        id: 'ix_ok',
+        elements: [{ expr: overLimit('lower(name)') }],
+      }),
+    ).toThrow(tooLongMsg);
+    expect(() =>
+      runMutator(m, 'updateIndex', {
+        id: 'ix_ok',
+        elements: [{ column: 'c1', opclass: overLimit('text_pattern_ops') }],
+      }),
+    ).toThrow(tooLongMsg);
+    expect(() =>
+      runMutator(m, 'updateIndex', {
+        id: 'ix_ok',
+        elements: [{ column: 'c1', collation: overLimit('"C"') }],
+      }),
+    ).toThrow(tooLongMsg);
+    expect(() =>
+      runMutator(m, 'updateIndex', {
+        id: 'ix_ok',
+        elements: [{ column: 'c1' }],
+        where: overLimit('name IS NOT NULL'),
+      }),
+    ).toThrow(tooLongMsg);
+    expect(() =>
+      runMutator(m, 'updateIndex', {
+        id: 'ix_ok',
+        elements: [{ column: 'c1' }],
+        method: overLimit('btree'),
+      }),
+    ).toThrow(tooLongMsg);
+    expect(m).toEqual(beforeUpdate);
+
+    runMutator(m, 'updateIndex', {
+      id: 'ix_ok',
+      elements: [{ expr: atLimit('lower(name)') }],
+      where: atLimit('name IS NOT NULL'),
+      method: atLimit('btree'),
+    });
   });
 
   test('ColumnExt.mysql（enumValues / setValues）与 ColumnExt.mssql.identity 受限于 MAX_TEXT_ARG_LENGTH', () => {

@@ -299,6 +299,7 @@ export const mutators = {
     z.object({
       id,
       table: id,
+      name: name.optional(),
       elements: z.array(indexElementArg).min(1, { message: '索引至少需要一个元素' }),
       unique: z.boolean().optional(),
       method: text.optional(),
@@ -315,6 +316,23 @@ export const mutators = {
         Object.fromEntries(Object.entries(opts).filter(([, v]) => v !== undefined)),
         id,
       ),
+  ),
+  updateIndex: def(
+    z.object({
+      id,
+      elements: z.array(indexElementArg).min(1, { message: '索引至少需要一个元素' }),
+      unique: z.boolean().optional(),
+      method: text.optional(),
+      include: z.array(id).optional(),
+      where: text.nullable().optional(),
+      nullsNotDistinct: z.boolean().optional(),
+      ext: IndexExt.nullable().optional(),
+    }),
+    (m, { id, elements, ...opts }) =>
+      E.updateIndex(m, id, {
+        elements,
+        ...Object.fromEntries(Object.entries(opts).filter(([, v]) => v !== undefined)),
+      }),
   ),
   dropKey: def(z.object({ id }), (m, a) => E.dropKey(m, a.id)),
   renameKey: def(z.object({ id, name }), (m, a) => E.renameKey(m, a.id, a.name)),

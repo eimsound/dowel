@@ -15,6 +15,7 @@ export * from './edit.ts';
 export * from './empty.ts';
 export * from './generated.ts';
 export * from './ids.ts';
+export * from './index-validation.ts';
 export * from './ir.ts';
 export * from './json.ts';
 export * from './macros.ts';

@@ -512,7 +512,12 @@ export const readMysqlSnapshot = async (db: Db): Promise<MysqlSnapshot> => {
     const elements: MysqlIdxElemSnap[] = rows.map((r) => ({
       column: r.expression ? null : r.columnName,
       expr: r.expression ? r.expression.trim() : null,
-      length: r.subPart !== null && r.subPart !== undefined ? Number(r.subPart) : null,
+      length:
+        indexType === 'SPATIAL' || indexType === 'FULLTEXT'
+          ? null
+          : r.subPart !== null && r.subPart !== undefined
+            ? Number(r.subPart)
+            : null,
       desc: r.collation === 'D',
     }));
 

@@ -17,6 +17,20 @@ import {
 } from './generated.ts';
 import { isReservedId, newId } from './ids.ts';
 import {
+  findBlockingForeignKeyForIndexUpdate,
+  hasOtherMssqlClustered,
+  hasOtherSupportingKeyForForeignKey,
+  indexSupportsForeignKeyRef,
+  keyColumnsSupportForeignKeyRef,
+  pgMethodSupportsInclude,
+  pgMethodSupportsOrder,
+  pgMethodSupportsUnique,
+  resolveMysqlIndexType,
+  validateMssqlFillFactor,
+  validatePgIndexMethod,
+  validatePgOpclass,
+} from './index-validation.ts';
+import {
   type Check,
   type Column,
   type ColumnDefault,
@@ -90,7 +104,6 @@ import {
 import {
   isSqliteUniqueMergedIntoPk,
   SQLITE_STRICT_TYPES,
-  sqliteNormalizeCollation,
   sqliteNormalizeType,
   validateSqliteColumnType,
 } from './sqlite/types.ts';
@@ -1504,9 +1517,6 @@ const canonicalColumnType = (m: Model, type: string, typeRef: string | null | un
   return !type.trim() ? type : getDialect(m.dialect).normalizeType(type);
 };
 
-const canonicalCollation = (m: Model, collation: string | null): string | null =>
-  m.dialect === 'sqlite' ? sqliteNormalizeCollation(collation) : collation;
-
 const parseCollationOrThrow = (dialect: Dialect, collation: string | null): string | null => {
   const { value, error } = validateCollation(dialect, collation);
   if (error) throw new EditError(error);
@@ -2435,25 +2445,12 @@ export const setPrimaryKey = (
       }
     }
   }
-  const oldSet = [...existing.columns].sort().join();
-  const newSet = [...columns].sort().join();
-  if (oldSet !== newSet) {
-    const stillUnique =
-      childrenOf(m, table, 'unique').some((u) => [...u.columns].sort().join() === oldSet) ||
-      childrenOf(m, table, 'index').some(
-        (ix) =>
-          ix.unique &&
-          !ix.where &&
-          ix.elements.every((e) => e.column) &&
-          ix.elements
-            .map((e) => e.column!)
-            .sort()
-            .join() === oldSet,
-      );
-    if (!stillUnique) {
-      for (const fk of all(m, 'foreignKey')) {
-        if (fk.refTable === table && [...fk.refColumns].sort().join() === oldSet) delete m.objects[fk.id];
-      }
+  for (const fk of all(m, 'foreignKey')) {
+    if (fk.refTable !== table) continue;
+    if (!keyColumnsSupportForeignKeyRef(m.dialect, existing.columns, fk.refColumns)) continue;
+    if (keyColumnsSupportForeignKeyRef(m.dialect, columns, fk.refColumns)) continue;
+    if (!hasOtherSupportingKeyForForeignKey(m, table, fk.refColumns, existing.id)) {
+      delete m.objects[fk.id];
     }
   }
   existing.columns = [...columns];
@@ -2568,60 +2565,294 @@ export const addForeignKey = (
   return o.id;
 };
 
-export const addIndex = (
+export interface IndexSpec {
+  elements: Partial<IndexElement>[];
+  unique?: boolean;
+  method?: string;
+  include?: string[];
+  where?: string | null;
+  nullsNotDistinct?: boolean;
+  ext?: IndexExt | null;
+}
+
+interface PreparedIndexSpec {
+  elements: IndexElement[];
+  unique: boolean;
+  method: string;
+  include: string[];
+  where: string | null;
+  nullsNotDistinct: boolean;
+  ext: IndexExt | undefined;
+}
+
+const hasAnyKey = (obj: Record<string, unknown> | undefined): boolean =>
+  obj !== undefined && Object.values(obj).some((v) => v !== undefined);
+
+/**
+ * 校验并规范化索引规格（addIndex 与 updateIndex 共用的唯一事实源）：
+ * 按当前方言严格校验元素、选项与互斥约束，并在保存前消除冗余/已失效的派生字段。
+ */
+const prepareIndexSpec = (
   m: Model,
   table: string,
   elements: Partial<IndexElement>[],
-  opts: Partial<Pick<Index, 'unique' | 'method' | 'include' | 'where' | 'nullsNotDistinct' | 'ext'>> = {},
-  id = newId(),
-): string => {
-  if (opts.nullsNotDistinct && !getDialect(m.dialect).capabilities.nullsNotDistinct) {
-    throw new EditError('当前方言不支持 NULLS NOT DISTINCT');
-  }
+  opts: Omit<IndexSpec, 'elements'>,
+  excludeIndexId?: string,
+): PreparedIndexSpec => {
   if (elements.length === 0) throw new EditError('索引至少需要一个元素');
   if (!elements.every(isValidIndexElement)) throw new EditError('索引元素必须是列或非空表达式之一');
   const t = get(m, table, 'table');
   normalizePartitionFamily(m, table);
+
+  const unique = Boolean(opts.unique);
+  const include = [...(opts.include ?? [])];
+  const where = opts.where != null && opts.where.trim() !== '' ? opts.where.trim() : null;
+  const rawNnd = Boolean(opts.nullsNotDistinct);
+  const rawExt = opts.ext ?? undefined;
+
+  if (rawNnd && !getDialect(m.dialect).capabilities.nullsNotDistinct) {
+    throw new EditError('当前方言不支持 NULLS NOT DISTINCT');
+  }
+
   const fullElements: IndexElement[] = elements.map((e) => ({
-    column: null,
-    expr: null,
-    desc: false,
-    nullsFirst: null,
-    opclass: null,
-    collation: null,
-    ...e,
+    column: e.column ?? null,
+    expr: e.expr != null && e.expr.trim() !== '' ? e.expr.trim() : null,
+    desc: Boolean(e.desc),
+    nullsFirst: e.nullsFirst ?? null,
+    opclass: e.opclass != null && e.opclass.trim() !== '' ? e.opclass.trim() : null,
+    collation: e.collation != null && e.collation.trim() !== '' ? e.collation.trim() : null,
   }));
-  for (const e of fullElements) e.collation = canonicalCollation(m, e.collation);
+
   const elCols = fullElements.flatMap((e) => (e.column ? [e.column] : []));
   if (elCols.length) checkCols(m, table, elCols);
-  if (opts.include?.length) checkCols(m, table, opts.include);
+  if (include.length) {
+    checkCols(m, table, include);
+    if (m.dialect === 'mssql') {
+      if (new Set(include).size !== include.length) throw new EditError('INCLUDE 列不能重复');
+      const keyColSet = new Set(elCols);
+      if (include.some((c) => keyColSet.has(c))) {
+        throw new EditError('INCLUDE 列不能与索引键列重复');
+      }
+    }
+  }
   for (const e of fullElements) if (e.expr) checkExprColumns(m, table, e.expr);
-  if (opts.where) checkExprColumns(m, table, opts.where);
-  const genIdxErr = checkGeneratedIndexError(m, table, fullElements, opts.include ?? [], opts.where ?? null);
+  if (where) checkExprColumns(m, table, where);
+
+  let method = 'btree';
+  let nullsNotDistinct = false;
+  let ext: IndexExt | undefined;
+
+  if (m.dialect === 'pg') {
+    if (
+      hasAnyKey(rawExt?.mysql as Record<string, unknown> | undefined) ||
+      hasAnyKey(rawExt?.mssql as Record<string, unknown> | undefined)
+    ) {
+      throw new EditError('PostgreSQL 索引不支持其他方言扩展选项');
+    }
+    const methodRes = validatePgIndexMethod(opts.method);
+    if (methodRes.error) throw new EditError(methodRes.error);
+    method = methodRes.value;
+    if (unique && !pgMethodSupportsUnique(method)) {
+      throw new EditError(`PostgreSQL ${method} 索引不支持 UNIQUE`);
+    }
+    if (include.length > 0 && !pgMethodSupportsInclude(method)) {
+      throw new EditError(`PostgreSQL ${method} 索引不支持 INCLUDE 覆盖列`);
+    }
+    nullsNotDistinct = rawNnd;
+    const ordered = pgMethodSupportsOrder(method);
+    for (const e of fullElements) {
+      e.collation = parseCollationOrThrow('pg', e.collation);
+      const opcRes = validatePgOpclass(e.opclass);
+      if (opcRes.error) throw new EditError(opcRes.error);
+      e.opclass = opcRes.value;
+      if (!ordered) {
+        e.desc = false;
+        e.nullsFirst = null;
+      } else if (e.nullsFirst !== null && e.nullsFirst === e.desc) {
+        e.nullsFirst = null;
+      }
+    }
+  } else if (m.dialect === 'mysql') {
+    if (where !== null) throw new EditError('MySQL 不支持部分索引 WHERE 子句');
+    if (include.length > 0) throw new EditError('MySQL 不支持 INCLUDE 覆盖列');
+    if (hasAnyKey(rawExt?.mssql as Record<string, unknown> | undefined)) {
+      throw new EditError('MySQL 索引不支持 SQL Server 扩展选项');
+    }
+    const typeRes = resolveMysqlIndexType(opts.method, rawExt?.mysql?.indexType);
+    if (typeRes.error) throw new EditError(typeRes.error);
+    const mysqlType = typeRes.value;
+    if (unique && (mysqlType === 'FULLTEXT' || mysqlType === 'SPATIAL')) {
+      throw new EditError(`MySQL ${mysqlType} 索引不支持 UNIQUE`);
+    }
+    for (const e of fullElements) {
+      if (e.opclass !== null) throw new EditError('MySQL 索引不支持运算符类（opclass）');
+      if (e.collation !== null) throw new EditError('MySQL 索引不支持元素级排序规则（collation）');
+      if (e.nullsFirst !== null) throw new EditError('MySQL 索引不支持 NULLS FIRST / NULLS LAST');
+      if (mysqlType === 'FULLTEXT' || mysqlType === 'SPATIAL') e.desc = false;
+    }
+    const rawLengths = rawExt?.mysql?.lengths;
+    let normalizedLengths: (number | null)[] | undefined;
+    if (rawLengths !== undefined) {
+      for (const l of rawLengths) {
+        if (l !== null && (!Number.isInteger(l) || l <= 0)) {
+          throw new EditError('MySQL 索引前缀长度必须是正整数');
+        }
+      }
+      const sliced = fullElements.map((e, i) => {
+        const l = rawLengths[i] ?? null;
+        if (l !== null) {
+          if (!e.column) throw new EditError('MySQL 表达式索引元素不支持前缀长度');
+          if (mysqlType === 'FULLTEXT' || mysqlType === 'SPATIAL') {
+            throw new EditError(`MySQL ${mysqlType} 索引不支持前缀长度`);
+          }
+        }
+        return l;
+      });
+      if (sliced.some((l) => l !== null)) normalizedLengths = sliced;
+    }
+    method = mysqlType.toLowerCase();
+    const mysqlExt: NonNullable<IndexExt['mysql']> = {};
+    if (mysqlType !== 'BTREE') mysqlExt.indexType = mysqlType;
+    if (normalizedLengths) mysqlExt.lengths = normalizedLengths;
+    ext = Object.keys(mysqlExt).length > 0 ? { mysql: mysqlExt } : undefined;
+  } else if (m.dialect === 'sqlite') {
+    const mTrim = opts.method?.trim().toLowerCase() ?? '';
+    if (mTrim && mTrim !== 'btree') throw new EditError(`SQLite 不支持索引方法 ${opts.method}`);
+    if (include.length > 0) throw new EditError('SQLite 不支持 INCLUDE 覆盖列');
+    if (
+      hasAnyKey(rawExt?.mysql as Record<string, unknown> | undefined) ||
+      hasAnyKey(rawExt?.mssql as Record<string, unknown> | undefined)
+    ) {
+      throw new EditError('SQLite 索引不支持方言扩展选项');
+    }
+    for (const e of fullElements) {
+      if (e.opclass !== null) throw new EditError('SQLite 索引不支持运算符类（opclass）');
+      if (e.nullsFirst !== null) throw new EditError('SQLite 索引不支持 NULLS FIRST / NULLS LAST');
+      e.collation = parseCollationOrThrow('sqlite', e.collation);
+    }
+  } else if (m.dialect === 'mssql') {
+    const mTrim = opts.method?.trim().toLowerCase() ?? '';
+    if (mTrim && mTrim !== 'btree') throw new EditError(`SQL Server 不支持索引方法 ${opts.method}`);
+    if (hasAnyKey(rawExt?.mysql as Record<string, unknown> | undefined)) {
+      throw new EditError('SQL Server 索引不支持 MySQL 扩展选项');
+    }
+    for (const e of fullElements) {
+      if (e.expr !== null) {
+        throw new EditError('SQL Server 不支持直接建表达式索引，请使用计算列建索引');
+      }
+      if (e.opclass !== null) throw new EditError('SQL Server 索引不支持运算符类（opclass）');
+      if (e.collation !== null) throw new EditError('SQL Server 索引不支持元素级排序规则（collation）');
+      if (e.nullsFirst !== null) throw new EditError('SQL Server 索引不支持 NULLS FIRST / NULLS LAST');
+    }
+    const clustered = rawExt?.mssql?.clustered === true;
+    const ffRes = validateMssqlFillFactor(rawExt?.mssql?.fillFactor);
+    if (ffRes.error) throw new EditError(ffRes.error);
+    if (clustered) {
+      if (include.length > 0) throw new EditError('SQL Server CLUSTERED 索引不支持 INCLUDE 覆盖列');
+      if (where !== null) throw new EditError('SQL Server CLUSTERED 索引不支持 WHERE 过滤条件');
+      if (hasOtherMssqlClustered(m, table, excludeIndexId ?? '')) {
+        throw new EditError(`表 ${t.name} 已存在 CLUSTERED 主键、唯一约束或索引，每表最多允许 1 个`);
+      }
+    }
+    const mssqlExt: NonNullable<IndexExt['mssql']> = {};
+    if (clustered) mssqlExt.clustered = true;
+    if (ffRes.value !== undefined) mssqlExt.fillFactor = ffRes.value;
+    ext = Object.keys(mssqlExt).length > 0 ? { mssql: mssqlExt } : undefined;
+  }
+
+  const genIdxErr = checkGeneratedIndexError(m, table, fullElements, include, where);
   if (genIdxErr) throw new EditError(genIdxErr);
-  if (opts.unique && t.partitionBy !== null) {
+  if (unique && t.partitionBy !== null) {
     assertPartitionConstraintCompat(requiredUniquePartitionKeys(m, table), 'index', [], fullElements);
   }
-  const { ext, ...restOpts } = opts;
-  const cleanedExt = cleanExt(ext);
+
+  return {
+    elements: fullElements,
+    unique,
+    method,
+    include,
+    where,
+    nullsNotDistinct,
+    ext,
+  };
+};
+
+export const addIndex = (
+  m: Model,
+  table: string,
+  elements: Partial<IndexElement>[],
+  opts: Partial<Pick<Index, 'unique' | 'method' | 'include' | 'where' | 'nullsNotDistinct' | 'ext'>> & {
+    name?: string;
+  } = {},
+  id = newId(),
+): string => {
+  const prepared = prepareIndexSpec(m, table, elements, opts);
+  const explicitName = opts.name !== undefined ? opts.name : null;
+  if (explicitName !== null) {
+    assertIdent(m, explicitName, 'index');
+  }
   const o: Index = {
     ...keyBase(table, id),
     kind: 'index',
-    unique: false,
-    method: 'btree',
-    include: [],
-    where: null,
-    nullsNotDistinct: false,
-    ...restOpts,
-    elements: fullElements,
-    ...(cleanedExt ? { ext: cleanedExt as IndexExt } : {}),
+    unique: prepared.unique,
+    method: prepared.method,
+    elements: prepared.elements,
+    include: prepared.include,
+    where: prepared.where,
+    nullsNotDistinct: prepared.nullsNotDistinct,
+    ...(prepared.ext ? { ext: prepared.ext } : {}),
   };
   m.objects[o.id] = o;
-  refreshDerivedNames(m, table);
+  if (explicitName !== null) {
+    try {
+      renameKey(m, o.id, explicitName);
+    } catch (err) {
+      delete m.objects[o.id];
+      throw err;
+    }
+  } else {
+    refreshDerivedNames(m, table);
+  }
   return o.id;
 };
 
-/** 删约束或索引；删主键、唯一约束、唯一索引时，依赖它的外键一并删除 */
+/** 原子原地更新索引定义（元素、唯一性、方法、过滤条件、覆盖列、NULLS NOT DISTINCT 与方言扩展），保留显式名与注释 */
+export const updateIndex = (m: Model, id: string, spec: IndexSpec): void => {
+  const idx = get(m, id, 'index');
+  const prepared = prepareIndexSpec(
+    m,
+    idx.parent,
+    spec.elements,
+    {
+      unique: spec.unique,
+      method: spec.method,
+      include: spec.include,
+      where: spec.where,
+      nullsNotDistinct: spec.nullsNotDistinct,
+      ext: spec.ext,
+    },
+    idx.id,
+  );
+
+  // 若旧索引支撑外键引用，且更新后不再满足当前方言的外键引用条件且表上无其他唯一键兜底，则拒绝以避免静默删外键或留悬空引用（P06）
+  const blockingFk = findBlockingForeignKeyForIndexUpdate(m, idx, prepared);
+  if (blockingFk) {
+    throw new EditError(`该唯一索引正被外键 ${blockingFk.name} 引用，请先修改或删除对应外键`);
+  }
+
+  idx.unique = prepared.unique;
+  idx.method = prepared.method;
+  idx.elements = prepared.elements;
+  idx.include = prepared.include;
+  idx.where = prepared.where;
+  idx.nullsNotDistinct = prepared.nullsNotDistinct;
+  if (prepared.ext) idx.ext = prepared.ext;
+  else delete idx.ext;
+
+  if (idx.nameMode === 'derived') refreshDerivedNames(m, idx.parent);
+};
+
+/** 删约束或索引；删主键、唯一约束、唯一索引时，依赖它的外键（且无其他键支撑时）一并删除 */
 export const dropKey = (m: Model, id: string) => {
   const o = get(m, id);
   if (!(
@@ -2643,16 +2874,17 @@ export const dropKey = (m: Model, id: string) => {
       if (col?.kind === 'column' && col.ext?.sqlite?.autoincrement) clearSqliteAutoincrement(col);
     }
   }
-  const keyCols =
-    o.kind === 'primaryKey' || o.kind === 'unique'
-      ? o.columns
-      : o.kind === 'index' && o.unique && o.elements.every((e) => e.column) && !o.where
-        ? o.elements.map((e) => e.column!)
-        : null;
-  if (keyCols) {
-    const set = [...keyCols].sort().join();
-    for (const fk of all(m, 'foreignKey'))
-      if (fk.refTable === o.parent && [...fk.refColumns].sort().join() === set) delete m.objects[fk.id];
+  if (o.kind === 'primaryKey' || o.kind === 'unique' || o.kind === 'index') {
+    for (const fk of all(m, 'foreignKey')) {
+      if (fk.refTable !== o.parent) continue;
+      const supported =
+        o.kind === 'index'
+          ? indexSupportsForeignKeyRef(m, o, fk.refColumns)
+          : keyColumnsSupportForeignKeyRef(m.dialect, o.columns, fk.refColumns);
+      if (supported && !hasOtherSupportingKeyForForeignKey(m, o.parent, fk.refColumns, o.id)) {
+        delete m.objects[fk.id];
+      }
+    }
   }
   delete m.objects[id];
 };

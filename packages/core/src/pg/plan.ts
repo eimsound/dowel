@@ -1336,7 +1336,7 @@ const planWithIndexes = (
         partParentRenamedKeyCol
       ) {
         rebuild.add(o.id);
-        if (o.kind === 'primaryKey' || o.kind === 'unique' || (o.kind === 'index' && o.unique)) {
+        if (o.kind === 'primaryKey' || o.kind === 'unique' || (w.kind === 'index' && w.unique)) {
           refTablesWithGoneKey.add(o.parent);
         }
       }
