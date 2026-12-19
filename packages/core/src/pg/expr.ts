@@ -236,7 +236,7 @@ export const columnRefs = (expr: string): Token[] => {
   const sig = tokenize(expr).filter((x) => !isTrivia(x));
   const out: Token[] = [];
   const castDepths: number[] = [];
-  const jsonFnDepths: number[] = [];
+  const jsonFnStack: { depth: number; fn: string }[] = [];
   const skipIndices = new Set<number>();
   let parenDepth = 0;
 
@@ -249,7 +249,7 @@ export const columnRefs = (expr: string): Token[] => {
     }
     if (isPunct(x, ')')) {
       if (castDepths.at(-1) === parenDepth) castDepths.pop();
-      if (jsonFnDepths.at(-1) === parenDepth) jsonFnDepths.pop();
+      if (jsonFnStack.at(-1)?.depth === parenDepth) jsonFnStack.pop();
       parenDepth = Math.max(0, parenDepth - 1);
       continue;
     }
@@ -264,7 +264,7 @@ export const columnRefs = (expr: string): Token[] => {
       !isPunct(sig[i - 1], '.') &&
       isPunct(sig[i + 1], '(')
     ) {
-      jsonFnDepths.push(parenDepth + 1);
+      jsonFnStack.push({ depth: parenDepth + 1, fn: x.text });
       continue;
     }
     if (x.kind === 'ident' && x.text === 'returning' && !isPunct(sig[i - 1], '.')) {
@@ -272,16 +272,128 @@ export const columnRefs = (expr: string): Token[] => {
       if (endIdx >= i + 1) i = endIdx;
       continue;
     }
-    if (
-      jsonFnDepths.at(-1) === parenDepth &&
-      x.kind === 'ident' &&
-      !isPunct(sig[i - 1], '.') &&
-      ((x.text === 'empty' && sig[i - 1]?.kind === 'ident' && sig[i - 1]!.text === 'on') ||
+    const curJsonFn = jsonFnStack.at(-1)?.depth === parenDepth ? jsonFnStack.at(-1)!.fn : null;
+    if (curJsonFn && x.kind === 'ident' && !isPunct(sig[i - 1], '.')) {
+      // PASSING <expr> AS <varname>
+      if (x.text === 'passing' && !isPunct(sig[i - 1], '(') && !isPunct(sig[i - 1], ',')) {
+        continue;
+      }
+      if (x.text === 'as' && isIdent(sig[i + 1])) {
+        i++;
+        continue;
+      }
+      // WITH|WITHOUT [CONDITIONAL|UNCONDITIONAL] [ARRAY] WRAPPER / WITH|WITHOUT UNIQUE [KEYS]
+      if (x.text === 'with' || x.text === 'without') {
+        let j = i + 1;
+        if (
+          sig[j]?.kind === 'ident' &&
+          (sig[j]!.text === 'conditional' || sig[j]!.text === 'unconditional')
+        ) {
+          j++;
+        }
+        if (sig[j]?.kind === 'ident' && sig[j]!.text === 'array') j++;
+        if (sig[j]?.kind === 'ident' && sig[j]!.text === 'wrapper') {
+          i = j;
+          continue;
+        }
+        if (sig[i + 1]?.kind === 'ident' && sig[i + 1]!.text === 'unique') {
+          i += sig[i + 2]?.kind === 'ident' && sig[i + 2]!.text === 'keys' ? 2 : 1;
+          continue;
+        }
+      }
+      // KEEP|OMIT QUOTES [ON SCALAR STRING]
+      if (
+        (x.text === 'keep' || x.text === 'omit') &&
+        sig[i + 1]?.kind === 'ident' &&
+        sig[i + 1]!.text === 'quotes'
+      ) {
+        i += 1;
+        if (
+          sig[i + 1]?.kind === 'ident' &&
+          sig[i + 1]!.text === 'on' &&
+          sig[i + 2]?.kind === 'ident' &&
+          sig[i + 2]!.text === 'scalar' &&
+          sig[i + 3]?.kind === 'ident' &&
+          sig[i + 3]!.text === 'string'
+        ) {
+          i += 3;
+        }
+        continue;
+      }
+      // FORMAT JSON [ENCODING <enc>]
+      if (x.text === 'format' && sig[i + 1]?.kind === 'ident' && sig[i + 1]!.text === 'json') {
+        i += 1;
+        if (sig[i + 1]?.kind === 'ident' && sig[i + 1]!.text === 'encoding' && isIdent(sig[i + 2])) {
+          i += 2;
+        }
+        continue;
+      }
+      // EMPTY [ARRAY|OBJECT] ON ...
+      if (x.text === 'empty') {
+        if (
+          sig[i + 1]?.kind === 'ident' &&
+          (sig[i + 1]!.text === 'array' || sig[i + 1]!.text === 'object') &&
+          sig[i + 2]?.kind === 'ident' &&
+          sig[i + 2]!.text === 'on'
+        ) {
+          i += 1;
+          continue;
+        }
+        if (
+          (sig[i - 1]?.kind === 'ident' && sig[i - 1]!.text === 'on') ||
+          (sig[i + 1]?.kind === 'ident' && sig[i + 1]!.text === 'on')
+        ) {
+          continue;
+        }
+      }
+      // ABSENT ON NULL / ERROR ON ... / ON ERROR / UNKNOWN ON ERROR
+      if (
+        (x.text === 'absent' && sig[i + 1]?.kind === 'ident' && sig[i + 1]!.text === 'on') ||
+        (x.text === 'unknown' && sig[i + 1]?.kind === 'ident' && sig[i + 1]!.text === 'on') ||
         (x.text === 'error' &&
           ((sig[i - 1]?.kind === 'ident' && sig[i - 1]!.text === 'on') ||
-            (sig[i + 1]?.kind === 'ident' && sig[i + 1]!.text === 'on'))))
-    ) {
-      continue;
+            (sig[i + 1]?.kind === 'ident' && sig[i + 1]!.text === 'on')))
+      ) {
+        continue;
+      }
+      // JSON_OBJECT([KEY] <k> VALUE <v>)
+      if (curJsonFn === 'json_object') {
+        if (
+          x.text === 'value' &&
+          !isPunct(sig[i - 1], '(') &&
+          !isPunct(sig[i - 1], ',') &&
+          !isPunct(sig[i - 1], ':')
+        ) {
+          const nxt = sig[i + 1];
+          const nxt2 = sig[i + 2];
+          if (
+            nxt &&
+            !isPunct(nxt, ',') &&
+            !isPunct(nxt, ')') &&
+            !(nxt.kind === 'ident' && nxt.text === 'returning') &&
+            !(
+              nxt.kind === 'ident' &&
+              (nxt.text === 'absent' || nxt.text === 'null') &&
+              nxt2?.kind === 'ident' &&
+              nxt2.text === 'on'
+            ) &&
+            !(
+              nxt.kind === 'ident' &&
+              (nxt.text === 'with' || nxt.text === 'without') &&
+              nxt2?.kind === 'ident' &&
+              nxt2.text === 'unique'
+            )
+          ) {
+            continue;
+          }
+        }
+        if (x.text === 'key' && (isPunct(sig[i - 1], '(') || isPunct(sig[i - 1], ','))) {
+          const after = sig[i + 2];
+          if (after && (isPunct(after, ':') || (after.kind === 'ident' && after.text === 'value'))) {
+            continue;
+          }
+        }
+      }
     }
     if (x.kind === 'ident' && x.text === 'cast' && !isPunct(sig[i - 1], '.') && isPunct(sig[i + 1], '(')) {
       castDepths.push(parenDepth + 1);

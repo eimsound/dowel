@@ -421,7 +421,16 @@ describe('四方言真实引擎生成列闭环验证（#189）', () => {
             id integer PRIMARY KEY,
             doc jsonb NOT NULL,
             "date" date GENERATED ALWAYS AS (JSON_VALUE(doc, '$.date' RETURNING date)) STORED,
-            "text" text GENERATED ALWAYS AS (JSON_VALUE(doc, '$.s' RETURNING text)) STORED
+            "text" text GENERATED ALWAYS AS (JSON_VALUE(doc, '$.s' RETURNING text)) STORED,
+            quotes jsonb GENERATED ALWAYS AS (JSON_QUERY(doc, '$.quotes')) STORED,
+            keep jsonb GENERATED ALWAYS AS (JSON_QUERY(doc, '$.k' WITHOUT WRAPPER OMIT QUOTES)) STORED,
+            conditional jsonb GENERATED ALWAYS AS (JSON_QUERY(doc, '$.c' WITH CONDITIONAL WRAPPER)) STORED,
+            wrapper jsonb GENERATED ALWAYS AS (JSON_QUERY(doc, '$.w' EMPTY ARRAY ON EMPTY EMPTY OBJECT ON ERROR)) STORED,
+            empty jsonb GENERATED ALWAYS AS (JSON_QUERY(doc, '$.e' EMPTY ARRAY ON EMPTY)) STORED,
+            object jsonb GENERATED ALWAYS AS (JSON_QUERY(doc, '$.o' EMPTY OBJECT ON ERROR)) STORED,
+            passing jsonb GENERATED ALWAYS AS (JSON_QUERY(doc, '$ ? (@.id == $y)' PASSING id AS y)) STORED,
+            y jsonb GENERATED ALWAYS AS (JSON_QUERY(doc, '$ ? (@.id == $y)' PASSING id AS y)) STORED,
+            absent jsonb GENERATED ALWAYS AS (JSON_OBJECT('k': id ABSENT ON NULL RETURNING jsonb)) STORED
           );
         `);
       }
@@ -440,6 +449,23 @@ describe('四方言真实引擎生成列闭环验证（#189）', () => {
       const snap = await eng.readSnapshot(conn);
       const model = eng.importSnapshot(snap);
       expect(validate(model)).toEqual([]);
+
+      // PG 17+ 普通列 quotes 改名为 dt 时不破坏 JSON_QUERY(... WITHOUT WRAPPER KEEP QUOTES)
+      if (pgMajor >= 17) {
+        const mJq0 = structuredClone(model);
+        const tblJq = Object.values(mJq0.objects).find(
+          (o) => o.kind === 'table' && o.name === 't_json_value',
+        )!;
+        const quotesCol = Object.values(mJq0.objects).find(
+          (o): o is Column => o.kind === 'column' && o.parent === tblJq.id && o.name === 'quotes',
+        )!;
+        const mJq1 = structuredClone(mJq0);
+        renameColumn(mJq1, quotesCol.id, 'q_out');
+        expect(validate(mJq1)).toEqual([]);
+        const rJq = await verify(conn, mJq0, mJq1);
+        expect(rJq.upDiff).toEqual([]);
+        expect(rJq.downDiff).toEqual([]);
+      }
     }, 60_000);
 
     test('PG_EXPR_RESERVED_KEYWORDS 真实引擎守门：集合中零词可作为未加引号列名（B1）', async () => {

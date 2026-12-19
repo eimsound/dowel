@@ -958,7 +958,7 @@ describe('PG 表达式列引用提取：保留字、EXTRACT、AT TIME ZONE 与�
       'norm_txt IS NFC NORMALIZED',
     );
 
-    // JSON_VALUE / JSON_QUERY / JSON_SERIALIZE RETURNING <type>
+    // JSON_VALUE / JSON_QUERY / JSON_EXISTS / JSON_OBJECT SQL/JSON 子句
     expect(columnRefs("JSON_VALUE(doc, '$.date' RETURNING date)").map((t) => t.text)).toEqual(['doc']);
     expect(
       columnRefs(
@@ -966,8 +966,38 @@ describe('PG 表达式列引用提取：保留字、EXTRACT、AT TIME ZONE 与�
       ).map((t) => t.text),
     ).toEqual(['doc', 'fallback']);
     expect(columnRefs("JSON_QUERY(doc, '$.tags' RETURNING text[])").map((t) => t.text)).toEqual(['doc']);
+    expect(
+      columnRefs('JSON_QUERY(doc, \'$."quotes"\' RETURNING jsonb WITHOUT WRAPPER KEEP QUOTES)').map(
+        (t) => t.text,
+      ),
+    ).toEqual(['doc']);
+    expect(
+      columnRefs(
+        "JSON_QUERY(doc, '$.a' RETURNING jsonb WITH CONDITIONAL ARRAY WRAPPER OMIT QUOTES ON SCALAR STRING EMPTY ARRAY ON EMPTY EMPTY OBJECT ON ERROR)",
+      ).map((t) => t.text),
+    ).toEqual(['doc']);
+    expect(
+      columnRefs(
+        "JSON_QUERY(doc, '$ ? (@.x == $y)' PASSING id AS y, other AS z RETURNING jsonb WITHOUT WRAPPER KEEP QUOTES)",
+      ).map((t) => t.text),
+    ).toEqual(['doc', 'id', 'other']);
+    expect(
+      columnRefs("JSON_OBJECT('k' VALUE absent ABSENT ON NULL WITH UNIQUE KEYS RETURNING jsonb)").map(
+        (t) => t.text,
+      ),
+    ).toEqual(['absent']);
+    expect(
+      columnRefs("JSON_EXISTS(passing, '$.a' PASSING empty AS y UNKNOWN ON ERROR)").map((t) => t.text),
+    ).toEqual(['passing', 'empty']);
     expect(renameInExpr("JSON_VALUE(doc, '$.date' RETURNING date)", 'date', 'dt')).toBe(
       "JSON_VALUE(doc, '$.date' RETURNING date)",
     );
+    expect(
+      renameInExpr(
+        'JSON_QUERY(doc, \'$."quotes"\' RETURNING jsonb WITHOUT WRAPPER KEEP QUOTES)',
+        'quotes',
+        'dt',
+      ),
+    ).toBe('JSON_QUERY(doc, \'$."quotes"\' RETURNING jsonb WITHOUT WRAPPER KEEP QUOTES)');
   });
 });
