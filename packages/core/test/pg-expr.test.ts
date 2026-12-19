@@ -957,5 +957,17 @@ describe('PG 表达式列引用提取：保留字、EXTRACT、AT TIME ZONE 与�
     expect(renameInExpr('normalized IS NFC NORMALIZED', 'normalized', 'norm_txt')).toBe(
       'norm_txt IS NFC NORMALIZED',
     );
+
+    // JSON_VALUE / JSON_QUERY / JSON_SERIALIZE RETURNING <type>
+    expect(columnRefs("JSON_VALUE(doc, '$.date' RETURNING date)").map((t) => t.text)).toEqual(['doc']);
+    expect(
+      columnRefs(
+        "JSON_VALUE(doc, '$.ts' RETURNING timestamp(6) with time zone DEFAULT fallback ON EMPTY)",
+      ).map((t) => t.text),
+    ).toEqual(['doc', 'fallback']);
+    expect(columnRefs("JSON_QUERY(doc, '$.tags' RETURNING text[])").map((t) => t.text)).toEqual(['doc']);
+    expect(renameInExpr("JSON_VALUE(doc, '$.date' RETURNING date)", 'date', 'dt')).toBe(
+      "JSON_VALUE(doc, '$.date' RETURNING date)",
+    );
   });
 });

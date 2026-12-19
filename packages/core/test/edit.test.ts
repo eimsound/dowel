@@ -941,6 +941,13 @@ describe('setGenerated（生成列 / 计算列原地编辑，#189）', () => {
       expect(mysqlRefs('charset = a')).toEqual(['charset', 'a']);
       expect(mysqlRefs('CAST(charset AS CHAR CHARSET utf8mb4)')).toEqual(['charset']);
       expect(mysqlRefs('CONVERT(charset USING utf8mb4)')).toEqual(['charset']);
+      expect(mysqlRefs("JSON_VALUE(doc, '$.date' RETURNING DATE)")).toEqual(['doc']);
+      expect(mysqlRefs("JSON_VALUE(doc, '$.s' RETURNING CHAR(32) CHARSET utf8mb4)")).toEqual(['doc']);
+      expect(
+        mysqlRefs("JSON_VALUE(doc, '$.d' RETURNING DATE DEFAULT fallback ON EMPTY ERROR ON ERROR)"),
+      ).toEqual(['doc', 'fallback']);
+      expect(mysqlRefs("JSON_VALUE(returning, '$.d' RETURNING DATE)")).toEqual(['returning']);
+      expect(mysqlRefs('returning + 1')).toEqual(['returning']);
 
       const mCs = E.emptyModel('mysql');
       const sCs = E.createSchema(mCs, 'default');
@@ -982,6 +989,7 @@ describe('setGenerated（生成列 / 计算列原地编辑，#189）', () => {
       expect(sqliteRefs('CASE WHEN label REGEXP end THEN 1 ELSE 0 END')).toEqual(['label', 'end']);
       expect(sqliteRefs('CASE WHEN label MATCH end THEN 1 ELSE 0 END')).toEqual(['label', 'end']);
       expect(sqliteRefs('CASE WHEN a = 1 THEN like ELSE 0 END')).toEqual(['a', 'like']);
+      expect(sqliteRefs('CASE WHEN a THEN NOT like END')).toEqual(['a', 'like']);
       expect(sqliteRefs('CASE WHEN like LIKE end THEN 1 ELSE 0 END')).toEqual(['like', 'end']);
 
       const mSq = E.emptyModel('sqlite');

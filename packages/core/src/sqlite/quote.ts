@@ -263,7 +263,8 @@ export const sqliteColumnRefs = (expr: string): Token[] => {
       prev?.text !== '.' &&
       next !== '(' &&
       next !== '.' &&
-      ((!prevInfix && isSqliteExprEnd(prev, sig[i - 2])) || (prev?.kind === 'ident' && prev.text === 'not'))
+      ((!prevInfix && isSqliteExprEnd(prev, sig[i - 2])) ||
+        (prev?.kind === 'ident' && prev.text === 'not' && isSqliteExprEnd(sig[i - 2], sig[i - 3])))
     ) {
       prevWasInfixOp = true;
       continue;

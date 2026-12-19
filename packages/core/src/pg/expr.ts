@@ -216,16 +216,27 @@ const skipPgTypeName = (sig: readonly Token[], start: number): number => {
   return j;
 };
 
+const PG_SQL_JSON_FNS: ReadonlySet<string> = new Set([
+  'json_value',
+  'json_query',
+  'json_exists',
+  'json_serialize',
+  'json_object',
+  'json_array',
+  'json',
+]);
+
 /**
  * 表达式里作为列引用出现的名字。跳过：注释、未加引号的严格保留关键字、函数名（后面跟括号）、
  * 限定名中前面的部分（`t.col` 的 `t`）、`COLLATE` 排序规则名、`EXTRACT(<field> FROM ...)`、
  * `AT TIME ZONE` / `AT LOCAL`、类型字面量（如 `INTERVAL '1 day'`）以及类型转换
- * （`::` 后的多词/限定/数组类型名与 `CAST(... AS <type>)`）。
+ * （`::` 后的多词/限定/数组类型名与 `CAST(... AS <type>)`、`RETURNING <type>`）。
  */
 export const columnRefs = (expr: string): Token[] => {
   const sig = tokenize(expr).filter((x) => !isTrivia(x));
   const out: Token[] = [];
   const castDepths: number[] = [];
+  const jsonFnDepths: number[] = [];
   const skipIndices = new Set<number>();
   let parenDepth = 0;
 
@@ -238,12 +249,38 @@ export const columnRefs = (expr: string): Token[] => {
     }
     if (isPunct(x, ')')) {
       if (castDepths.at(-1) === parenDepth) castDepths.pop();
+      if (jsonFnDepths.at(-1) === parenDepth) jsonFnDepths.pop();
       parenDepth = Math.max(0, parenDepth - 1);
       continue;
     }
     if (isPunct(x, ':') && isPunct(sig[i + 1], ':') && x.end === sig[i + 1]!.start) {
       const endIdx = skipPgTypeName(sig, i + 2);
       i = endIdx >= i + 2 ? endIdx : i + 1;
+      continue;
+    }
+    if (
+      x.kind === 'ident' &&
+      PG_SQL_JSON_FNS.has(x.text) &&
+      !isPunct(sig[i - 1], '.') &&
+      isPunct(sig[i + 1], '(')
+    ) {
+      jsonFnDepths.push(parenDepth + 1);
+      continue;
+    }
+    if (x.kind === 'ident' && x.text === 'returning' && !isPunct(sig[i - 1], '.')) {
+      const endIdx = skipPgTypeName(sig, i + 1);
+      if (endIdx >= i + 1) i = endIdx;
+      continue;
+    }
+    if (
+      jsonFnDepths.at(-1) === parenDepth &&
+      x.kind === 'ident' &&
+      !isPunct(sig[i - 1], '.') &&
+      ((x.text === 'empty' && sig[i - 1]?.kind === 'ident' && sig[i - 1]!.text === 'on') ||
+        (x.text === 'error' &&
+          ((sig[i - 1]?.kind === 'ident' && sig[i - 1]!.text === 'on') ||
+            (sig[i + 1]?.kind === 'ident' && sig[i + 1]!.text === 'on'))))
+    ) {
       continue;
     }
     if (x.kind === 'ident' && x.text === 'cast' && !isPunct(sig[i - 1], '.') && isPunct(sig[i + 1], '(')) {

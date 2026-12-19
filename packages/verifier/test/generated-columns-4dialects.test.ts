@@ -415,6 +415,16 @@ describe('四方言真实引擎生成列闭环验证（#189）', () => {
         );
         CREATE SEQUENCE public.s_gen_owned OWNED BY public.t_expr.y2;
       `);
+      if (pgMajor >= 17) {
+        await conn.exec(`
+          CREATE TABLE public.t_json_value (
+            id integer PRIMARY KEY,
+            doc jsonb NOT NULL,
+            "date" date GENERATED ALWAYS AS (JSON_VALUE(doc, '$.date' RETURNING date)) STORED,
+            "text" text GENERATED ALWAYS AS (JSON_VALUE(doc, '$.s' RETURNING text)) STORED
+          );
+        `);
+      }
       if (pgMajor >= 18) {
         await conn.exec(`
           CREATE TABLE public.t_virt_expr (
@@ -548,10 +558,40 @@ describe('四方言真实引擎生成列闭环验证（#189）', () => {
           \`end\` int GENERATED ALWAYS AS (CASE WHEN charset(a) = charset(b) THEN 1 ELSE 0 END) STORED
         );
       `);
+      await handle.db.exec(`
+        CREATE TABLE t_json_value (
+          id int PRIMARY KEY,
+          doc json NOT NULL,
+          \`date\` date GENERATED ALWAYS AS (JSON_VALUE(doc, '$.date' RETURNING DATE)) STORED,
+          \`char\` varchar(32) GENERATED ALWAYS AS (JSON_VALUE(doc, '$.s' RETURNING CHAR(32) CHARSET utf8mb4)) STORED
+        );
+      `);
       const eng = getEngine('mysql');
       const snap = await eng.readSnapshot(handle.db);
       const model = eng.importSnapshot(snap);
       expect(validate(model)).toEqual([]);
+
+      // 普通列 date 改名为 dt 时不破坏 JSON_VALUE(... RETURNING DATE)
+      const mJv0 = emptyModel('mysql');
+      const sJv = createSchema(mJv0, 'default');
+      const tJv = createTable(mJv0, sJv, 'jv_rename');
+      const jvId = addColumn(mJv0, tJv, { id: 'jv_id', name: 'id', type: 'int', notNull: true });
+      addColumn(mJv0, tJv, { id: 'jv_doc', name: 'doc', type: 'json', notNull: true });
+      const jvDate = addColumn(mJv0, tJv, { id: 'jv_date', name: 'date', type: 'date' });
+      addColumn(mJv0, tJv, {
+        id: 'jv_ext',
+        name: 'ext_date',
+        type: 'date',
+        generated: { expr: "json_value(`doc`, '$.date' returning date)", stored: true },
+      });
+      addPrimaryKey(mJv0, tJv, [jvId]);
+      expect(validate(mJv0)).toEqual([]);
+      const mJv1 = structuredClone(mJv0);
+      renameColumn(mJv1, jvDate, 'dt');
+      expect(validate(mJv1)).toEqual([]);
+      const rJv = await verify(handle.db, mJv0, mJv1);
+      expect(rJv.upDiff).toEqual([]);
+      expect(rJv.downDiff).toEqual([]);
     }, 60_000);
 
     test('MYSQL_EXPR_RESERVED_KEYWORDS 真实引擎守门 + end / charset 列重命名与反向守门（B1 / F1 / F2）', async () => {

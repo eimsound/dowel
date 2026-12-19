@@ -302,9 +302,11 @@ describe('MSSQL URL parsing and shadow naming (pure unit)', () => {
         id: 'c-virtual',
         name: 'virt_code',
         type: 'nvarchar(32)',
-        notNull: true,
+        notNull: false,
         generated: { expr: "(isnull([code],N''))", stored: false },
       });
+      // 直接置位模拟历史模型里带 notNull: true 的非持久化计算列，确认 canonicalize 不探测也不改写它
+      (next.objects['c-virtual'] as Column).notNull = true;
 
       let tableBuilt = false;
       const probes: string[] = [];

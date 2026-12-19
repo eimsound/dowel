@@ -365,6 +365,7 @@ export const mysqlColumnRefs = (expr: string): Token[] => {
   const out: Token[] = [];
   const castDepths: number[] = [];
   const convertDepths: number[] = [];
+  const jsonValueDepths: number[] = [];
   const caseDepths: number[] = [];
   const skipIndices = new Set<number>();
   let parenDepth = 0;
@@ -379,6 +380,7 @@ export const mysqlColumnRefs = (expr: string): Token[] => {
     if (x.kind === 'other' && x.text === ')') {
       if (castDepths.at(-1) === parenDepth) castDepths.pop();
       if (convertDepths.at(-1) === parenDepth) convertDepths.pop();
+      if (jsonValueDepths.at(-1) === parenDepth) jsonValueDepths.pop();
       parenDepth = Math.max(0, parenDepth - 1);
       while (caseDepths.length > 0 && caseDepths.at(-1)! > parenDepth) caseDepths.pop();
       continue;
@@ -496,6 +498,60 @@ export const mysqlColumnRefs = (expr: string): Token[] => {
     }
     if (x.kind === 'ident' && x.text === 'convert' && sig[i - 1]?.text !== '.' && sig[i + 1]?.text === '(') {
       convertDepths.push(parenDepth + 1);
+      continue;
+    }
+    if (
+      x.kind === 'ident' &&
+      x.text === 'json_value' &&
+      sig[i - 1]?.text !== '.' &&
+      sig[i + 1]?.text === '('
+    ) {
+      jsonValueDepths.push(parenDepth + 1);
+      continue;
+    }
+    if (
+      jsonValueDepths.at(-1) === parenDepth &&
+      x.kind === 'ident' &&
+      x.text === 'returning' &&
+      sig[i - 1]?.text !== '.' &&
+      sig[i - 1]?.text !== '(' &&
+      sig[i - 1]?.text !== ','
+    ) {
+      // 跳过 JSON_VALUE(..., path RETURNING <type> [CHARSET <cs> | CHARACTER SET <cs>])，遇到 ) 或 DEFAULT/NULL/ERROR/ON 时停止
+      let depth = 0;
+      while (i + 1 < sig.length) {
+        const nxt = sig[i + 1]!;
+        if (nxt.text === '(') {
+          depth++;
+          i++;
+          continue;
+        }
+        if (nxt.text === ')') {
+          if (depth === 0) break;
+          depth--;
+          i++;
+          continue;
+        }
+        if (
+          depth === 0 &&
+          (nxt.text === ',' ||
+            (nxt.kind === 'ident' &&
+              (nxt.text === 'default' || nxt.text === 'null' || nxt.text === 'error' || nxt.text === 'on')))
+        ) {
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (
+      jsonValueDepths.at(-1) === parenDepth &&
+      x.kind === 'ident' &&
+      x.text === 'error' &&
+      sig[i - 1]?.text !== '.' &&
+      ((sig[i - 1]?.kind === 'ident' && sig[i - 1]!.text === 'on') ||
+        (sig[i + 1]?.kind === 'ident' && sig[i + 1]!.text === 'on'))
+    ) {
       continue;
     }
     if (convertDepths.at(-1) === parenDepth && x.kind === 'other' && x.text === ',') {
