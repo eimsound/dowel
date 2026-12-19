@@ -1,5 +1,6 @@
-// 索引选项与元素校验/能力判定（跨四方言唯一事实源：core edit.ts、dialect validateModel 与 Web IndexSection 共用）。
-import type { Dialect } from './ir.ts';
+// 索引选项、元素、外键引用支撑与聚集约束冲突的校验/能力判定（跨四方言唯一事实源：core edit.ts 与 Web index-editor.ts / IndexSection.tsx / Inspector.tsx 共用）。
+import type { Dialect, ForeignKey, Index, Model } from './ir.ts';
+import { all, childrenOf } from './model.ts';
 
 export const PG_INDEX_METHODS = ['btree', 'hash', 'gin', 'gist', 'brin', 'spgist'] as const;
 export type PgBuiltinIndexMethod = (typeof PG_INDEX_METHODS)[number];
@@ -169,3 +170,109 @@ export const dialectIndexCapabilities = (dialect: Dialect) => ({
   clustered: dialect === 'mssql',
   fillFactor: dialect === 'mssql',
 });
+
+export type IndexFkCandidate = Pick<Index, 'unique' | 'where' | 'elements' | 'ext'>;
+
+/** 检查主键或唯一约束的列集合是否按当前方言规则支撑外键引用（MySQL / SQL Server 要求严格顺序一致，PG / SQLite 允许无序集合相等） */
+export const keyColumnsSupportForeignKeyRef = (
+  dialect: Dialect,
+  cols: readonly string[],
+  refColumns: readonly string[],
+): boolean => {
+  if (cols.length !== refColumns.length) return false;
+  if (dialect === 'mysql' || dialect === 'mssql') {
+    return cols.every((c, i) => c === refColumns[i]);
+  }
+  const a = [...cols].sort();
+  const b = [...refColumns].sort();
+  return a.every((c, i) => c === b[i]);
+};
+
+/**
+ * 检查索引是否满足当前方言作为外键被引用唯一键的全部条件：
+ * - 非部分唯一纯列索引，且列数与 refColumns 相同；
+ * - PostgreSQL：无序集合相等；
+ * - SQLite：无序集合相等，且各元素有效排序规则与对应父列有效排序规则（缺省为 BINARY）一致（大小写不敏感）；
+ * - MySQL：严格顺序一致，且不能包含任何非空前缀长度；
+ * - SQL Server：严格顺序一致。
+ */
+export const indexSupportsForeignKeyRef = (
+  m: Model,
+  ix: IndexFkCandidate,
+  refColumns: readonly string[],
+): boolean => {
+  if (!ix.unique || ix.where !== null) return false;
+  if (ix.elements.length !== refColumns.length) return false;
+  const cols: string[] = [];
+  for (let i = 0; i < ix.elements.length; i++) {
+    const el = ix.elements[i]!;
+    if (!el.column || el.expr !== null) return false;
+    cols.push(el.column);
+  }
+  if (!keyColumnsSupportForeignKeyRef(m.dialect, cols, refColumns)) return false;
+  if (m.dialect === 'mysql') {
+    const lengths = ix.ext?.mysql?.lengths;
+    if (lengths) {
+      for (let i = 0; i < ix.elements.length; i++) {
+        if (lengths[i] != null) return false;
+      }
+    }
+  } else if (m.dialect === 'sqlite') {
+    for (const el of ix.elements) {
+      const col = m.objects[el.column!];
+      const colEff = (col?.kind === 'column' && col.collation ? col.collation : 'BINARY').toUpperCase();
+      const elEff = (
+        el.collation ??
+        (col?.kind === 'column' ? col.collation : null) ??
+        'BINARY'
+      ).toUpperCase();
+      if (elEff !== colEff) return false;
+    }
+  }
+  return true;
+};
+
+/** 检查表上排除 excludeId 后，是否仍有主键、唯一约束或唯一索引能支撑指定外键引用列 */
+export const hasOtherSupportingKeyForForeignKey = (
+  m: Model,
+  tableId: string,
+  refColumns: readonly string[],
+  excludeId: string,
+): boolean =>
+  childrenOf(m, tableId, 'primaryKey').some(
+    (pk) => pk.id !== excludeId && keyColumnsSupportForeignKeyRef(m.dialect, pk.columns, refColumns),
+  ) ||
+  childrenOf(m, tableId, 'unique').some(
+    (u) => u.id !== excludeId && keyColumnsSupportForeignKeyRef(m.dialect, u.columns, refColumns),
+  ) ||
+  childrenOf(m, tableId, 'index').some(
+    (other) => other.id !== excludeId && indexSupportsForeignKeyRef(m, other, refColumns),
+  );
+
+/** 查找把既有索引原地更新为 candidate 后会被破坏且无其他唯一键兜底的第一个外键 */
+export const findBlockingForeignKeyForIndexUpdate = (
+  m: Model,
+  idx: Index,
+  candidate: IndexFkCandidate,
+): ForeignKey | undefined => {
+  if (!idx.unique || idx.where !== null || !idx.elements.every((e) => e.column && e.expr === null)) {
+    return undefined;
+  }
+  for (const fk of all(m, 'foreignKey')) {
+    if (fk.refTable !== idx.parent) continue;
+    if (!indexSupportsForeignKeyRef(m, idx, fk.refColumns)) continue;
+    if (indexSupportsForeignKeyRef(m, candidate, fk.refColumns)) continue;
+    if (!hasOtherSupportingKeyForForeignKey(m, idx.parent, fk.refColumns, idx.id)) {
+      return fk;
+    }
+  }
+  return undefined;
+};
+
+/** 检查 SQL Server 表上排除 excludeId 后是否已存在显式声明的 CLUSTERED 主键、唯一约束或索引 */
+export const hasOtherMssqlClustered = (m: Model, tableId: string, excludeId = ''): boolean =>
+  childrenOf(m, tableId, 'primaryKey').some(
+    (pk) => pk.id !== excludeId && pk.ext?.mssql?.clustered === true,
+  ) ||
+  childrenOf(m, tableId, 'unique').some((u) => u.id !== excludeId && u.ext?.mssql?.clustered === true) ||
+  childrenOf(m, tableId, 'index').some((ix) => ix.id !== excludeId && ix.ext?.mssql?.clustered === true);

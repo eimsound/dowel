@@ -6,27 +6,41 @@
 // - SQL Server：desc、include、where、ext.mssql.clustered（含聚集索引切换）、fillFactor、unique 与注释保留。
 import {
   addColumn,
+  addForeignKey,
   addIndex,
   addPrimaryKey,
+  copyTables,
   createPartition,
   createSchema,
   createTable,
   emptyModel,
   type Index,
+  planPaste,
   renameKey,
+  runMutator,
   setComment,
   setPartitionBy,
   setPrimaryKey,
   updateIndex,
   validate,
 } from '@dowel/core';
-import { openSqliteDb } from '@dowel/engines';
+import {
+  importMssqlSnapshot,
+  importMysqlSnapshot,
+  importSnapshot,
+  openSqliteDb,
+  readMssqlSnapshot,
+  readMysqlSnapshot,
+  readSnapshot,
+} from '@dowel/engines';
 import { beforeAll, describe, expect, test } from 'vitest';
 
 import { createTestMssqlDb, getMssqlAdminUrl, MSSQL_VERSION } from '../../../test/mssql.ts';
-import { MYSQL_URL, useMysqlTestDb } from '../../../test/mysql.ts';
-import { PG_URL, useTestDb } from '../../../test/pg.ts';
+import { createMysqlTestDb, MYSQL_URL, useMysqlTestDb } from '../../../test/mysql.ts';
+import { createTestDb, PG_URL, useTestDb } from '../../../test/pg.ts';
 import { verify } from '../src/index.ts';
+
+const CLIP_SRC = { projectId: 'p1', projectName: 'test', origin: 'canvas' as const, seq: null };
 
 describe('四方言真实引擎索引高级选项与 updateIndex 闭环验证（#227）', () => {
   test('SQLite（node:sqlite）：表达式、DESC、COLLATE NOCASE、WHERE、UNIQUE 与 updateIndex 双向零差异', async () => {
@@ -74,6 +88,59 @@ describe('四方言真实引擎索引高级选项与 updateIndex 闭环验证（
       expect(r2.downDiff).toEqual([]);
       expect(r2.readback?.up.total).toBe(0);
       expect(r2.readback?.down.total).toBe(0);
+    } finally {
+      conn.close();
+    }
+  });
+
+  test('B1 (SQLite): 外键引用唯一索引禁止修改 collation 为不匹配值；列本身 COLLATE NOCASE 允许且真库外键写入通过', async () => {
+    const conn = openSqliteDb(':memory:');
+    try {
+      const m0 = emptyModel('sqlite');
+      const s = createSchema(m0, 'main');
+      const parent = createTable(m0, s, 'p_coll');
+      const pId = addColumn(m0, parent, { id: 'c_pid', name: 'id', type: 'INTEGER', notNull: true });
+      const pCode = addColumn(m0, parent, { id: 'c_pcode', name: 'code', type: 'TEXT', notNull: true });
+      const pTag = addColumn(m0, parent, {
+        id: 'c_ptag',
+        name: 'tag',
+        type: 'TEXT',
+        notNull: true,
+        collation: 'NOCASE',
+      });
+      addPrimaryKey(m0, parent, [pId]);
+      const uqBin = addIndex(m0, parent, [{ column: pId }, { column: pCode }], { unique: true }, 'ix_p_bin');
+      const uqNc = addIndex(m0, parent, [{ column: pTag }], { unique: true }, 'ix_p_nc');
+
+      const child = createTable(m0, s, 'c_coll');
+      const cId = addColumn(m0, child, { id: 'c_cid', name: 'id', type: 'INTEGER', notNull: true });
+      const cPid = addColumn(m0, child, { id: 'c_cpid', name: 'pid', type: 'INTEGER', notNull: true });
+      const cPcode = addColumn(m0, child, { id: 'c_cpcode', name: 'pcode', type: 'TEXT', notNull: true });
+      const cPtag = addColumn(m0, child, { id: 'c_cptag', name: 'ptag', type: 'TEXT', notNull: true });
+      addPrimaryKey(m0, child, [cId]);
+      addForeignKey(m0, child, [cPid, cPcode], parent, [pId, pCode]);
+      addForeignKey(m0, child, [cPtag], parent, [pTag]);
+
+      // 将默认 BINARY 列的被引用唯一索引改为 NOCASE 必须被拒绝
+      expect(() =>
+        updateIndex(m0, uqBin, {
+          elements: [{ column: pId }, { column: pCode, collation: 'NOCASE' }],
+          unique: true,
+        }),
+      ).toThrow(/外键/);
+
+      // 将本身 COLLATE NOCASE 列的被引用唯一索引显式设为 NOCASE 允许且真库闭环 0 差异
+      const m1 = structuredClone(m0);
+      updateIndex(m1, uqNc, { elements: [{ column: pTag, collation: 'NOCASE' }], unique: true });
+      expect(validate(m1)).toEqual([]);
+      const r = await verify(conn.db, m0, m1);
+      expect(r.upDiff).toEqual([]);
+      expect(r.downDiff).toEqual([]);
+
+      // 在真库 SQLite 开启 PRAGMA foreign_keys = ON 实测子表 INSERT，确认无 foreign key mismatch
+      await conn.db.exec('PRAGMA foreign_keys = ON');
+      await conn.db.exec(`INSERT INTO "p_coll" ("id", "code", "tag") VALUES (1, 'A', 'Tag1')`);
+      await conn.db.exec(`INSERT INTO "c_coll" ("id", "pid", "pcode", "ptag") VALUES (10, 1, 'A', 'tag1')`);
     } finally {
       conn.close();
     }
@@ -192,6 +259,86 @@ describe('四方言真实引擎索引高级选项与 updateIndex 闭环验证（
       expect(r1.upDiff).toEqual([]);
       expect(r1.downDiff).toEqual([]);
     });
+
+    test('B3 / B5 / Polish #1 (PG): INCLUDE 重叠与重复、非唯一 NULLS NOT DISTINCT 导入/编辑/粘贴与复合 FK 重排 0 差异', async () => {
+      // 1. 在独立 PG 18 测试库建表：包含 (a) INCLUDE (a)、(a) INCLUDE (b, b)、非唯一 NULLS NOT DISTINCT，以及复合 FK 引用唯一索引
+      const isolated = await createTestDb('ver_idx_pg_r2');
+      try {
+        const pgDb = isolated.db;
+        await pgDb.exec(
+          'CREATE TABLE public.pg_r2_parent (id bigint PRIMARY KEY, a text NOT NULL, b text NOT NULL)',
+        );
+        await pgDb.exec('CREATE INDEX ix_pg_r2_inc_overlap ON public.pg_r2_parent (a) INCLUDE (a)');
+        await pgDb.exec('CREATE INDEX ix_pg_r2_inc_dup ON public.pg_r2_parent (a) INCLUDE (b, b)');
+        await pgDb.exec('CREATE INDEX ix_pg_r2_nnd_nonuq ON public.pg_r2_parent (a) NULLS NOT DISTINCT');
+        await pgDb.exec('CREATE UNIQUE INDEX ix_pg_r2_fk_uq ON public.pg_r2_parent (a, b)');
+        await pgDb.exec(
+          'CREATE TABLE public.pg_r2_child (id bigint PRIMARY KEY, pa text NOT NULL, pb text NOT NULL, FOREIGN KEY (pa, pb) REFERENCES public.pg_r2_parent (a, b))',
+        );
+        const imported = importSnapshot(await readSnapshot(pgDb, ['public']));
+        const parentTbl = Object.values(imported.objects).find(
+          (o) => o.kind === 'table' && o.name === 'pg_r2_parent',
+        )!;
+        if (parentTbl.kind !== 'table') throw new Error('missing pg_r2_parent');
+        const indexes = Object.values(imported.objects).filter(
+          (o): o is Index => o.kind === 'index' && o.parent === parentTbl.id,
+        );
+        const ovIx = indexes.find((x) => x.name === 'ix_pg_r2_inc_overlap')!;
+        const dupIx = indexes.find((x) => x.name === 'ix_pg_r2_inc_dup')!;
+        const nndIx = indexes.find((x) => x.name === 'ix_pg_r2_nnd_nonuq')!;
+        const fkIx = indexes.find((x) => x.name === 'ix_pg_r2_fk_uq')!;
+        expect(nndIx.unique).toBe(false);
+        expect(nndIx.nullsNotDistinct).toBe(true);
+
+        // no-op updateIndex：保留 (a) INCLUDE (a)、(a) INCLUDE (b, b) 与非唯一 NULLS NOT DISTINCT
+        const m1 = structuredClone(imported);
+        updateIndex(m1, ovIx.id, {
+          elements: ovIx.elements,
+          unique: ovIx.unique,
+          method: ovIx.method,
+          include: ovIx.include,
+          where: ovIx.where,
+          nullsNotDistinct: ovIx.nullsNotDistinct,
+        });
+        updateIndex(m1, dupIx.id, {
+          elements: dupIx.elements,
+          unique: dupIx.unique,
+          method: dupIx.method,
+          include: dupIx.include,
+          where: dupIx.where,
+          nullsNotDistinct: dupIx.nullsNotDistinct,
+        });
+        updateIndex(m1, nndIx.id, {
+          elements: nndIx.elements,
+          unique: nndIx.unique,
+          method: nndIx.method,
+          include: nndIx.include,
+          where: nndIx.where,
+          nullsNotDistinct: nndIx.nullsNotDistinct,
+        });
+        expect((m1.objects[nndIx.id] as Index).nullsNotDistinct).toBe(true);
+
+        // B5: PG 允许将复合 FK 引用的唯一索引从 (a, b) 重排为 (b, a)
+        updateIndex(m1, fkIx.id, {
+          elements: [fkIx.elements[1]!, fkIx.elements[0]!],
+          unique: true,
+          method: 'btree',
+        });
+
+        // 剪贴板整表复制粘贴（包含重叠/重复 INCLUDE 与非唯一 NND）
+        const clip = copyTables(m1, [parentTbl.id], { source: CLIP_SRC });
+        const pPlan = planPaste(m1, clip);
+        expect(pPlan.ops.length).toBeGreaterThan(0);
+        runMutator(m1, 'paste', { ops: pPlan.ops });
+        expect(validate(m1)).toEqual([]);
+
+        const r = await verify(pgDb, imported, m1);
+        expect(r.upDiff).toEqual([]);
+        expect(r.downDiff).toEqual([]);
+      } finally {
+        await isolated.close();
+      }
+    });
   });
 
   describe.skipIf(!MYSQL_URL)('MySQL 真实引擎闭环（#227）', () => {
@@ -258,6 +405,88 @@ describe('四方言真实引擎索引高级选项与 updateIndex 闭环验证（
       const r2 = await verify(handle.db, m1, m2);
       expect(r2.upDiff).toEqual([]);
       expect(r2.downDiff).toEqual([]);
+    }, 120_000);
+
+    test('B4 & B5 (MySQL): 导入 SPATIAL 索引丢弃 SUB_PART=32 并支持编辑/粘贴/双向 0 差异；外键引用唯一索引禁止重排或前缀长度', async (ctx) => {
+      const isolated = await createMysqlTestDb('ver_idx_mysql_r2');
+      if (!isolated) {
+        ctx.skip();
+        return;
+      }
+
+      try {
+        // B4: 真库建 SPATIAL INDEX 后导入，确认不携带 lengths: [32]
+        await isolated.db.exec(
+          'CREATE TABLE places (id bigint NOT NULL PRIMARY KEY, a int NOT NULL, b varchar(64) NOT NULL, loc point NOT NULL SRID 4326, UNIQUE KEY uq_places_ab (a, b), SPATIAL INDEX sp_places_loc (loc)) ENGINE=InnoDB',
+        );
+        await isolated.db.exec(
+          'CREATE TABLE places_child (id bigint NOT NULL PRIMARY KEY, pa int NOT NULL, pb varchar(64) NOT NULL, CONSTRAINT fk_places_ab FOREIGN KEY (pa, pb) REFERENCES places (a, b)) ENGINE=InnoDB',
+        );
+        const imported = importMysqlSnapshot(await readMysqlSnapshot(isolated.db));
+        const placesTbl = Object.values(imported.objects).find(
+          (o) => o.kind === 'table' && o.name === 'places',
+        )!;
+        if (placesTbl.kind !== 'table') throw new Error('missing places');
+        const spIx = Object.values(imported.objects).find(
+          (o): o is Index => o.kind === 'index' && o.parent === placesTbl.id && o.name === 'sp_places_loc',
+        )!;
+        expect(spIx.ext?.mysql?.indexType).toBe('SPATIAL');
+        expect(spIx.ext?.mysql?.lengths).toBeUndefined();
+
+        // no-op updateIndex 与剪贴板整表粘贴均必须成功
+        const m1 = structuredClone(imported);
+        updateIndex(m1, spIx.id, {
+          elements: spIx.elements,
+          unique: spIx.unique,
+          method: spIx.method,
+          ext: spIx.ext,
+        });
+        const clip = copyTables(m1, [placesTbl.id], { source: CLIP_SRC });
+        const pPlan = planPaste(m1, clip);
+        expect(pPlan.ops.length).toBeGreaterThan(0);
+        runMutator(m1, 'paste', { ops: pPlan.ops });
+
+        // 编辑 SPATIAL 索引注释并验证双向 0 差异
+        setComment(m1, spIx.id, 'spatial lookup');
+        expect(validate(m1)).toEqual([]);
+        const rSp = await verify(isolated.db, imported, m1);
+        expect(rSp.upDiff).toEqual([]);
+        expect(rSp.downDiff).toEqual([]);
+
+        // B5: MySQL 复合外键引用的唯一索引拒绝重排和前缀长度，允许不破坏顺序的 DESC 修改
+        const mFk0 = emptyModel('mysql');
+        const sch = createSchema(mFk0, 'default');
+        const p = createTable(mFk0, sch, 'my_fk_p');
+        const pId = addColumn(mFk0, p, { id: 'c_pid', name: 'id', type: 'bigint', notNull: true });
+        const pA = addColumn(mFk0, p, { id: 'c_pa', name: 'a', type: 'int', notNull: true });
+        const pB = addColumn(mFk0, p, { id: 'c_pb', name: 'b', type: 'varchar(64)', notNull: true });
+        addPrimaryKey(mFk0, p, [pId]);
+        const uqIx = addIndex(mFk0, p, [{ column: pA }, { column: pB }], { unique: true }, 'ix_my_uq');
+        const c = createTable(mFk0, sch, 'my_fk_c');
+        const cId = addColumn(mFk0, c, { id: 'c_cid', name: 'id', type: 'bigint', notNull: true });
+        const cA = addColumn(mFk0, c, { id: 'c_ca', name: 'pa', type: 'int', notNull: true });
+        const cB = addColumn(mFk0, c, { id: 'c_cb', name: 'pb', type: 'varchar(64)', notNull: true });
+        addPrimaryKey(mFk0, c, [cId]);
+        addForeignKey(mFk0, c, [cA, cB], p, [pA, pB]);
+
+        expect(() =>
+          updateIndex(mFk0, uqIx, { elements: [{ column: pB }, { column: pA }], unique: true }),
+        ).toThrow(/外键/);
+        expect(() =>
+          updateIndex(mFk0, uqIx, {
+            elements: [{ column: pA }, { column: pB }],
+            unique: true,
+            ext: { mysql: { lengths: [null, 10] } },
+          }),
+        ).toThrow(/外键/);
+        const mFk1 = structuredClone(mFk0);
+        updateIndex(mFk1, uqIx, { elements: [{ column: pA }, { column: pB, desc: true }], unique: true });
+        const rFk = await verify(isolated.db, mFk0, mFk1);
+        expect(rFk.upDiff).toEqual([]);
+        expect(rFk.downDiff).toEqual([]);
+      } finally {
+        await isolated.close();
+      }
     }, 120_000);
   });
 
@@ -335,6 +564,76 @@ describe('四方言真实引擎索引高级选项与 updateIndex 闭环验证（
         const r2 = await verify(testDb.db, m1, m2);
         expect(r2.upDiff).toEqual([]);
         expect(r2.downDiff).toEqual([]);
+      } finally {
+        await testDb.close();
+      }
+    }, 120_000);
+
+    test(`B2 & B5 (SQL Server ${MSSQL_VERSION}): 导入 PK NONCLUSTERED + CLUSTERED INDEX 粘贴/切换与 FK 唯一索引重排保护`, async (ctx) => {
+      if (!adminUrl) {
+        ctx.skip();
+        return;
+      }
+      const testDb = await createTestMssqlDb('ver_idx_ms_r2');
+      try {
+        // B2: 真库创建 PRIMARY KEY NONCLUSTERED + CREATE CLUSTERED INDEX，导入后执行粘贴与 clustered 关→开
+        await testDb.db.exec(`
+          CREATE TABLE dbo.ms_r2_parent (
+            id bigint NOT NULL,
+            a int NOT NULL,
+            b nvarchar(64) NOT NULL,
+            CONSTRAINT PK_ms_r2_parent PRIMARY KEY NONCLUSTERED (id)
+          );
+          CREATE CLUSTERED INDEX IX_ms_r2_cl ON dbo.ms_r2_parent (a);
+          CREATE UNIQUE NONCLUSTERED INDEX IX_ms_r2_uq ON dbo.ms_r2_parent (a, b);
+          CREATE TABLE dbo.ms_r2_child (
+            id bigint NOT NULL PRIMARY KEY,
+            pa int NOT NULL,
+            pb nvarchar(64) NOT NULL,
+            CONSTRAINT FK_ms_r2_ab FOREIGN KEY (pa, pb) REFERENCES dbo.ms_r2_parent (a, b)
+          );
+        `);
+        const imported = importMssqlSnapshot(await readMssqlSnapshot(testDb.db, ['dbo']));
+        const parentTbl = Object.values(imported.objects).find(
+          (o) => o.kind === 'table' && o.name === 'ms_r2_parent',
+        )!;
+        if (parentTbl.kind !== 'table') throw new Error('missing ms_r2_parent');
+        const clIx = Object.values(imported.objects).find(
+          (o): o is Index => o.kind === 'index' && o.parent === parentTbl.id && o.name === 'IX_ms_r2_cl',
+        )!;
+        const uqIx = Object.values(imported.objects).find(
+          (o): o is Index => o.kind === 'index' && o.parent === parentTbl.id && o.name === 'IX_ms_r2_uq',
+        )!;
+
+        // B5: SQL Server 被外键引用的唯一索引拒绝重排 (a, b) -> (b, a)
+        expect(() =>
+          updateIndex(imported, uqIx.id, {
+            elements: [uqIx.elements[1]!, uqIx.elements[0]!],
+            unique: true,
+          }),
+        ).toThrow(/外键/);
+
+        // B2: 剪贴板整表粘贴 + 关闭再重开 clustered + 保持外键唯一索引顺序加 DESC
+        const m1 = structuredClone(imported);
+        const clip = copyTables(m1, [parentTbl.id], { source: CLIP_SRC });
+        const pPlan = planPaste(m1, clip);
+        expect(pPlan.ops.length).toBeGreaterThan(0);
+        runMutator(m1, 'paste', { ops: pPlan.ops });
+
+        updateIndex(m1, clIx.id, { elements: clIx.elements, ext: null });
+        updateIndex(m1, clIx.id, {
+          elements: clIx.elements,
+          ext: { mssql: { clustered: true, fillFactor: 85 } },
+        });
+        updateIndex(m1, uqIx.id, {
+          elements: [uqIx.elements[0]!, { ...uqIx.elements[1]!, desc: true }],
+          unique: true,
+        });
+        expect(validate(m1)).toEqual([]);
+
+        const r = await verify(testDb.db, imported, m1);
+        expect(r.upDiff).toEqual([]);
+        expect(r.downDiff).toEqual([]);
       } finally {
         await testDb.close();
       }

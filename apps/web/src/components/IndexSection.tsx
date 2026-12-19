@@ -18,11 +18,13 @@ import { useTranslation } from 'react-i18next';
 import {
   addExprElementToDraft,
   availableIncludeColumns,
+  buildAddIndexArgs,
   draftFromIndex,
   emptyIndexDraft,
   formatIndexSummary,
   type IndexFormDraft,
   type IndexNullsChoice,
+  localizeIndexValidationError,
   moveElementInDraft,
   MYSQL_INDEX_TYPES,
   type MysqlIndexType,
@@ -128,7 +130,7 @@ export const IndexSection = ({
     (dialect === 'pg' && pgCanInclude) || (dialect === 'mssql' && !draft.mssqlClustered);
   const showWhereInput =
     dialect === 'pg' || dialect === 'sqlite' || (dialect === 'mssql' && !draft.mssqlClustered);
-  const includeCandidates = showIncludeSection ? availableIncludeColumns(cols, draft) : [];
+  const includeCandidates = showIncludeSection ? availableIncludeColumns(cols, draft, dialect) : [];
 
   const handleSubmit = () => {
     if (!activeMode) return;
@@ -145,32 +147,15 @@ export const IndexSection = ({
       hasOtherClustered: clusteredConflict,
     });
     if (!res.ok) {
-      if (res.code === 'empty_elements') setFormErr(t('insp.indexErrEmpty'));
-      else if (res.code === 'empty_expr') setFormErr(t('insp.indexErrExprEmpty'));
-      else if (res.code === 'invalid_prefix_length') setFormErr(t('insp.indexErrPrefixLength'));
-      else if (res.code === 'invalid_fillfactor') setFillFactorErr(t('insp.mssqlFillFactorErr'));
-      else setFormErr(res.message);
+      if (res.code === 'invalid_fillfactor') setFillFactorErr(t('insp.mssqlFillFactorErr'));
+      else setFormErr(localizeIndexValidationError(res, (k, opts) => (opts ? t(k, opts) : t(k))));
       return;
     }
 
     if (activeMode.kind === 'add') {
-      const id = newId();
-      const created = ws.act('addIndex', {
-        id,
-        table: table.id,
-        elements: res.spec.elements,
-        unique: res.spec.unique,
-        method: res.spec.method,
-        ...(res.spec.include?.length ? { include: res.spec.include } : {}),
-        ...(res.spec.where ? { where: res.spec.where } : {}),
-        ...(res.spec.nullsNotDistinct ? { nullsNotDistinct: true } : {}),
-        ...(res.spec.ext ? { ext: res.spec.ext } : {}),
-      });
-      if (!created) return;
-      if (res.explicitName) {
-        ws.act('renameKey', { id, name: res.explicitName });
-      }
-      closeForm();
+      const created = ws.act('addIndex', buildAddIndexArgs(newId(), table.id, res));
+      if (created) closeForm();
+      else setFormErr(t('insp.indexErrInvalid'));
       return;
     }
 
@@ -189,6 +174,7 @@ export const IndexSection = ({
       basisRef.current,
     );
     if (updated) closeForm();
+    else setFormErr(t('insp.indexErrInvalid'));
   };
 
   return (
@@ -329,7 +315,9 @@ export const IndexSection = ({
                     type="checkbox"
                     name={`keyCol_${c.id}`}
                     checked={checked}
-                    onChange={(e) => updateDraft((d) => toggleColumnInDraft(d, c.id, e.target.checked))}
+                    onChange={(e) =>
+                      updateDraft((d) => toggleColumnInDraft(d, c.id, e.target.checked, undefined, dialect))
+                    }
                   />
                   {c.name}
                 </label>
@@ -592,7 +580,7 @@ export const IndexSection = ({
             {t('insp.unique')}
           </label>
 
-          {dialect === 'pg' && draft.unique && pgCanUnique && (
+          {dialect === 'pg' && pgCanUnique && (draft.unique || draft.nullsNotDistinct) && (
             <label className="check text-sm">
               <input
                 type="checkbox"

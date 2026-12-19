@@ -14,6 +14,7 @@ import {
   formatPartitionBound,
   formatPartitionBy,
   getDialect,
+  hasOtherMssqlClustered,
   isMssqlIdentityEligibleType,
   isMssqlPkClustered,
   isMysqlAutoIncrementType,
@@ -964,9 +965,7 @@ const TableInspector = ({
   const validateMysqlSafeIdent = (trimmed: string): string | null =>
     trimmed && !MYSQL_SAFE_IDENT_RE.test(trimmed) ? t('insp.mysqlSafeIdentErr') : null;
   const hasOtherClustered = (excludeId: string): boolean =>
-    (pk !== undefined && pk.id !== excludeId && isMssqlPkClustered(model, pk)) ||
-    uniques.some((u) => u.id !== excludeId && !!u.ext?.mssql?.clustered) ||
-    indexes.some((ix) => ix.id !== excludeId && !!ix.ext?.mssql?.clustered);
+    hasOtherMssqlClustered(model, table.id, excludeId);
   const isMysqlColIndexedFirst = (colId: string): boolean =>
     pk?.columns[0] === colId ||
     uniques.some((u) => u.columns[0] === colId) ||

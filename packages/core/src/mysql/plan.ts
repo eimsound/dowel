@@ -202,10 +202,14 @@ export const renderMysqlCreateTable = (m: Model, tableId: string): string => {
 export const renderMysqlCreateIndex = (m: Model, idx: Index, tableNameOverride?: string): string => {
   const t = get(m, idx.parent, 'table');
   const tName = tableNameOverride ?? t.name;
+  const methodUpper = idx.method.toUpperCase();
   const indexType = (
-    idx.ext?.mysql?.indexType ?? (idx.method.toUpperCase() === 'HASH' ? 'HASH' : 'BTREE')
+    idx.ext?.mysql?.indexType ??
+    (methodUpper === 'HASH' || methodUpper === 'FULLTEXT' || methodUpper === 'SPATIAL'
+      ? methodUpper
+      : 'BTREE')
   ).toUpperCase();
-  const lengths = idx.ext?.mysql?.lengths;
+  const lengths = indexType === 'SPATIAL' || indexType === 'FULLTEXT' ? undefined : idx.ext?.mysql?.lengths;
   const els = idx.elements.map((e, i) => {
     let s: string;
     if (e.column) {
@@ -440,12 +444,18 @@ const colTypeKeySignature = (c: Column): unknown => {
 };
 
 const indexDefSignature = (idx: Index, renames: [string, string][]): unknown => {
-  const rawLengths = idx.ext?.mysql?.lengths;
+  const methodUpper = idx.method.toUpperCase();
+  const indexType = (
+    idx.ext?.mysql?.indexType ??
+    (methodUpper === 'HASH' || methodUpper === 'FULLTEXT' || methodUpper === 'SPATIAL'
+      ? methodUpper
+      : 'BTREE')
+  ).toUpperCase();
+  const rawLengths =
+    indexType === 'SPATIAL' || indexType === 'FULLTEXT' ? undefined : idx.ext?.mysql?.lengths;
   return {
     unique: idx.unique,
-    indexType: (
-      idx.ext?.mysql?.indexType ?? (idx.method.toUpperCase() === 'HASH' ? 'HASH' : 'BTREE')
-    ).toUpperCase(),
+    indexType,
     lengths: rawLengths?.some((l) => l !== null && l > 0) ? rawLengths : null,
     comment: idx.comment ?? null,
     elements: idx.elements.map((e) => ({

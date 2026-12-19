@@ -17,6 +17,11 @@ import {
 } from './generated.ts';
 import { isReservedId, newId } from './ids.ts';
 import {
+  findBlockingForeignKeyForIndexUpdate,
+  hasOtherMssqlClustered,
+  hasOtherSupportingKeyForForeignKey,
+  indexSupportsForeignKeyRef,
+  keyColumnsSupportForeignKeyRef,
   pgMethodSupportsInclude,
   pgMethodSupportsOrder,
   pgMethodSupportsUnique,
@@ -68,7 +73,6 @@ import {
 } from './model.ts';
 import { mssqlDerivedNames } from './mssql/naming.ts';
 import { effectiveNotNull, setMssqlInferredNotNull, stripMssqlInferredNotNull } from './mssql/nullability.ts';
-import { isMssqlPkClustered } from './mssql/plan.ts';
 import { MYSQL_SAFE_IDENT_RE } from './mysql/naming.ts';
 import { isMysqlUnsignedEligibleType } from './mysql/types.ts';
 import {
@@ -2441,25 +2445,12 @@ export const setPrimaryKey = (
       }
     }
   }
-  const oldSet = [...existing.columns].sort().join();
-  const newSet = [...columns].sort().join();
-  if (oldSet !== newSet) {
-    const stillUnique =
-      childrenOf(m, table, 'unique').some((u) => [...u.columns].sort().join() === oldSet) ||
-      childrenOf(m, table, 'index').some(
-        (ix) =>
-          ix.unique &&
-          !ix.where &&
-          ix.elements.every((e) => e.column) &&
-          ix.elements
-            .map((e) => e.column!)
-            .sort()
-            .join() === oldSet,
-      );
-    if (!stillUnique) {
-      for (const fk of all(m, 'foreignKey')) {
-        if (fk.refTable === table && [...fk.refColumns].sort().join() === oldSet) delete m.objects[fk.id];
-      }
+  for (const fk of all(m, 'foreignKey')) {
+    if (fk.refTable !== table) continue;
+    if (!keyColumnsSupportForeignKeyRef(m.dialect, existing.columns, fk.refColumns)) continue;
+    if (keyColumnsSupportForeignKeyRef(m.dialect, columns, fk.refColumns)) continue;
+    if (!hasOtherSupportingKeyForForeignKey(m, table, fk.refColumns, existing.id)) {
+      delete m.objects[fk.id];
     }
   }
   existing.columns = [...columns];
@@ -2636,10 +2627,12 @@ const prepareIndexSpec = (
   if (elCols.length) checkCols(m, table, elCols);
   if (include.length) {
     checkCols(m, table, include);
-    if (new Set(include).size !== include.length) throw new EditError('INCLUDE 列不能重复');
-    const keyColSet = new Set(elCols);
-    if (include.some((c) => keyColSet.has(c))) {
-      throw new EditError('INCLUDE 列不能与索引键列重复');
+    if (m.dialect === 'mssql') {
+      if (new Set(include).size !== include.length) throw new EditError('INCLUDE 列不能重复');
+      const keyColSet = new Set(elCols);
+      if (include.some((c) => keyColSet.has(c))) {
+        throw new EditError('INCLUDE 列不能与索引键列重复');
+      }
     }
   }
   for (const e of fullElements) if (e.expr) checkExprColumns(m, table, e.expr);
@@ -2665,7 +2658,7 @@ const prepareIndexSpec = (
     if (include.length > 0 && !pgMethodSupportsInclude(method)) {
       throw new EditError(`PostgreSQL ${method} 索引不支持 INCLUDE 覆盖列`);
     }
-    nullsNotDistinct = unique ? rawNnd : false;
+    nullsNotDistinct = rawNnd;
     const ordered = pgMethodSupportsOrder(method);
     for (const e of fullElements) {
       e.collation = parseCollationOrThrow('pg', e.collation);
@@ -2757,11 +2750,7 @@ const prepareIndexSpec = (
     if (clustered) {
       if (include.length > 0) throw new EditError('SQL Server CLUSTERED 索引不支持 INCLUDE 覆盖列');
       if (where !== null) throw new EditError('SQL Server CLUSTERED 索引不支持 WHERE 过滤条件');
-      const hasOtherClustered =
-        childrenOf(m, table, 'primaryKey').some((pk) => isMssqlPkClustered(m, pk)) ||
-        childrenOf(m, table, 'unique').some((u) => !!u.ext?.mssql?.clustered) ||
-        childrenOf(m, table, 'index').some((ix) => ix.id !== excludeIndexId && !!ix.ext?.mssql?.clustered);
-      if (hasOtherClustered) {
+      if (hasOtherMssqlClustered(m, table, excludeIndexId ?? '')) {
         throw new EditError(`表 ${t.name} 已存在 CLUSTERED 主键、唯一约束或索引，每表最多允许 1 个`);
       }
     }
@@ -2792,10 +2781,16 @@ export const addIndex = (
   m: Model,
   table: string,
   elements: Partial<IndexElement>[],
-  opts: Partial<Pick<Index, 'unique' | 'method' | 'include' | 'where' | 'nullsNotDistinct' | 'ext'>> = {},
+  opts: Partial<Pick<Index, 'unique' | 'method' | 'include' | 'where' | 'nullsNotDistinct' | 'ext'>> & {
+    name?: string;
+  } = {},
   id = newId(),
 ): string => {
   const prepared = prepareIndexSpec(m, table, elements, opts);
+  const explicitName = opts.name !== undefined ? opts.name : null;
+  if (explicitName !== null) {
+    assertIdent(m, explicitName, 'index');
+  }
   const o: Index = {
     ...keyBase(table, id),
     kind: 'index',
@@ -2808,7 +2803,16 @@ export const addIndex = (
     ...(prepared.ext ? { ext: prepared.ext } : {}),
   };
   m.objects[o.id] = o;
-  refreshDerivedNames(m, table);
+  if (explicitName !== null) {
+    try {
+      renameKey(m, o.id, explicitName);
+    } catch (err) {
+      delete m.objects[o.id];
+      throw err;
+    }
+  } else {
+    refreshDerivedNames(m, table);
+  }
   return o.id;
 };
 
@@ -2830,34 +2834,10 @@ export const updateIndex = (m: Model, id: string, spec: IndexSpec): void => {
     idx.id,
   );
 
-  // 若旧索引是可能被外键引用的唯一列索引，且更新后不再唯一覆盖原列集合，且表上无其他唯一键覆盖，则拒绝以避免静默删外键或留悬空引用（P06）
-  if (idx.unique && !idx.where && idx.elements.every((e) => e.column)) {
-    const oldSet = [...idx.elements.map((e) => e.column!)].sort().join();
-    const newUniqueKey =
-      prepared.unique && !prepared.where && prepared.elements.every((e) => e.column)
-        ? [...prepared.elements.map((e) => e.column!)].sort().join()
-        : null;
-    if (newUniqueKey !== oldSet) {
-      const stillUnique =
-        childrenOf(m, idx.parent, 'primaryKey').some((pk) => [...pk.columns].sort().join() === oldSet) ||
-        childrenOf(m, idx.parent, 'unique').some((u) => [...u.columns].sort().join() === oldSet) ||
-        childrenOf(m, idx.parent, 'index').some(
-          (other) =>
-            other.id !== idx.id &&
-            other.unique &&
-            !other.where &&
-            other.elements.every((e) => e.column) &&
-            [...other.elements.map((e) => e.column!)].sort().join() === oldSet,
-        );
-      if (!stillUnique) {
-        const blockingFk = all(m, 'foreignKey').find(
-          (fk) => fk.refTable === idx.parent && [...fk.refColumns].sort().join() === oldSet,
-        );
-        if (blockingFk) {
-          throw new EditError(`该唯一索引正被外键 ${blockingFk.name} 引用，请先修改或删除对应外键`);
-        }
-      }
-    }
+  // 若旧索引支撑外键引用，且更新后不再满足当前方言的外键引用条件且表上无其他唯一键兜底，则拒绝以避免静默删外键或留悬空引用（P06）
+  const blockingFk = findBlockingForeignKeyForIndexUpdate(m, idx, prepared);
+  if (blockingFk) {
+    throw new EditError(`该唯一索引正被外键 ${blockingFk.name} 引用，请先修改或删除对应外键`);
   }
 
   idx.unique = prepared.unique;
@@ -2872,7 +2852,7 @@ export const updateIndex = (m: Model, id: string, spec: IndexSpec): void => {
   if (idx.nameMode === 'derived') refreshDerivedNames(m, idx.parent);
 };
 
-/** 删约束或索引；删主键、唯一约束、唯一索引时，依赖它的外键一并删除 */
+/** 删约束或索引；删主键、唯一约束、唯一索引时，依赖它的外键（且无其他键支撑时）一并删除 */
 export const dropKey = (m: Model, id: string) => {
   const o = get(m, id);
   if (!(
@@ -2894,16 +2874,17 @@ export const dropKey = (m: Model, id: string) => {
       if (col?.kind === 'column' && col.ext?.sqlite?.autoincrement) clearSqliteAutoincrement(col);
     }
   }
-  const keyCols =
-    o.kind === 'primaryKey' || o.kind === 'unique'
-      ? o.columns
-      : o.kind === 'index' && o.unique && o.elements.every((e) => e.column) && !o.where
-        ? o.elements.map((e) => e.column!)
-        : null;
-  if (keyCols) {
-    const set = [...keyCols].sort().join();
-    for (const fk of all(m, 'foreignKey'))
-      if (fk.refTable === o.parent && [...fk.refColumns].sort().join() === set) delete m.objects[fk.id];
+  if (o.kind === 'primaryKey' || o.kind === 'unique' || o.kind === 'index') {
+    for (const fk of all(m, 'foreignKey')) {
+      if (fk.refTable !== o.parent) continue;
+      const supported =
+        o.kind === 'index'
+          ? indexSupportsForeignKeyRef(m, o, fk.refColumns)
+          : keyColumnsSupportForeignKeyRef(m.dialect, o.columns, fk.refColumns);
+      if (supported && !hasOtherSupportingKeyForForeignKey(m, o.parent, fk.refColumns, o.id)) {
+        delete m.objects[fk.id];
+      }
+    }
   }
   delete m.objects[id];
 };

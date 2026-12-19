@@ -299,6 +299,7 @@ export const mutators = {
     z.object({
       id,
       table: id,
+      name: name.optional(),
       elements: z.array(indexElementArg).min(1, { message: '索引至少需要一个元素' }),
       unique: z.boolean().optional(),
       method: text.optional(),

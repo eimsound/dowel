@@ -10,6 +10,7 @@ import {
   addIndex,
   addPrimaryKey,
   addUnique,
+  copyTables,
   createPartition,
   createSchema,
   createTable,
@@ -18,9 +19,13 @@ import {
   emptyModel,
   getDialect,
   type Index,
+  indexSupportsForeignKeyRef,
+  isMssqlPkClustered,
   MutableModelIndex,
   OverlayModelIndex,
+  planPaste,
   renameKey,
+  runMacro,
   runMutator,
   setComment,
   setPartitionBy,
@@ -29,6 +34,8 @@ import {
   validate,
   withModelIndex,
 } from '../src/index.ts';
+
+const CLIP_SRC = { projectId: 'p1', projectName: 'test', origin: 'canvas' as const, seq: null };
 
 const setupTable = (dialect: Dialect) => {
   const m = emptyModel(dialect);
@@ -111,12 +118,22 @@ describe('PostgreSQL 索引校验与 updateIndex', () => {
     });
     expect(validate(m)).toEqual([]);
 
-    // updateIndex：切为 hash 自动归一 desc/nullsFirst，unique=false 时自动清空 nullsNotDistinct
+    // updateIndex：PG 非唯一索引保留显式传入的 nullsNotDistinct（PG 17/18 允许非唯一索引记录 NULLS NOT DISTINCT）
+    updateIndex(m, ixId, {
+      elements: [{ column: code }],
+      unique: false,
+      method: 'btree',
+      nullsNotDistinct: true,
+    });
+    expect((m.objects[ixId] as Index).unique).toBe(false);
+    expect((m.objects[ixId] as Index).nullsNotDistinct).toBe(true);
+
+    // updateIndex：切为 hash 自动归一 desc/nullsFirst，显式传 nullsNotDistinct: false 清空
     updateIndex(m, ixId, {
       elements: [{ column: code, desc: true, nullsFirst: true }],
       unique: false,
       method: 'hash',
-      nullsNotDistinct: true,
+      nullsNotDistinct: false,
       where: '   ',
     });
     const afterHash = m.objects[ixId] as Index;
@@ -131,7 +148,7 @@ describe('PostgreSQL 索引校验与 updateIndex', () => {
     expect(validate(m)).toEqual([]);
   });
 
-  test('拒绝 PG 非法方法、非法 opclass/collation、不支持的 unique/include 与重复/重叠 INCLUDE', () => {
+  test('拒绝 PG 非法方法、非法 opclass/collation 与不支持的 unique/include；允许 PG (a) INCLUDE (a) 与 (a) INCLUDE (b, b)', () => {
     const { m, t, email, code } = setupTable('pg');
 
     expect(() => addIndex(m, t, [{ column: email }], { method: 'bad method;' })).toThrow(EditError);
@@ -139,11 +156,44 @@ describe('PostgreSQL 索引校验与 updateIndex', () => {
     expect(() => addIndex(m, t, [{ column: email }], { method: 'gin', include: [code] })).toThrow(EditError);
     expect(() => addIndex(m, t, [{ column: email, opclass: 'bad opclass;' }])).toThrow(EditError);
     expect(() => addIndex(m, t, [{ column: email, collation: 'C' }])).toThrow(EditError);
-    expect(() => addIndex(m, t, [{ column: email }], { include: [code, code] })).toThrow(EditError);
-    expect(() => addIndex(m, t, [{ column: email }], { include: [email] })).toThrow(EditError);
     expect(() => addIndex(m, t, [{ column: email }], { ext: { mysql: { indexType: 'FULLTEXT' } } })).toThrow(
       EditError,
     );
+
+    // B3: PG 17/18 允许 INCLUDE 与键列重叠及 INCLUDE 重复列
+    const overlapIx = addIndex(m, t, [{ column: email }], { include: [email] }, 'ix_pg_inc_overlap');
+    const dupIx = addIndex(m, t, [{ column: email }], { include: [code, code] }, 'ix_pg_inc_dup');
+    expect((m.objects[overlapIx] as Index).include).toEqual([email]);
+    expect((m.objects[dupIx] as Index).include).toEqual([code, code]);
+    // no-op updateIndex 同样通过
+    updateIndex(m, overlapIx, { elements: [{ column: email }], include: [email] });
+    updateIndex(m, dupIx, { elements: [{ column: email }], include: [code, code] });
+    // 剪贴板整表复制粘贴也必须通过
+    const payload = copyTables(m, [t], { source: CLIP_SRC });
+    const plan = planPaste(m, payload);
+    expect(plan.ops.length).toBeGreaterThan(0);
+    runMutator(m, 'paste', { ops: plan.ops });
+    expect(validate(m)).toEqual([]);
+  });
+
+  test('addIndex 支持可选显式名（单步原子创建，重名或非法名不污染模型）', () => {
+    const { m, t, email, code } = setupTable('pg');
+    const namedId = addIndex(m, t, [{ column: email }], { name: 'ix_explicit_once' }, 'ix_named_1');
+    const ix = m.objects[namedId] as Index;
+    expect(ix.name).toBe('ix_explicit_once');
+    expect(ix.nameMode).toBe('explicit');
+
+    // 重名时原子拒绝且不遗留脏对象
+    expect(() =>
+      runMutator(m, 'addIndex', {
+        id: 'ix_named_dup',
+        table: t,
+        name: 'ix_explicit_once',
+        elements: [{ column: code }],
+      }),
+    ).toThrow(/已被占用/);
+    expect(m.objects['ix_named_dup']).toBeUndefined();
+    expect(validate(m)).toEqual([]);
   });
 
   test('updateIndex 保留显式名与注释，推导名随元素/INCLUDE 变化自动刷新', () => {
@@ -196,21 +246,31 @@ describe('PostgreSQL 索引校验与 updateIndex', () => {
     expect(validate(m)).toEqual([]);
   });
 
-  test('唯一索引被外键引用时禁止通过 updateIndex 撤销唯一性', () => {
-    const { m, s, t, code } = setupTable('pg');
-    const uqIx = addIndex(m, t, [{ column: code }], { unique: true }, 'ix_code_uq');
+  test('唯一索引被外键引用时禁止通过 updateIndex 撤销唯一性；PG 允许复合唯一索引列重排', () => {
+    const { m, s, t, email, code } = setupTable('pg');
+    const uqIx = addIndex(m, t, [{ column: email }, { column: code }], { unique: true }, 'ix_code_uq');
     const refT = createTable(m, s, 'items');
+    const refEmail = addColumn(m, refT, { name: 'order_email', type: 'varchar(255)' });
     const refCode = addColumn(m, refT, { name: 'order_code', type: 'varchar(64)' });
-    addForeignKey(m, refT, [refCode], t, [code]);
+    addForeignKey(m, refT, [refEmail, refCode], t, [email, code]);
 
     // 取消 unique 或加 WHERE 都会破坏外键引用目标，应拒绝
-    expect(() => updateIndex(m, uqIx, { elements: [{ column: code }], unique: false })).toThrow(/外键/);
     expect(() =>
-      updateIndex(m, uqIx, { elements: [{ column: code }], unique: true, where: 'code IS NOT NULL' }),
+      updateIndex(m, uqIx, { elements: [{ column: email }, { column: code }], unique: false }),
     ).toThrow(/外键/);
-    // 仍保持同一列集合唯一时（如加 DESC）允许
-    updateIndex(m, uqIx, { elements: [{ column: code, desc: true }], unique: true });
-    expect((m.objects[uqIx] as Index).elements[0]!.desc).toBe(true);
+    expect(() =>
+      updateIndex(m, uqIx, {
+        elements: [{ column: email }, { column: code }],
+        unique: true,
+        where: 'code IS NOT NULL',
+      }),
+    ).toThrow(/外键/);
+    // PG 允许无序重排复合唯一索引列与添加 DESC
+    updateIndex(m, uqIx, {
+      elements: [{ column: code, desc: true }, { column: email }],
+      unique: true,
+    });
+    expect((m.objects[uqIx] as Index).elements.map((e) => e.column)).toEqual([code, email]);
   });
 });
 
@@ -271,6 +331,46 @@ describe('MySQL 索引校验与 updateIndex', () => {
       EditError,
     );
   });
+
+  test('B5 (MySQL): 被外键引用的唯一索引禁止重排键列或增加前缀长度；兜底唯一约束须严格同序', () => {
+    const { m, s, t, email, code } = setupTable('mysql');
+    const uqIx = addIndex(m, t, [{ column: email }, { column: code }], { unique: true }, 'ix_my_fk_uq');
+    const child = createTable(m, s, 'items');
+    const cEmail = addColumn(m, child, { name: 'order_email', type: 'varchar(255)', notNull: true });
+    const cCode = addColumn(m, child, { name: 'order_code', type: 'varchar(64)' });
+    addForeignKey(m, child, [cEmail, cCode], t, [email, code]);
+
+    expect(indexSupportsForeignKeyRef(m, m.objects[uqIx] as Index, [email, code])).toBe(true);
+    expect(indexSupportsForeignKeyRef(m, m.objects[uqIx] as Index, [code, email])).toBe(false);
+
+    // 重排 (email, code) -> (code, email) 必须拒绝
+    expect(() =>
+      updateIndex(m, uqIx, { elements: [{ column: code }, { column: email }], unique: true }),
+    ).toThrow(/外键/);
+    // 增加前缀长度 [null, 10] 必须拒绝
+    expect(() =>
+      updateIndex(m, uqIx, {
+        elements: [{ column: email }, { column: code }],
+        unique: true,
+        ext: { mysql: { lengths: [null, 10] } },
+      }),
+    ).toThrow(/外键/);
+
+    // 存在反序 UNIQUE(code, email) 不能作为 MySQL 外键兜底，仍然拒绝
+    addUnique(m, t, [code, email], false, 'uq_wrong_order');
+    expect(() =>
+      updateIndex(m, uqIx, { elements: [{ column: code }, { column: email }], unique: true }),
+    ).toThrow(/外键/);
+
+    // 存在同序 UNIQUE(email, code) 作为兜底后，允许修改该索引
+    addUnique(m, t, [email, code], false, 'uq_exact_order');
+    updateIndex(m, uqIx, {
+      elements: [{ column: email }, { column: code }],
+      unique: true,
+      ext: { mysql: { lengths: [null, 10] } },
+    });
+    expect((m.objects[uqIx] as Index).ext?.mysql?.lengths).toEqual([null, 10]);
+  });
 });
 
 describe('SQLite 索引校验与 updateIndex', () => {
@@ -309,13 +409,57 @@ describe('SQLite 索引校验与 updateIndex', () => {
     expect(() => addIndex(m, t, [{ column: email, nullsFirst: true }])).toThrow(EditError);
     expect(() => addIndex(m, t, [{ column: email }], { method: 'hash' })).toThrow(EditError);
   });
+
+  test('B1 (SQLite): 被外键引用的唯一索引禁止更改为与父列有效排序规则不匹配的 collation', () => {
+    const { m, s, t, email, code } = setupTable('sqlite');
+    const ncCol = addColumn(m, t, { id: 'c_nc', name: 'nc_tag', type: 'TEXT', collation: 'NOCASE' });
+    const uqIx = addIndex(m, t, [{ column: email }, { column: code }], { unique: true }, 'ix_sq_fk');
+    const ncIx = addIndex(m, t, [{ column: ncCol }], { unique: true }, 'ix_sq_nc_fk');
+
+    const child = createTable(m, s, 'items');
+    const cEmail = addColumn(m, child, { name: 'order_email', type: 'TEXT' });
+    const cCode = addColumn(m, child, { name: 'order_code', type: 'TEXT' });
+    const cNc = addColumn(m, child, { name: 'order_nc', type: 'TEXT' });
+    addForeignKey(m, child, [cEmail, cCode], t, [email, code]);
+    addForeignKey(m, child, [cNc], t, [ncCol]);
+
+    // code 默认有效排序规则为 BINARY，改为 NOCASE 会导致 SQLite 运行时 foreign key mismatch，必须拒绝
+    expect(() =>
+      updateIndex(m, uqIx, {
+        elements: [{ column: email }, { column: code, collation: 'NOCASE' }],
+        unique: true,
+      }),
+    ).toThrow(/外键/);
+
+    // 显式设为 BINARY（大小写不敏感）与列默认一致，允许
+    updateIndex(m, uqIx, {
+      elements: [{ column: email }, { column: code, collation: 'binary' }],
+      unique: true,
+    });
+    expect((m.objects[uqIx] as Index).elements[1]!.collation).toBe('BINARY');
+
+    // ncCol 本身声明 COLLATE NOCASE：设为 NOCASE 允许，设为 BINARY 拒绝
+    updateIndex(m, ncIx, { elements: [{ column: ncCol, collation: 'nocase' }], unique: true });
+    expect((m.objects[ncIx] as Index).elements[0]!.collation).toBe('NOCASE');
+    expect(() =>
+      updateIndex(m, ncIx, { elements: [{ column: ncCol, collation: 'BINARY' }], unique: true }),
+    ).toThrow(/外键/);
+
+    // 若表上存在另一有效 UNIQUE 约束兜底 (email, code)，则允许将 uqIx 改为 NOCASE
+    addUnique(m, t, [email, code], false, 'uq_sq_fallback');
+    updateIndex(m, uqIx, {
+      elements: [{ column: email }, { column: code, collation: 'NOCASE' }],
+      unique: true,
+    });
+    expect((m.objects[uqIx] as Index).elements[1]!.collation).toBe('NOCASE');
+  });
 });
 
 describe('SQL Server 索引校验与 updateIndex', () => {
-  test('支持 DESC / INCLUDE / WHERE / CLUSTERED（原地更新不自冲突）/ FILLFACTOR，拒绝表达式与冲突 CLUSTERED', () => {
+  test('支持 DESC / INCLUDE / WHERE / CLUSTERED / FILLFACTOR；B2 默认 PK 允许建 CLUSTERED 索引，显式 CLUSTERED PK 拒绝', () => {
     const { m, t, id, email, code, note } = setupTable('mssql');
 
-    // 拒绝表达式元素与不支持字段
+    // 拒绝表达式元素、重复/重叠 INCLUDE 与不支持字段
     expect(() => addIndex(m, t, [{ expr: 'LOWER([email])' }])).toThrow(EditError);
     expect(() => addIndex(m, t, [{ column: email }], { unique: true, nullsNotDistinct: true })).toThrow(
       EditError,
@@ -323,44 +467,44 @@ describe('SQL Server 索引校验与 updateIndex', () => {
     expect(() => addIndex(m, t, [{ column: email, opclass: 'foo' }])).toThrow(EditError);
     expect(() => addIndex(m, t, [{ column: email, collation: 'Latin1_General_CS_AS' }])).toThrow(EditError);
     expect(() => addIndex(m, t, [{ column: email }], { method: 'hash' })).toThrow(EditError);
+    expect(() => addIndex(m, t, [{ column: email }], { include: [code, code] })).toThrow(EditError);
+    expect(() => addIndex(m, t, [{ column: email }], { include: [email] })).toThrow(EditError);
 
-    // 默认 PK 是 CLUSTERED，直接新建 CLUSTERED 索引应被拒绝
-    expect(() => addIndex(m, t, [{ column: email }], { ext: { mssql: { clustered: true } } })).toThrow(
-      /CLUSTERED/,
-    );
-
-    // 将 PK 改为 NONCLUSTERED 后，新建 CLUSTERED 索引成功
-    setPrimaryKey(m, t, [id], 'pk_orders', { mssql: { clustered: false } });
-    // CLUSTERED 不允许带 INCLUDE 或 WHERE
-    expect(() =>
-      addIndex(m, t, [{ column: email }], {
-        include: [code],
-        ext: { mssql: { clustered: true } },
-      }),
-    ).toThrow(/INCLUDE/);
-    expect(() =>
-      addIndex(m, t, [{ column: email }], {
-        where: '[code] IS NOT NULL',
-        ext: { mssql: { clustered: true } },
-      }),
-    ).toThrow(/WHERE/);
-
-    const clIx = addIndex(
+    // B2-1：默认 PK（无显式 ext.mssql.clustered）下允许直接添加 CLUSTERED 索引，PK 自动退化为 NONCLUSTERED
+    const clFromDefaultPk = addIndex(
       m,
       t,
       [{ column: email, desc: true }],
       { unique: true, ext: { mssql: { clustered: true, fillFactor: 80 } } },
       'ix_ms_cl',
     );
+    expect(isMssqlPkClustered(m, m.objects['pk_orders'] as never)).toBe(false);
     expect(validate(m)).toEqual([]);
 
+    // B2-2：模拟导入表（PK 无 ext + CLUSTERED 索引）的剪贴板整表复制粘贴成功
+    const clipPayload = copyTables(m, [t], { source: CLIP_SRC });
+    const pastePlan = planPaste(m, clipPayload);
+    expect(pastePlan.ops.length).toBeGreaterThan(0);
+    runMutator(m, 'paste', { ops: pastePlan.ops });
+    expect(validate(m)).toEqual([]);
+
+    // B2-3：在导入表形态上关闭 clustered 再重新开启 clustered 成功
+    updateIndex(m, clFromDefaultPk, { elements: [{ column: email }], ext: null });
+    expect(isMssqlPkClustered(m, m.objects['pk_orders'] as never)).toBe(true);
+    updateIndex(m, clFromDefaultPk, {
+      elements: [{ column: email, desc: true }],
+      unique: true,
+      ext: { mssql: { clustered: true, fillFactor: 80 } },
+    });
+    expect((m.objects[clFromDefaultPk] as Index).ext?.mssql?.clustered).toBe(true);
+
     // 原地更新自身仍为 CLUSTERED 不应自冲突
-    updateIndex(m, clIx, {
+    updateIndex(m, clFromDefaultPk, {
       elements: [{ column: email }, { column: code, desc: true }],
       unique: false,
       ext: { mssql: { clustered: true, fillFactor: 90 } },
     });
-    expect((m.objects[clIx] as Index).ext?.mssql).toEqual({ clustered: true, fillFactor: 90 });
+    expect((m.objects[clFromDefaultPk] as Index).ext?.mssql).toEqual({ clustered: true, fillFactor: 90 });
 
     // 添加第二个 CLUSTERED 索引（或把另一索引改为 CLUSTERED）必须拒绝
     const ncIx = addIndex(
@@ -377,16 +521,79 @@ describe('SQL Server 索引校验与 updateIndex', () => {
       }),
     ).toThrow(/CLUSTERED/);
 
-    // 取消 clIx 的 CLUSTERED 后，ncIx 即可升级为 CLUSTERED
-    updateIndex(m, clIx, { elements: [{ column: email }], ext: null });
-    expect((m.objects[clIx] as Index).ext).toBeUndefined();
+    // 取消 clFromDefaultPk 的 CLUSTERED 后，显式将 PK 设为 CLUSTERED=true，此时再建 CLUSTERED 索引必须拒绝
+    updateIndex(m, clFromDefaultPk, { elements: [{ column: email }], ext: null });
+    setPrimaryKey(m, t, [id], 'pk_orders', { mssql: { clustered: true } });
+    expect(() =>
+      updateIndex(m, ncIx, { elements: [{ column: code }], ext: { mssql: { clustered: true } } }),
+    ).toThrow(/CLUSTERED/);
+
+    // 将 PK 改为显式 NONCLUSTERED 后，CLUSTERED 索引仍拒绝 INCLUDE / WHERE，且 ncIx 可升级为 CLUSTERED
+    setPrimaryKey(m, t, [id], 'pk_orders', { mssql: { clustered: false } });
+    expect(() =>
+      addIndex(m, t, [{ column: email }], {
+        include: [code],
+        ext: { mssql: { clustered: true } },
+      }),
+    ).toThrow(/INCLUDE/);
+    expect(() =>
+      addIndex(m, t, [{ column: email }], {
+        where: '[code] IS NOT NULL',
+        ext: { mssql: { clustered: true } },
+      }),
+    ).toThrow(/WHERE/);
     updateIndex(m, ncIx, { elements: [{ column: code }], ext: { mssql: { clustered: true } } });
     expect((m.objects[ncIx] as Index).ext?.mssql?.clustered).toBe(true);
 
-    // 唯一约束设为 CLUSTERED 也会拦截
-    const uq = addUnique(m, t, [email], false, 'uq_email');
+    // 唯一约束设为 CLUSTERED 也会拦截其他 CLUSTERED 索引
+    updateIndex(m, ncIx, { elements: [{ column: code }], ext: null });
+    const uq = addUnique(m, t, [email], false, 'uq_email', { mssql: { clustered: true } });
     expect(m.objects[uq]).toBeDefined();
+    expect(() =>
+      updateIndex(m, ncIx, { elements: [{ column: code }], ext: { mssql: { clustered: true } } }),
+    ).toThrow(/CLUSTERED/);
     expect(validate(m)).toEqual([]);
+  });
+
+  test('B2 (MSSQL): defineTable 宏带默认 PK + clustered: true 索引成功', () => {
+    const m = emptyModel('mssql');
+    const dbo = createSchema(m, 'dbo');
+    const res = runMacro(m, 'defineTable', {
+      schema: dbo,
+      name: 'audit_logs',
+      columns: [
+        { name: 'id', type: 'bigint', notNull: true },
+        { name: 'created_at', type: 'datetime2', notNull: true },
+      ],
+      primaryKey: { columns: ['id'] },
+      indexes: [{ elements: [{ column: 'created_at' }], ext: { mssql: { clustered: true } } }],
+    });
+    expect(res.ops.length).toBeGreaterThan(0);
+    expect(validate(m)).toEqual([]);
+  });
+
+  test('B5 (MSSQL): 被外键引用的唯一索引禁止重排键列；兜底唯一约束须严格同序', () => {
+    const { m, s, t, email, code } = setupTable('mssql');
+    const uqIx = addIndex(m, t, [{ column: email }, { column: code }], { unique: true }, 'ix_ms_fk_uq');
+    const child = createTable(m, s, 'items');
+    const cEmail = addColumn(m, child, { name: 'order_email', type: 'nvarchar(255)', notNull: true });
+    const cCode = addColumn(m, child, { name: 'order_code', type: 'nvarchar(64)' });
+    addForeignKey(m, child, [cEmail, cCode], t, [email, code]);
+
+    expect(() =>
+      updateIndex(m, uqIx, { elements: [{ column: code }, { column: email }], unique: true }),
+    ).toThrow(/外键/);
+
+    // 反序 UNIQUE(code, email) 不能作为兜底
+    addUnique(m, t, [code, email], false, 'uq_ms_wrong');
+    expect(() =>
+      updateIndex(m, uqIx, { elements: [{ column: code }, { column: email }], unique: true }),
+    ).toThrow(/外键/);
+
+    // 同序 UNIQUE(email, code) 兜底后允许重排
+    addUnique(m, t, [email, code], false, 'uq_ms_exact');
+    updateIndex(m, uqIx, { elements: [{ column: code }, { column: email }], unique: true });
+    expect((m.objects[uqIx] as Index).elements.map((e) => e.column)).toEqual([code, email]);
   });
 });
 

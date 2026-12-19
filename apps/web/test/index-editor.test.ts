@@ -1,6 +1,7 @@
 import type { Me, ProjectInfo, VersionInfo } from '@dowel/api';
 import {
   addColumn,
+  addForeignKey,
   addIndex,
   addPrimaryKey,
   buildModelIndex,
@@ -9,6 +10,7 @@ import {
   type Dialect,
   emptyModel,
   getDialect,
+  hasOtherMssqlClustered,
   type Index,
   type Model,
   setPrimaryKey,
@@ -25,9 +27,12 @@ import i18n from '../src/i18n.ts';
 import {
   addExprElementToDraft,
   availableIncludeColumns,
+  buildAddIndexArgs,
   draftFromIndex,
   emptyIndexDraft,
   formatIndexSummary,
+  type IndexValidationCode,
+  localizeIndexValidationError,
   moveElementInDraft,
   parseFillFactorInput,
   parsePositiveIntInput,
@@ -152,15 +157,24 @@ describe('index-editor 纯逻辑', () => {
     expect(pgMethodOptions('btree')).toEqual(['btree', 'hash', 'gin', 'gist', 'brin', 'spgist']);
     expect(pgMethodOptions('hnsw')).toEqual(['btree', 'hash', 'gin', 'gist', 'brin', 'spgist', 'hnsw']);
 
+    // MSSQL：把已在 INCLUDE 的列勾选进键列时自动从 INCLUDE 剔除，且候选列表排除键列
+    const ms = makeModel('mssql');
+    const msCols = buildModelIndex(ms.m).columnsOf('t_orders');
+    let dMs = emptyIndexDraft('mssql');
+    dMs = toggleIncludeColumn(dMs, ms.email);
+    dMs = toggleColumnInDraft(dMs, ms.email, true, undefined, 'mssql');
+    expect(dMs.include).toEqual([]);
+    expect(availableIncludeColumns(msCols, dMs, 'mssql').map((c) => c.id)).toEqual(['c_id', 'c_code']);
+
+    // PG (B3)：允许键列与 INCLUDE 重叠，候选列表保留全部列且不静默清空
     const { m, email } = makeModel('pg');
     const cols = buildModelIndex(m).columnsOf('t_orders');
     let d = emptyIndexDraft('pg');
     d = toggleIncludeColumn(d, email);
-    // 把已在 INCLUDE 的列勾选进键列时，自动从 INCLUDE 剔除
-    d = toggleColumnInDraft(d, email, true);
-    expect(d.include).toEqual([]);
+    d = toggleColumnInDraft(d, email, true, undefined, 'pg');
+    expect(d.include).toEqual([email]);
     expect(d.elements).toHaveLength(1);
-    expect(availableIncludeColumns(cols, d).map((c) => c.id)).toEqual(['c_id', 'c_code']);
+    expect(availableIncludeColumns(cols, d, 'pg').map((c) => c.id)).toEqual(['c_id', 'c_email', 'c_code']);
 
     d = addExprElementToDraft(d);
     d = updateElementInDraft(d, 1, { expr: 'lower(code)', desc: true });
@@ -171,7 +185,7 @@ describe('index-editor 纯逻辑', () => {
     d = removeElementFromDraft(d, 0);
     expect(d.elements).toHaveLength(1);
     expect(d.elements[0]!.column).toBe(email);
-    expect(toggleColumnInDraft(d, email, false).elements).toEqual([]);
+    expect(toggleColumnInDraft(d, email, false, undefined, 'pg').elements).toEqual([]);
   });
 
   test('PG draftFromIndex、validateAndBuildIndexPayload 与 formatIndexSummary', () => {
@@ -293,12 +307,135 @@ describe('index-editor 纯逻辑', () => {
       'CLUSTERED (code) · FILLFACTOR = 80',
     );
     const conflictDraft = {
-      ...toggleColumnInDraft(emptyIndexDraft('mssql'), ms.email, true),
+      ...toggleColumnInDraft(emptyIndexDraft('mssql'), ms.email, true, undefined, 'mssql'),
       mssqlClustered: true,
     };
     expect(
       validateAndBuildIndexPayload(ms.m, ms.t, conflictDraft, { mode: 'add', hasOtherClustered: true }),
     ).toMatchObject({ ok: false, code: 'clustered_conflict' });
+  });
+
+  test('B2 / B3 / Polish #1-#3：默认 PK 允许 clustered、PG INCLUDE/NND 无损往返、单步显式名创建与英文零中文错误', async () => {
+    // B2：MSSQL 默认 PK（无显式 clustered: true）不构成 clustered 冲突
+    const ms = makeModel('mssql');
+    expect(hasOtherMssqlClustered(ms.m, ms.t.id, '')).toBe(false);
+    const msDraft = {
+      ...toggleColumnInDraft(emptyIndexDraft('mssql'), ms.email, true, undefined, 'mssql'),
+      mssqlClustered: true,
+    };
+    expect(validateAndBuildIndexPayload(ms.m, ms.t, msDraft, { mode: 'add' }).ok).toBe(true);
+    setPrimaryKey(ms.m, ms.t.id, [ms.id], 'pk_orders', { mssql: { clustered: true } });
+    expect(hasOtherMssqlClustered(ms.m, ms.t.id, '')).toBe(true);
+    expect(validateAndBuildIndexPayload(ms.m, ms.t, msDraft, { mode: 'add' })).toMatchObject({
+      ok: false,
+      code: 'clustered_conflict',
+    });
+
+    // B3 + Polish #1：PG (a) INCLUDE (a)、(a) INCLUDE (b, b) 与非唯一 NULLS NOT DISTINCT 往返无损
+    const pg = makeModel('pg');
+    const overlapId = addIndex(pg.m, pg.t.id, [{ column: pg.email }], { include: [pg.email] }, 'ix_ov');
+    const dupId = addIndex(
+      pg.m,
+      pg.t.id,
+      [{ column: pg.email }],
+      { include: [pg.code, pg.code], unique: false, nullsNotDistinct: true },
+      'ix_dup_nnd',
+    );
+    const ovBuilt = validateAndBuildIndexPayload(
+      pg.m,
+      pg.t,
+      draftFromIndex('pg', pg.m.objects[overlapId] as Index),
+      { mode: 'edit', editingId: overlapId },
+    );
+    expect(ovBuilt.ok).toBe(true);
+    if (ovBuilt.ok) expect(ovBuilt.spec.include).toEqual([pg.email]);
+
+    const dupBuilt = validateAndBuildIndexPayload(
+      pg.m,
+      pg.t,
+      draftFromIndex('pg', pg.m.objects[dupId] as Index),
+      { mode: 'edit', editingId: dupId },
+    );
+    expect(dupBuilt.ok).toBe(true);
+    if (dupBuilt.ok) {
+      expect(dupBuilt.spec.include).toEqual([pg.code, pg.code]);
+      expect(dupBuilt.spec.unique).toBe(false);
+      expect(dupBuilt.spec.nullsNotDistinct).toBe(true);
+    }
+
+    // Polish #2：创建带显式名的索引仅产生 1 条 SyncClient 待确认 op（单步撤销/提交）
+    const ws = new Workspace('proj-named-idx');
+    ws.client.receive({ t: 'snapshot', model: pg.m, versions: {}, seq: 1, lastProcessed: 0 });
+    const namedDraft = {
+      ...toggleColumnInDraft(emptyIndexDraft('pg'), pg.code, true, undefined, 'pg'),
+      name: 'ix_single_undo_step',
+    };
+    const namedBuilt = validateAndBuildIndexPayload(ws.client.view, pg.t, namedDraft, { mode: 'add' });
+    expect(namedBuilt.ok).toBe(true);
+    if (namedBuilt.ok) {
+      expect(ws.act('addIndex', buildAddIndexArgs('ix_once', pg.t.id, namedBuilt))).toBe(true);
+      expect(ws.client.pending).toHaveLength(1);
+      expect(ws.client.pending[0]!.name).toBe('addIndex');
+      const created = ws.client.view.objects['ix_once'] as Index;
+      expect(created.name).toBe('ix_single_undo_step');
+      expect(created.nameMode).toBe('explicit');
+    }
+
+    // B1 + Polish #3：SQLite FK 保护在前置校验阶段拦截并返回本地化文案，英文界面绝不漏出中文
+    const sq = makeModel('sqlite');
+    const sqUq = addIndex(
+      sq.m,
+      sq.t.id,
+      [{ column: sq.email }, { column: sq.code }],
+      { unique: true },
+      'ix_sq_fk',
+    );
+    const child = createTable(
+      sq.m,
+      Object.values(sq.m.objects).find((o) => o.kind === 'schema')!.id,
+      'items',
+    );
+    const cE = addColumn(sq.m, child, { name: 'e', type: 'TEXT' });
+    const cC = addColumn(sq.m, child, { name: 'c', type: 'TEXT' });
+    addForeignKey(sq.m, child, [cE, cC], sq.t.id, [sq.email, sq.code]);
+    const badSqDraft = updateElementInDraft(draftFromIndex('sqlite', sq.m.objects[sqUq] as Index), 1, {
+      collation: 'NOCASE',
+    });
+    const sqRes = validateAndBuildIndexPayload(sq.m, sq.t, badSqDraft, { mode: 'edit', editingId: sqUq });
+    expect(sqRes).toMatchObject({ ok: false, code: 'fk_referenced' });
+
+    const allCodes: IndexValidationCode[] = [
+      'empty_elements',
+      'invalid_name',
+      'duplicate_name',
+      'invalid_method',
+      'empty_expr',
+      'empty_column',
+      'invalid_opclass',
+      'invalid_collation',
+      'invalid_prefix_length',
+      'expr_unsupported',
+      'clustered_conflict',
+      'invalid_fillfactor',
+      'fk_referenced',
+    ];
+    await i18n.changeLanguage('en');
+    for (const code of allCodes) {
+      const msg = localizeIndexValidationError(
+        { ok: false, code, detail: 'fk_test', message: '中文核心错误' },
+        (k, opts) => (opts ? i18n.t(k, opts) : i18n.t(k)),
+      );
+      expect(msg.length, `en:${code}`).toBeGreaterThan(0);
+      expect(/[\u4e00-\u9fff]/.test(msg), `en:${code} leaked Chinese: ${msg}`).toBe(false);
+    }
+    await i18n.changeLanguage('zh');
+    for (const code of allCodes) {
+      const msg = localizeIndexValidationError(
+        { ok: false, code, detail: 'fk_test', message: '中文核心错误' },
+        (k, opts) => (opts ? i18n.t(k, opts) : i18n.t(k)),
+      );
+      expect(msg.length, `zh:${code}`).toBeGreaterThan(0);
+    }
   });
 });
 

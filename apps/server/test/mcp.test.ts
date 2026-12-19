@@ -3791,7 +3791,7 @@ describe.each([
       const refs = step1.structuredContent!.refs as Record<string, string>;
       const seq1 = step1.structuredContent!.seq as number;
 
-      // 3. 原地 updateIndex：改为表达式索引、取消 unique（自动清 nullsNotDistinct）并刷新推导名，同时保留 comment
+      // 3. 原地 updateIndex：改为表达式索引、取消 unique（PG 保留显式传入的 nullsNotDistinct）并刷新推导名，同时保留 comment
       const step2 = await f.callTool(tokAlice.token, 'apply_changes', {
         project: f.p1Id,
         baseSeq: seq1,
@@ -3834,7 +3834,7 @@ describe.each([
         id: refs.ix,
         name: 'accounts_lower_idx',
         unique: false,
-        nullsNotDistinct: false,
+        nullsNotDistinct: true,
         where: null,
         include: [],
         comment: 'unique email lookup',

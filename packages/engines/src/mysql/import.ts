@@ -186,7 +186,11 @@ export const importMysqlSnapshot = (snap: MysqlSnapshot): Model => {
 
       const mysqlIdxExt: NonNullable<IndexExt['mysql']> = {};
       if (ix.indexType !== 'BTREE') mysqlIdxExt.indexType = ix.indexType;
-      if (ix.elements.some((e) => e.length !== null)) {
+      if (
+        ix.indexType !== 'SPATIAL' &&
+        ix.indexType !== 'FULLTEXT' &&
+        ix.elements.some((e) => e.length !== null)
+      ) {
         mysqlIdxExt.lengths = ix.elements.map((e) => e.length);
       }
       const idxExt: IndexExt | undefined =

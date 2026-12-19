@@ -4,7 +4,9 @@ import {
   type Column,
   type Dialect,
   dialectIndexCapabilities,
+  findBlockingForeignKeyForIndexUpdate,
   getDialect,
+  hasOtherMssqlClustered,
   type Index,
   type IndexElement,
   type IndexExt,
@@ -136,6 +138,7 @@ export const toggleColumnInDraft = (
   colId: string,
   checked: boolean,
   keyGen: () => string = nextElementKey,
+  dialect?: Dialect,
 ): IndexFormDraft => {
   if (checked) {
     if (draft.elements.some((e) => e.kind === 'column' && e.column === colId)) return draft;
@@ -155,7 +158,7 @@ export const toggleColumnInDraft = (
           prefixLength: '',
         },
       ],
-      include: draft.include.filter((id) => id !== colId),
+      include: dialect === 'mssql' ? draft.include.filter((id) => id !== colId) : draft.include,
     };
   }
   return {
@@ -217,7 +220,12 @@ export const toggleIncludeColumn = (draft: IndexFormDraft, colId: string): Index
   return { ...draft, include: [...draft.include, colId] };
 };
 
-export const availableIncludeColumns = (cols: readonly Column[], draft: IndexFormDraft): Column[] => {
+export const availableIncludeColumns = (
+  cols: readonly Column[],
+  draft: IndexFormDraft,
+  dialect?: Dialect,
+): Column[] => {
+  if (dialect === 'pg') return [...cols];
   const keyCols = new Set(draft.elements.filter((e) => e.kind === 'column').map((e) => e.column));
   return cols.filter((c) => !keyCols.has(c.id));
 };
@@ -256,9 +264,86 @@ export const isIndexNameTakenOnTable = (
   ].some((o) => o.id !== excludeId && o.name.toLowerCase() === low);
 };
 
+export type IndexValidationCode =
+  | 'empty_elements'
+  | 'invalid_name'
+  | 'duplicate_name'
+  | 'invalid_method'
+  | 'empty_expr'
+  | 'empty_column'
+  | 'invalid_opclass'
+  | 'invalid_collation'
+  | 'invalid_prefix_length'
+  | 'expr_unsupported'
+  | 'clustered_conflict'
+  | 'invalid_fillfactor'
+  | 'fk_referenced';
+
+export type IndexValidationError = {
+  ok: false;
+  code: IndexValidationCode;
+  message: string;
+  detail?: string;
+  elementIndex?: number;
+  field?: string;
+};
+
 export type IndexValidationResult =
   | { ok: true; spec: IndexSpec; explicitName: string | null }
-  | { ok: false; code: string; message: string; elementIndex?: number; field?: string };
+  | IndexValidationError;
+
+/** 把校验错误码映射为当前界面语言的本地化文案（杜绝英文界面漏出中文核心错误） */
+export const localizeIndexValidationError = (
+  err: IndexValidationError,
+  t: (key: string, opts?: Record<string, unknown>) => string,
+): string => {
+  switch (err.code) {
+    case 'empty_elements':
+      return t('insp.indexErrEmpty');
+    case 'invalid_name':
+      return t('insp.indexErrNameInvalid');
+    case 'duplicate_name':
+      return t('insp.indexErrNameDuplicate', { name: err.detail ?? '' });
+    case 'invalid_method':
+      return t('insp.indexErrMethodInvalid');
+    case 'empty_expr':
+      return t('insp.indexErrExprEmpty');
+    case 'empty_column':
+      return t('insp.indexErrColumnEmpty');
+    case 'invalid_opclass':
+      return t('insp.indexErrOpclassInvalid');
+    case 'invalid_collation':
+      return t('insp.indexErrCollationInvalid');
+    case 'invalid_prefix_length':
+      return t('insp.indexErrPrefixLength');
+    case 'expr_unsupported':
+      return t('insp.indexErrExprUnsupported');
+    case 'clustered_conflict':
+      return t('insp.mssqlClusteredConflict');
+    case 'invalid_fillfactor':
+      return t('insp.mssqlFillFactorErr');
+    case 'fk_referenced':
+      return t('insp.indexErrFkReferenced', { name: err.detail ?? '' });
+  }
+};
+
+/** 构造单步原子 addIndex mutator 参数（显式名随 addIndex 一步提交，仅产生 1 条撤销/历史记录） */
+export const buildAddIndexArgs = (
+  id: string,
+  tableId: string,
+  payload: Extract<IndexValidationResult, { ok: true }>,
+) => ({
+  id,
+  table: tableId,
+  ...(payload.explicitName ? { name: payload.explicitName } : {}),
+  elements: payload.spec.elements,
+  unique: payload.spec.unique,
+  method: payload.spec.method,
+  ...(payload.spec.include?.length ? { include: payload.spec.include } : {}),
+  ...(payload.spec.where ? { where: payload.spec.where } : {}),
+  ...(payload.spec.nullsNotDistinct ? { nullsNotDistinct: true } : {}),
+  ...(payload.spec.ext ? { ext: payload.spec.ext } : {}),
+});
 
 export const validateAndBuildIndexPayload = (
   model: Model,
@@ -267,7 +352,7 @@ export const validateAndBuildIndexPayload = (
   opts: {
     mode: 'add' | 'edit';
     editingId?: string;
-    hasOtherClustered: boolean;
+    hasOtherClustered?: boolean;
   },
 ): IndexValidationResult => {
   const dialect = model.dialect;
@@ -288,6 +373,7 @@ export const validateAndBuildIndexPayload = (
           ok: false,
           code: 'duplicate_name',
           field: 'name',
+          detail: trimmedName,
           message: `名字 ${trimmedName} 已被占用`,
         };
       }
@@ -311,7 +397,7 @@ export const validateAndBuildIndexPayload = (
     method = methodRes.value;
     const ordered = pgMethodSupportsOrder(method);
     if (!pgMethodSupportsUnique(method)) unique = false;
-    nullsNotDistinct = unique && draft.nullsNotDistinct;
+    nullsNotDistinct = pgMethodSupportsUnique(method) ? draft.nullsNotDistinct : false;
 
     for (let i = 0; i < draft.elements.length; i++) {
       const el = draft.elements[i]!;
@@ -366,8 +452,7 @@ export const validateAndBuildIndexPayload = (
     }
 
     if (pgMethodSupportsInclude(method)) {
-      const keyColSet = new Set(elements.flatMap((e) => (e.column ? [e.column] : [])));
-      include = draft.include.filter((cid) => !keyColSet.has(cid));
+      include = [...draft.include];
     }
     where = draft.where.trim() || null;
   } else if (dialect === 'mysql') {
@@ -491,7 +576,9 @@ export const validateAndBuildIndexPayload = (
         desc: el.desc,
       });
     }
-    if (draft.mssqlClustered && opts.hasOtherClustered) {
+    const hasClusteredConflict =
+      opts.hasOtherClustered ?? hasOtherMssqlClustered(model, table.id, opts.editingId ?? '');
+    if (draft.mssqlClustered && hasClusteredConflict) {
       return {
         ok: false,
         code: 'clustered_conflict',
@@ -510,13 +597,41 @@ export const validateAndBuildIndexPayload = (
     }
     if (!draft.mssqlClustered) {
       const keyColSet = new Set(elements.flatMap((e) => (e.column ? [e.column] : [])));
-      include = draft.include.filter((cid) => !keyColSet.has(cid));
+      include = [...new Set(draft.include.filter((cid) => !keyColSet.has(cid)))];
       where = draft.where.trim() || null;
     }
     const mssqlExt: NonNullable<IndexExt['mssql']> = {};
     if (draft.mssqlClustered) mssqlExt.clustered = true;
     if (parsedFf !== null) mssqlExt.fillFactor = parsedFf;
     ext = Object.keys(mssqlExt).length > 0 ? { mssql: mssqlExt } : null;
+  }
+
+  if (opts.mode === 'edit' && opts.editingId) {
+    const existing = model.objects[opts.editingId];
+    if (existing?.kind === 'index') {
+      const fullElements: IndexElement[] = elements.map((e) => ({
+        column: e.column ?? null,
+        expr: e.expr ?? null,
+        desc: Boolean(e.desc),
+        nullsFirst: e.nullsFirst ?? null,
+        opclass: e.opclass ?? null,
+        collation: e.collation ?? null,
+      }));
+      const blockingFk = findBlockingForeignKeyForIndexUpdate(model, existing, {
+        unique,
+        where,
+        elements: fullElements,
+        ext: ext ?? undefined,
+      });
+      if (blockingFk) {
+        return {
+          ok: false,
+          code: 'fk_referenced',
+          detail: blockingFk.name,
+          message: `该唯一索引正被外键 ${blockingFk.name} 引用，请先修改或删除对应外键`,
+        };
+      }
+    }
   }
 
   return {
