@@ -2834,11 +2834,17 @@ const planWithIndexes = (
       emit('setSchema', o.id, `ALTER EXTENSION ${ident(c.name)} SET SCHEMA ${targetSch}`);
       c.parent = o.parent;
     }
+    const curVer = c.version ?? null;
     const targetVer = o.version ?? null;
-    if (targetVer !== null && targetVer !== (c.version ?? null)) {
+    if (curVer !== null && targetVer !== null && targetVer !== curVer) {
+      throw new PlanError(
+        `PostgreSQL 扩展 ${c.name} 不支持直接从锁定版本 ${curVer} 变更为 ${targetVer}（PG 扩展通常无降级路径，回滚验证无法通过）；请先取消版本锁定（将 version 设为 null），再锁定新版本 ${targetVer}`,
+      );
+    }
+    if (targetVer !== null && targetVer !== curVer) {
       emit('alterExtension', o.id, `ALTER EXTENSION ${ident(c.name)} UPDATE TO ${literal(targetVer)}`);
       c.version = targetVer;
-    } else if (targetVer === null && (c.version ?? null) !== null) {
+    } else if (targetVer === null && curVer !== null) {
       // 取消版本锁定不发射 SQL，仅同步内存状态
       c.version = null;
     }

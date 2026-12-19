@@ -98,9 +98,12 @@ const alignImportedLiveModel = (live: Model, target: Model, snapshot?: TargetSna
         }
       } else {
         const installed = snapExts?.[lObj.name]?.extVersion ?? null;
-        if (installed !== null && (lObj.version ?? null) !== installed) {
+        // 实装版本与目标锁定版本一致时对齐为相同值（零漂移）；不一致时保持 null，
+        // 让 plan(live, target) 发射 ALTER EXTENSION ... UPDATE TO 而不触发锁定版本互转的规划期拦截。
+        const alignedVer = installed !== null && installed === tObj.version ? installed : null;
+        if ((lObj.version ?? null) !== alignedVer) {
           objects ??= { ...live.objects };
-          objects[tObj.id] = { ...lObj, version: installed };
+          objects[tObj.id] = { ...lObj, version: alignedVer };
         }
       }
       continue;

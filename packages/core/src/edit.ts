@@ -1855,8 +1855,12 @@ const dropColumnCascade = (m: Model, id: string, visited: Set<string>) => {
   for (const o of all(m, 'foreignKey')) {
     if (o.columns.includes(id) || o.refColumns.includes(id)) delete m.objects[o.id];
   }
+  const droppedOwnedSeqIds: string[] = [];
   for (const s of all(m, 'sequence')) {
-    if (s.ownedBy === id) delete m.objects[s.id];
+    if (s.ownedBy === id) {
+      droppedOwnedSeqIds.push(s.id);
+      delete m.objects[s.id];
+    }
   }
   for (const tid of affected) {
     for (const o of allChildrenOf(m, tid)) {
@@ -1881,7 +1885,7 @@ const dropColumnCascade = (m: Model, id: string, visited: Set<string>) => {
       }
     }
   }
-  dropDependentOpaques(m, new Set([id]));
+  dropDependentOpaques(m, new Set([id, ...droppedOwnedSeqIds]));
   delete m.objects[id];
 };
 

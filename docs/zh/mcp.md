@@ -245,8 +245,8 @@ SQLite 的列类型按写入的声明保留（只做大写与空白压缩），`
 **常用 Schema 级底层操作**：可通过 `list_mutators` 查看完整参数 Schema，包括：
 
 - **PostgreSQL 扩展**：`createExtension`（`id`、`schema`、`name`，可选 `version`；全库唯一、仅 PG）、`dropExtension`（`id`）与 `setComment`。
-- **PostgreSQL 枚举**：`createEnum`、`renameEnum`、`addEnumValue`（支持可选 `index` 插入位置）、`setEnumValues`（整表替换值列表以支持重排 / 删值，迁移规划期按需重建枚举类型，但被分区键或早期不透明对象依赖时拦截）与 `dropEnum`（被列引用时拒绝）。
-- **多 Schema 管理与跨 Schema 移动**（PostgreSQL / SQL Server）：`createSchema`、`renameSchema`（SQL Server 内置 `dbo` 不可改名）、`dropSchema`（禁止删除最后一个 schema、SQL Server 内置 `dbo` 或含被其他 schema 列引用枚举的 schema，并级联清理内部表 / 序列 / 枚举 / 扩展 / 不透明对象）以及 `moveToSchema`（`id`、`schema`；支持表、序列与 PG 枚举，校验目标 schema 命名冲突，PG 归属序列随所属表同步迁移且禁止单独移动，并同步改写限定引用）。
+- **PostgreSQL 枚举**：`createEnum`、`renameEnum`、`addEnumValue`（支持可选 `index` 插入位置）、`setEnumValues`（整表替换值列表以支持重排 / 删值，迁移规划期按需重建枚举类型，但被分区键或早期不透明对象依赖时拦截）与 `dropEnum`（被列或不透明对象依赖时拒绝）。
+- **多 Schema 管理与跨 Schema 移动**（PostgreSQL / SQL Server）：`createSchema`、`renameSchema`（SQL Server 内置 `dbo` 不可改名）、`dropSchema`（禁止删除最后一个 schema、SQL Server 内置 `dbo` 或含被其他 schema 列/不透明对象依赖枚举的 schema，并级联清理内部表 / 序列 / 枚举 / 扩展 / 不透明对象）以及 `moveToSchema`（`id`、`schema`；支持表、序列与 PG 枚举，校验目标 schema 命名冲突，PG 归属序列随所属表同步迁移且禁止单独移动，并同步改写限定引用）。
 
 另有只读资源：`dowel://projects`、`dowel://projects/{owner}/{project}/model`、`…/ddl`、`…/versions`、`…/environments` 和 `dowel://mutators`。
 

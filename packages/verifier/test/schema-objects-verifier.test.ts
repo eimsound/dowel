@@ -147,6 +147,61 @@ describe('Schema 级对象真实引擎闭环验证（Issue #226）', () => {
         expect(rPinned.downDiff).toEqual([]);
         expect(rPinned.readback?.up.total).toBe(0);
         expect(rPinned.readback?.down.total).toBe(0);
+
+        // 5) R2-2：真实跨版本升级（找一个有旧版→默认版升级路径的扩展，如 citext 1.6 → 1.8）
+        const upgradeRows = await db().query<{ source: string; target: string }>(
+          `SELECT source, target FROM pg_extension_update_paths($1)
+            WHERE target = $2 AND source <> target AND path IS NOT NULL
+            ORDER BY source DESC LIMIT 1`,
+          [first.name, first.default_version],
+        );
+        if (upgradeRows.length > 0) {
+          const oldVer = upgradeRows[0]!.source;
+          const newVer = upgradeRows[0]!.target;
+          const mOldPin = emptyModel('pg');
+          const sp = createSchema(mOldPin, 'public', 'sp_ver');
+          const extId = createExtension(mOldPin, sp, first.name, oldVer, 'ext_ver');
+
+          const mNewPin = clonePlain(mOldPin);
+          (mNewPin.objects[extId] as Extension).version = newVer;
+          // 直接锁定版本→锁定版本在规划期明确拦截（PG 扩展无降级路径）
+          expect(() => plan(mOldPin, mNewPin)).toThrow(PlanError);
+
+          // 按提示分两步：先取消锁定（oldVer → null），再锁定新版本（null → newVer），两步 verify 均双向零差异
+          const mUnpin = clonePlain(mOldPin);
+          (mUnpin.objects[extId] as Extension).version = null;
+          const rStep1 = await verify(db(), mOldPin, mUnpin);
+          expect(rStep1.up).toEqual([]);
+          expect(rStep1.upDiff).toEqual([]);
+          expect(rStep1.downDiff).toEqual([]);
+          expect(rStep1.readback?.up.total).toBe(0);
+          expect(rStep1.readback?.down.total).toBe(0);
+
+          const rStep2 = await verify(db(), mUnpin, mNewPin);
+          expect(rStep2.up.map((s) => s.sql)).toEqual([
+            `ALTER EXTENSION ${first.name} UPDATE TO '${newVer}'`,
+          ]);
+          expect(rStep2.down).toEqual([]);
+          expect(rStep2.upDiff).toEqual([]);
+          expect(rStep2.downDiff).toEqual([]);
+          expect(rStep2.readback?.up.total).toBe(0);
+          expect(rStep2.readback?.down.total).toBe(0);
+
+          // 在真实安装 oldVer 的库上验证 diffAgainst 产出 UPDATE TO，且依次执行两步后实装版本升至 newVer
+          await resetShadow(db());
+          await db().exec(
+            `CREATE SCHEMA public; CREATE EXTENSION ${first.name} WITH SCHEMA public VERSION '${oldVer}';`,
+          );
+          const liveOldSnap = await pgEng.readSnapshot(db());
+          const drift = diffAgainst(liveOldSnap.payload as Snapshot, mNewPin);
+          expect(drift.total).toBe(1);
+          expect(drift.items[0]!.sql).toBe(`ALTER EXTENSION ${first.name} UPDATE TO '${newVer}'`);
+          for (const st of [...rStep1.up, ...rStep2.up]) {
+            await db().exec(st.sql);
+          }
+          const upgradedSnap = (await pgEng.readSnapshot(db())).payload as Snapshot;
+          expect(upgradedSnap.extensions[first.name]?.extVersion).toBe(newVer);
+        }
       }, 120_000);
 
       test('PG Enum：setEnumValues（重排、删未使用值、替换值）含依赖列/CHECK/DEFAULT/VIEW 双向零差异，且分区键/早期不透明对象仍抛 PlanError', async () => {

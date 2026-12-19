@@ -306,12 +306,14 @@ const appModel = (extras: string[] = []): Model => {
 };
 
 /** 一个只有 public schema 和一张 orders 表的模型；extra 在表上再加一列 */
-const modelWith = (opts: { extras?: string[]; tableSchema?: 'public' | 's2' } = {}): Model => {
+const modelWith = (opts: { extras?: string[]; partitioned?: boolean } = {}): Model => {
   const m = emptyModel();
   const pub = createSchema(m, 'public', 'schema-public');
-  const home = opts.tableSchema === 's2' ? createSchema(m, 's2', 'schema-s2') : pub;
-  const t = createTable(m, home, 'orders', 'table-orders');
+  const t = createTable(m, pub, 'orders', 'table-orders');
   addColumn(m, t, { name: 'id', type: 'bigint', id: 'col-id' });
+  if (opts.partitioned) {
+    (m.objects[t] as { partitionBy: string | null }).partitionBy = 'RANGE (id)';
+  }
   for (const x of opts.extras ?? []) addColumn(m, t, { name: x, type: 'text', id: `col-${x}` });
   return m;
 };
@@ -406,16 +408,16 @@ describe.each([
     await put('p2-0', 'p2', 0, BASELINE_VERSION_NAME, '2026-02-01T00:00:00.000Z', modelWith());
     await put('p2-1', 'p2', 3, '加备注', '2026-02-02T00:00:00.000Z', modelWith({ extras: ['note'] }));
     await put('p2-2', 'p2', 5, '加备忘', '2026-02-02T00:00:00.000Z', modelWith({ extras: ['note', 'memo'] }));
-    // p3：规划器不支持的变化（表移到其他 schema）：脚本留空，错误写进验证报告
+    // p3：规划器不支持的变化（普通表直接转分区表）：脚本留空，错误写进验证报告
     await put('p3-a', 'p3', 1, '建表', '2026-02-01T00:00:00.000Z', modelWith());
-    await put('p3-b', 'p3', 2, '换 schema', '2026-02-02T00:00:00.000Z', modelWith({ tableSchema: 's2' }));
+    await put('p3-b', 'p3', 2, '转分区表', '2026-02-02T00:00:00.000Z', modelWith({ partitioned: true }));
     await put(
       'p3-c',
       'p3',
       3,
       '再改',
       '2026-02-03T00:00:00.000Z',
-      modelWith({ tableSchema: 's2', extras: ['x'] }),
+      modelWith({ partitioned: true, extras: ['x'] }),
     );
     // p4：没有任何版本
     await put('p5-0', 'p5', 0, BASELINE_VERSION_NAME, '2026-02-01T00:00:00.000Z', appModel());
@@ -513,10 +515,10 @@ describe.each([
         // 规划器报错的版本：脚本留空，原因写进验证报告（界面显示未验证，执行器也不会放行）
         expect(byId.get('p3-b')!.up_steps).toEqual([]);
         expect(byId.get('p3-b')!.verify_report).toMatchObject({ ok: false });
-        expect(byId.get('p3-b')!.verify_report!.error.message).toContain('移到其他 schema');
+        expect(byId.get('p3-b')!.verify_report!.error.message).toContain('普通表与分区表互转');
         // 只影响出错的那一个版本：后面的版本照常生成
         expect(byId.get('p3-c')!.verify_report).toBeNull();
-        expect(sql(byId.get('p3-c')!.up_steps)).toEqual(['ALTER TABLE s2.orders ADD COLUMN x text']);
+        expect(sql(byId.get('p3-c')!.up_steps)).toEqual(['ALTER TABLE public.orders ADD COLUMN x text']);
         expect(byId.get('p3-a')!.verify_report).toBeNull();
 
         // (project_id, number) 唯一

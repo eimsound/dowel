@@ -14,6 +14,7 @@ import {
   createSchema,
   createSequence,
   createTable,
+  dropColumn,
   dropEnum,
   dropExtension,
   dropSchema,
@@ -85,7 +86,7 @@ describe('PostgreSQL Extensions (createExtension / dropExtension)', () => {
     // 不存在的 schema 拒绝
     expect(() => createExtension(pg, 'missing', 'hstore')).toThrow(EditError);
 
-    // 修改扩展 version / parent / comment 支持原地规划；重命名扩展在规划期抛 PlanError
+    // 修改扩展 version / parent / comment 支持原地规划；不同锁定版本互转与重命名在规划期抛 PlanError
     const pgPin = clonePlain(pg);
     const extPin = Object.values(pgPin.objects).find((o) => o.kind === 'extension') as Extension;
     extPin.version = '1.6';
@@ -93,20 +94,49 @@ describe('PostgreSQL Extensions (createExtension / dropExtension)', () => {
     // 取消版本锁定（'1.6' → null）不发射 SQL
     expect(plan(pgPin, pg)).toEqual([]);
 
-    // 修改扩展 schema（支持新建目标 schema 后 SET SCHEMA）与注释
-    const pgMove = clonePlain(pgPin);
+    // 锁定版本直接改为另一个锁定版本（'1.6' → '1.7'）抛 PlanError，引导先取消锁定再锁定新版本
+    const pgOtherVer = clonePlain(pgPin);
+    (Object.values(pgOtherVer.objects).find((o) => o.kind === 'extension') as Extension).version = '1.7';
+    expect(() => plan(pgPin, pgOtherVer)).toThrow(PlanError);
+    expect(() => plan(pgPin, pgOtherVer)).toThrow(/取消版本锁定/);
+
+    // 从未锁定版本迁移 schema + 锁定新版本 + 修改注释
+    const pgMove = clonePlain(pg);
     const s3 = createSchema(pgMove, 'ext_new', 's3');
     const extMove = Object.values(pgMove.objects).find((o) => o.kind === 'extension') as Extension;
     extMove.parent = s3;
     extMove.version = '1.7';
     extMove.comment = 'moved ext';
-    const moveSql = plan(pgPin, pgMove).map((s) => s.sql);
+    const moveSql = plan(pg, pgMove).map((s) => s.sql);
     expect(moveSql).toEqual([
       'CREATE SCHEMA ext_new',
       'ALTER EXTENSION pg_trgm SET SCHEMA ext_new',
       `ALTER EXTENSION pg_trgm UPDATE TO '1.7'`,
       `COMMENT ON EXTENSION pg_trgm IS 'moved ext'`,
     ]);
+
+    // 删列（serial）时同步级联清理依赖其归属序列的视图，保持 validate(m) === []
+    const pgSer = emptyModel('pg');
+    const serSch = createSchema(pgSer, 'public', 'ser_s');
+    const serTbl = createTable(pgSer, serSch, 'items', 'ser_t');
+    const serId = addColumn(pgSer, serTbl, { id: 'ser_id', name: 'id', type: 'serial' });
+    addColumn(pgSer, serTbl, { id: 'ser_v', name: 'val', type: 'integer' });
+    const ownedSeq = Object.values(pgSer.objects).find((o) => o.kind === 'sequence' && o.ownedBy === serId)!;
+    pgSer.objects['op_seq_view'] = {
+      id: 'op_seq_view',
+      kind: 'opaque',
+      parent: serSch,
+      objType: 'view',
+      name: 'v_seq',
+      ddl: [`CREATE VIEW public.v_seq AS SELECT nextval('public.${ownedSeq.name}'::regclass)`],
+      drop: 'DROP VIEW public.v_seq',
+      deps: [ownedSeq.id],
+      order: 0,
+      comment: null,
+    };
+    dropColumn(pgSer, serId);
+    expect(pgSer.objects['op_seq_view']).toBeUndefined();
+    expect(validate(pgSer)).toEqual([]);
 
     // PG 不支持重命名扩展
     const pgRename = clonePlain(pg);
