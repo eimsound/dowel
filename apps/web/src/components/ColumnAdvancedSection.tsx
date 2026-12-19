@@ -39,10 +39,19 @@ export const ColumnDefaultEditor = ({
   const supportsSeq = getDialect(model.dialect).capabilities.sequences;
   const disabled = readOnly || isColumnDefaultDisabled(model.dialect, c);
   const actualMode = columnDefaultMode(c);
-  const [modeOverride, setModeOverride] = useState<{ colId: string; mode: ColumnDefaultMode } | null>(null);
+  const defaultSig = c.default
+    ? 'nextval' in c.default
+      ? `seq:${c.default.nextval}`
+      : `expr:${c.default.expr}`
+    : 'none';
+  const [modeOverride, setModeOverride] = useState<{
+    colId: string;
+    defaultSig: string;
+    mode: ColumnDefaultMode;
+  } | null>(null);
   const mode: ColumnDefaultMode = !supportsSeq
     ? 'expr'
-    : modeOverride?.colId === c.id
+    : modeOverride?.colId === c.id && modeOverride.defaultSig === defaultSig
       ? modeOverride.mode
       : actualMode;
 
@@ -89,7 +98,7 @@ export const ColumnDefaultEditor = ({
               className="h-[22px] px-1.5 text-[11px]"
               aria-pressed={mode === 'expr'}
               disabled={disabled}
-              onClick={() => setModeOverride({ colId: c.id, mode: 'expr' })}
+              onClick={() => setModeOverride({ colId: c.id, defaultSig, mode: 'expr' })}
             >
               {t('insp.defaultExpr')}
             </button>
@@ -98,7 +107,7 @@ export const ColumnDefaultEditor = ({
               className="h-[22px] px-1.5 text-[11px]"
               aria-pressed={mode === 'sequence'}
               disabled={disabled}
-              onClick={() => setModeOverride({ colId: c.id, mode: 'sequence' })}
+              onClick={() => setModeOverride({ colId: c.id, defaultSig, mode: 'sequence' })}
             >
               {t('insp.defaultSeq')}
             </button>
@@ -331,7 +340,7 @@ export const PgIdentityOptionsEditor = ({
           basisIds={[c.id, tableId]}
           mono
           disabled={readOnly}
-          validate={(trimmed) => validatePgIdentitySequenceName(model, c, trimmed)}
+          validate={(trimmed) => validatePgIdentitySequenceName(model, c, trimmed, tr)}
           onCommit={(v, b) => {
             const trimmed = v.trim();
             if (!trimmed) {
@@ -478,6 +487,7 @@ export const PgNotNullNameEditor = ({
 }) => {
   const { t } = useTranslation();
   if (model.dialect !== 'pg' || !c.notNull) return null;
+  const tr: SequenceTranslator = (key, params) => (params ? t(key, params) : t(key));
   const supported = canEditPgNotNullName(targetPgMajor);
   const disabled = readOnly || !supported;
 
@@ -512,7 +522,7 @@ export const PgNotNullNameEditor = ({
         basisIds={[c.id, tableId]}
         mono
         disabled={disabled}
-        validate={(trimmed) => validatePgNotNullName(model, c, trimmed)}
+        validate={(trimmed) => validatePgNotNullName(model, c, trimmed, tr)}
         onCommit={(v, b) => {
           const trimmed = v.trim();
           if (!trimmed) {

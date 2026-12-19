@@ -52,13 +52,17 @@ const tr: SequenceTranslator = (key, params) => (params ? i18n.t(key, params) : 
 
 describe('列高级属性辅助逻辑（#169 / #225）', () => {
   test('四方言排序规则占位符、校验与显隐控制', () => {
-    expect(collationPlaceholder('pg')).toBe('"C"');
+    expect(collationPlaceholder('pg')).toBe('pg_catalog."C"');
     expect(collationPlaceholder('mysql')).toBe('utf8mb4_unicode_ci');
     expect(collationPlaceholder('mssql')).toBe('Latin1_General_CS_AS');
     expect(collationPlaceholder('sqlite')).toBe('NOCASE');
 
     expect(validateColumnCollation('pg', '"C"')).toBeNull();
+    expect(validateColumnCollation('pg', 'pg_catalog."C"')).toBeNull();
     expect(validateColumnCollation('pg', 'pg_catalog."default"')).toBeNull();
+    expect(validateColumnCollation('pg', 'C')).not.toBeNull();
+    expect(validateColumnCollation('pg', 'POSIX')).not.toBeNull();
+    expect(validateColumnCollation('pg', 'default')).not.toBeNull();
     expect(validateColumnCollation('pg', '"; DROP TABLE t; --')).not.toBeNull();
     expect(validateColumnCollation('mysql', 'utf8mb4_unicode_ci')).toBeNull();
     expect(validateColumnCollation('mysql', 'bad-coll')).not.toBeNull();
@@ -70,6 +74,7 @@ describe('列高级属性辅助逻辑（#169 / #225）', () => {
     const dbo = createSchema(ms, 'dbo');
     const t = createTable(ms, dbo, 'docs');
     const plain = addColumn(ms, t, { id: 'c1', name: 'a', type: 'nvarchar(50)' });
+    const numCol = addColumn(ms, t, { id: 'c3', name: 'n', type: 'int' });
     const comp = addColumn(ms, t, {
       id: 'c2',
       name: 'b',
@@ -80,6 +85,10 @@ describe('列高级属性辅助逻辑（#169 / #225）', () => {
       visible: true,
       disabled: false,
     });
+    expect(columnCollationState('mssql', ms.objects[numCol] as Column, false)).toEqual({
+      visible: false,
+      disabled: true,
+    });
     expect(columnCollationState('mssql', ms.objects[comp] as Column, false)).toEqual({
       visible: false,
       disabled: true,
@@ -87,6 +96,25 @@ describe('列高级属性辅助逻辑（#169 / #225）', () => {
     expect(columnCollationState('pg', ms.objects[plain] as Column, true)).toEqual({
       visible: true,
       disabled: true,
+    });
+
+    const pg = emptyModel('pg');
+    const pub = createSchema(pg, 'public');
+    const pt = createTable(pg, pub, 't');
+    const pgInt = addColumn(pg, pt, { id: 'p1', name: 'id', type: 'integer' });
+    const pgArr = addColumn(pg, pt, { id: 'p2', name: 'tags', type: 'text[]' });
+    const pgCitext = addColumn(pg, pt, { id: 'p3', name: 'email', type: 'citext' });
+    expect(columnCollationState('pg', pg.objects[pgInt] as Column, false)).toEqual({
+      visible: false,
+      disabled: true,
+    });
+    expect(columnCollationState('pg', pg.objects[pgArr] as Column, false)).toEqual({
+      visible: true,
+      disabled: false,
+    });
+    expect(columnCollationState('pg', pg.objects[pgCitext] as Column, false)).toEqual({
+      visible: true,
+      disabled: false,
     });
   });
 
@@ -120,7 +148,7 @@ describe('列高级属性辅助逻辑（#169 / #225）', () => {
     expect(availableDefaultSequences(sq)).toEqual([]);
   });
 
-  test('PG IDENTITY 序列参数校验、占位符与序列名冲突校验', () => {
+  test('PG IDENTITY 序列参数校验、占位符与序列名冲突校验（中英文 i18n）', async () => {
     const m = emptyModel('pg');
     const s = createSchema(m, 'public');
     createSequence(m, s, 'taken_seq');
@@ -139,14 +167,18 @@ describe('列高级属性辅助逻辑（#169 / #225）', () => {
     expect(validatePgIdentityOptionField(col.identity!.options, 'cache', '0', tr)).not.toBeNull();
     expect(validatePgIdentityOptionField(col.identity!.options, 'start', '100', tr)).toBeNull();
 
-    expect(validatePgIdentitySequenceName(m, col, 'taken_seq')).toContain('已被占用');
-    expect(validatePgIdentitySequenceName(m, col, 'items_id_seq')).toBeNull();
-    expect(validatePgIdentitySequenceName(m, col, 'custom_id_seq')).toBeNull();
-    expect(validatePgIdentitySequenceName(m, col, '')).toBeNull();
-    expect(validatePgIdentitySequenceName(m, col, 'x'.repeat(64))).toContain('63');
+    expect(validatePgIdentitySequenceName(m, col, 'taken_seq', tr)).toContain('已被占用');
+    expect(validatePgIdentitySequenceName(m, col, 'items_id_seq', tr)).toBeNull();
+    expect(validatePgIdentitySequenceName(m, col, 'custom_id_seq', tr)).toBeNull();
+    expect(validatePgIdentitySequenceName(m, col, '', tr)).toBeNull();
+    expect(validatePgIdentitySequenceName(m, col, 'x'.repeat(64), tr)).toContain('63');
+
+    await i18n.changeLanguage('en');
+    const enErr = validatePgIdentitySequenceName(m, col, 'taken_seq', tr);
+    expect(enErr).toBe('Name taken_seq is already taken');
   });
 
-  test('PG 18+ NOT NULL 约束名版本门禁与冲突校验', () => {
+  test('PG 18+ NOT NULL 约束名版本门禁与冲突校验（中英文 i18n）', async () => {
     expect(canEditPgNotNullName(17)).toBe(false);
     expect(canEditPgNotNullName(18)).toBe(true);
     expect(canEditPgNotNullName(19)).toBe(true);
@@ -160,10 +192,14 @@ describe('列高级属性辅助逻辑（#169 / #225）', () => {
     renameKey(m, ck, 'ck_pos');
     const col = m.objects[c] as Column;
 
-    expect(validatePgNotNullName(m, col, 'ck_pos')).toContain('已被占用');
-    expect(validatePgNotNullName(m, col, 'nn_items_id')).toBeNull();
-    expect(validatePgNotNullName(m, col, '')).toBeNull();
-    expect(validatePgNotNullName(m, col, 'x'.repeat(64))).toContain('63');
+    expect(validatePgNotNullName(m, col, 'ck_pos', tr)).toContain('已被占用');
+    expect(validatePgNotNullName(m, col, 'nn_items_id', tr)).toBeNull();
+    expect(validatePgNotNullName(m, col, '', tr)).toBeNull();
+    expect(validatePgNotNullName(m, col, 'x'.repeat(64), tr)).toContain('63');
+
+    await i18n.changeLanguage('en');
+    const enErr = validatePgNotNullName(m, col, 'ck_pos', tr);
+    expect(enErr).toBe('Name ck_pos is already taken');
   });
 
   test('MySQL UNSIGNED / ZEROFILL 联动补丁并清理弃用 legacy 字段', () => {

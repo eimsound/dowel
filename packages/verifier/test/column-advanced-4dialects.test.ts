@@ -19,6 +19,7 @@ import {
   resetNotNullName,
   setCollation,
   setColumnExt,
+  setColumnType,
   setDefault,
   setIdentity,
   setPartitionBy,
@@ -28,7 +29,7 @@ import { type Db, getEngine, openSqliteDb } from '@dowel/engines';
 import { beforeAll, describe, expect, test } from 'vitest';
 
 import { createTestMssqlDb, getMssqlAdminUrl, MSSQL_VERSION } from '../../../test/mssql.ts';
-import { useMysqlTestDb } from '../../../test/mysql.ts';
+import { MYSQL_URL, useMysqlTestDb } from '../../../test/mysql.ts';
 import { PG_URL, useTestDb } from '../../../test/pg.ts';
 import { verify } from '../src/index.ts';
 
@@ -182,13 +183,21 @@ describe('四方言真实引擎列高级属性闭环验证（#169 / #225）', ()
       expect(r2.upDiff).toEqual([]);
       expect(r2.downDiff).toEqual([]);
 
-      // 3. 清空排序规则与默认值
+      // 3. 清空排序规则与默认值，以及 text(带 collation) → integer 自动清空 collation 闭环
       const m3 = structuredClone(m2);
       setCollation(m3, code, null);
       setDefault(m3, num, null);
       const r3 = await verify(db(), m2, m3);
       expect(r3.upDiff).toEqual([]);
       expect(r3.downDiff).toEqual([]);
+
+      const m4 = structuredClone(m2);
+      setColumnType(m4, code, 'integer');
+      expect((m4.objects[code] as Column).collation).toBeNull();
+      expect(validate(m4)).toEqual([]);
+      const r4 = await verify(db(), m2, m4);
+      expect(r4.upDiff).toEqual([]);
+      expect(r4.downDiff).toEqual([]);
 
       // 4. PG 18 分区表 NOT NULL 约束重命名与重置闭环
       if (major >= 18) {
@@ -215,14 +224,75 @@ describe('四方言真实引擎列高级属性闭环验证（#169 / #225）', ()
         expect(rp2.downDiff).toEqual([]);
       }
     });
+
+    test('缩窄 bigint IDENTITY 列到 smallint 自动夹紧越界 SequenceOptions，切换 ALWAYS 与 verify() 双向零差异', async () => {
+      // 1. min / start / max 全越界 → 缩窄到 smallint 自动归 null，validate=[]，可切换 ALWAYS，从空库发布双向零差异
+      const mEmpty = emptyModel('pg');
+      createSchema(mEmpty, 'public', 's_pub');
+      const mClamped = structuredClone(mEmpty);
+      const t1 = createTable(mClamped, 's_pub', 'narrow_full', 't_nf');
+      const id1 = addColumn(mClamped, t1, {
+        id: 'c_id1',
+        name: 'id',
+        type: 'bigint',
+        identity: {
+          always: false,
+          options: { min: '100000', start: '100000', max: '1000000000000' },
+        },
+      });
+      addPrimaryKey(mClamped, t1, [id1]);
+
+      setColumnType(mClamped, id1, 'smallint');
+      expect((mClamped.objects[id1] as Column).identity?.options).toEqual({
+        type: 'smallint',
+        increment: '1',
+        min: null,
+        max: null,
+        start: null,
+        cache: '1',
+        cycle: false,
+      });
+      expect(validate(mClamped)).toEqual([]);
+      setIdentity(mClamped, id1, { always: true });
+      expect(validate(mClamped)).toEqual([]);
+      const rFull = await verify(db(), mEmpty, mClamped);
+      expect(rFull.upDiff).toEqual([]);
+      expect(rFull.downDiff).toEqual([]);
+
+      // 2. 在线缩窄：min / max 越界且 start=100 落在 smallint 内 → 夹紧后切换 ALWAYS，up & down 双向零差异
+      const m0 = emptyModel('pg');
+      const s = createSchema(m0, 'public');
+      const t2 = createTable(m0, s, 'narrow_live');
+      const id2 = addColumn(m0, t2, {
+        id: 'c_id2',
+        name: 'id',
+        type: 'bigint',
+        identity: {
+          always: false,
+          options: { min: '-500000', start: '100', max: '1000000000000' },
+        },
+      });
+      addPrimaryKey(m0, t2, [id2]);
+
+      const m1 = structuredClone(m0);
+      setColumnType(m1, id2, 'smallint');
+      setIdentity(m1, id2, { always: true });
+      expect(validate(m1)).toEqual([]);
+      const rLive = await verify(db(), m0, m1);
+      expect(rLive.upDiff).toEqual([]);
+      expect(rLive.downDiff).toEqual([]);
+    });
   });
 
-  describe('MySQL 8.4 真实引擎闭环（#225.1 / #225.5）', () => {
+  describe.skipIf(!MYSQL_URL)('MySQL 8.4 真实引擎闭环（#225.1 / #225.5）', () => {
     const getMysql = useMysqlTestDb('ver_adv_mysql');
 
-    test('setCollation 与 UNSIGNED + ZEROFILL 切换双向闭环零差异', async () => {
+    test('setCollation 与 UNSIGNED + ZEROFILL 切换及切非数值/非字符类型清理双向闭环零差异', async (ctx) => {
       const handle = getMysql();
-      if (!handle) return;
+      if (!handle) {
+        ctx.skip();
+        return;
+      }
 
       const m0 = emptyModel('mysql');
       const s = createSchema(m0, 'default');
@@ -258,6 +328,17 @@ describe('四方言真实引擎列高级属性闭环验证（#169 / #225）', ()
       const r3 = await verify(handle.db, m2, m3);
       expect(r3.upDiff).toEqual([]);
       expect(r3.downDiff).toEqual([]);
+
+      // 类型切换自动清理：sku(varchar + collation) → int、code(int + unsigned + zerofill) → varchar(32)
+      const m4 = structuredClone(m1);
+      setColumnType(m4, sku, 'int');
+      setColumnType(m4, code, 'varchar(32)');
+      expect((m4.objects[sku] as Column).collation).toBeNull();
+      expect((m4.objects[code] as Column).ext).toBeUndefined();
+      expect(validate(m4)).toEqual([]);
+      const r4 = await verify(handle.db, m1, m4);
+      expect(r4.upDiff).toEqual([]);
+      expect(r4.downDiff).toEqual([]);
     }, 120_000);
   });
 
@@ -267,8 +348,11 @@ describe('四方言真实引擎列高级属性闭环验证（#169 / #225）', ()
       adminUrl = await getMssqlAdminUrl();
     }, 240_000);
 
-    test(`SQL Server ${MSSQL_VERSION}：setCollation 与 { nextval } 序列默认值绑定双向闭环`, async () => {
-      if (!adminUrl) return;
+    test(`SQL Server ${MSSQL_VERSION}：setCollation 与 { nextval } 序列默认值绑定双向闭环`, async (ctx) => {
+      if (!adminUrl) {
+        ctx.skip();
+        return;
+      }
       const testDb = await createTestMssqlDb('ver_adv_mssql');
       try {
         const m0 = emptyModel('mssql');
@@ -303,6 +387,47 @@ describe('四方言真实引擎列高级属性闭环验证（#169 / #225）', ()
         const r3 = await verify(testDb.db, m2, m3);
         expect(r3.upDiff).toEqual([]);
         expect(r3.downDiff).toEqual([]);
+      } finally {
+        await testDb.close();
+      }
+    }, 120_000);
+
+    test(`SQL Server ${MSSQL_VERSION}：导入带字符串计算列的表（sys.columns.collation_name 归 null）与修改基列排序规则零漂移`, async (ctx) => {
+      if (!adminUrl) {
+        ctx.skip();
+        return;
+      }
+      const testDb = await createTestMssqlDb('ver_adv_mssql_comp');
+      try {
+        await testDb.db.exec(
+          `CREATE TABLE dbo.imp (
+            id int NOT NULL PRIMARY KEY,
+            code nvarchar(50) COLLATE Chinese_PRC_CI_AS NOT NULL,
+            up AS UPPER(code)
+          );`,
+        );
+        const eng = getEngine('mssql');
+        const snap = await eng.readSnapshot(testDb.db);
+        const m0 = eng.importSnapshot(snap);
+        expect(validate(m0)).toEqual([]);
+        const upCol = Object.values(m0.objects).find(
+          (o): o is Column => o.kind === 'column' && o.name === 'up',
+        )!;
+        const codeCol = Object.values(m0.objects).find(
+          (o): o is Column => o.kind === 'column' && o.name === 'code',
+        )!;
+        expect(upCol.collation).toBeNull();
+        expect(codeCol.collation).toBe('Chinese_PRC_CI_AS');
+
+        // 修改基列 code 的排序规则，计算列 up 不产生任何读回差异
+        const m1 = structuredClone(m0);
+        setCollation(m1, codeCol.id, 'Latin1_General_CS_AS');
+        expect(validate(m1)).toEqual([]);
+        const r1 = await verify(testDb.db, m0, m1);
+        expect(r1.upDiff).toEqual([]);
+        expect(r1.downDiff).toEqual([]);
+        expect(r1.readback?.up.total).toBe(0);
+        expect(r1.readback?.down.total).toBe(0);
       } finally {
         await testDb.close();
       }

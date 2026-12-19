@@ -2,7 +2,7 @@
 // 这些操作就是同步层的 mutator（04-ir-design.md 第 2 节）：客户端乐观执行，服务器在最新状态上重新执行并校验。
 import { generateKeyBetween } from 'fractional-indexing';
 
-import { validateCollation } from './collation.ts';
+import { columnTypeSupportsCollation, validateCollation } from './collation.ts';
 import type { IdentKind } from './dialect.ts';
 import { EditError } from './errors.ts';
 import {
@@ -58,6 +58,7 @@ import {
 } from './model.ts';
 import { effectiveNotNull, setMssqlInferredNotNull, stripMssqlInferredNotNull } from './mssql/nullability.ts';
 import { MYSQL_SAFE_IDENT_RE } from './mysql/naming.ts';
+import { isMysqlUnsignedEligibleType } from './mysql/types.ts';
 import {
   exprReferences,
   type QualifiedTypeRemap,
@@ -1219,13 +1220,23 @@ const clampSeqOptionsForType = (
 ): { min: string | null; max: string | null; start: string | null } => {
   const [typeMin, typeMax] = SEQUENCE_TYPE_LIMITS[base];
   const minVal = opts.min === null ? null : parseSequenceInt(opts.min);
-  const nextMin = minVal !== null && minVal >= typeMin && minVal <= typeMax ? opts.min : null;
+  let nextMin = minVal !== null && minVal >= typeMin && minVal <= typeMax ? opts.min : null;
   const maxVal = opts.max === null ? null : parseSequenceInt(opts.max);
-  const nextMax = maxVal !== null && maxVal >= typeMin && maxVal <= typeMax ? opts.max : null;
+  let nextMax = maxVal !== null && maxVal >= typeMin && maxVal <= typeMax ? opts.max : null;
 
   const desc = isDescendingSequence(opts.increment);
-  const effectiveMin = nextMin !== null ? parseSequenceInt(nextMin)! : desc ? typeMin : 1n;
-  const effectiveMax = nextMax !== null ? parseSequenceInt(nextMax)! : desc ? -1n : typeMax;
+  let effectiveMin = nextMin !== null ? parseSequenceInt(nextMin)! : desc ? typeMin : 1n;
+  let effectiveMax = nextMax !== null ? parseSequenceInt(nextMax)! : desc ? -1n : typeMax;
+  if (effectiveMin >= effectiveMax) {
+    if (nextMin === null) nextMax = null;
+    else if (nextMax === null) nextMin = null;
+    else {
+      nextMin = null;
+      nextMax = null;
+    }
+    effectiveMin = nextMin !== null ? parseSequenceInt(nextMin)! : desc ? typeMin : 1n;
+    effectiveMax = nextMax !== null ? parseSequenceInt(nextMax)! : desc ? -1n : typeMax;
+  }
 
   const startVal = opts.start === null ? null : parseSequenceInt(opts.start);
   const nextStart =
@@ -1338,6 +1349,10 @@ export const addColumn = (m: Model, table: string, spec: ColumnSpec): string => 
       : rawExt;
   const cleanedExt = cleanExt(normalizedRawExt);
   const resolvedType = serialKind ? PG_SERIAL_BASE[serialKind] : type;
+  const effectiveCollation = m.dialect === 'mssql' && spec.generated ? null : parsedCollation;
+  if (effectiveCollation !== null && !columnTypeSupportsCollation(m.dialect, resolvedType)) {
+    throw new EditError(`列类型 ${resolvedType} 不支持列级排序规则（COLLATE）`);
+  }
   let resolvedIdentity: Column['identity'] = null;
   if (spec.identity) {
     const colSeqType = identityType(resolvedType);
@@ -1398,7 +1413,7 @@ export const addColumn = (m: Model, table: string, spec: ColumnSpec): string => 
         : (spec.default ?? null),
     identity: resolvedIdentity,
     generated: spec.generated ?? null,
-    collation: m.dialect === 'mssql' && spec.generated ? null : parsedCollation,
+    collation: effectiveCollation,
     comment: null,
     ...(cleanedExt ? { ext: cleanedExt as ColumnExt } : {}),
   };
@@ -1641,6 +1656,7 @@ export const setColumnType = (m: Model, id: string, rawType: string, typeRef: st
         const needsColUpdate =
           c.type !== base ||
           c.typeRef !== null ||
+          c.collation !== null ||
           !c.notNull ||
           !c.default ||
           !('nextval' in c.default) ||
@@ -1653,6 +1669,7 @@ export const setColumnType = (m: Model, id: string, rawType: string, typeRef: st
         if (!needsColUpdate && !needsSeqUpdate) return;
         c.type = base;
         c.typeRef = null;
+        c.collation = null;
         c.default = { nextval: seq.id };
         if (!c.notNull) {
           c.notNull = true;
@@ -1671,6 +1688,7 @@ export const setColumnType = (m: Model, id: string, rawType: string, typeRef: st
       m.objects[newSeq.id] = newSeq;
       c.type = base;
       c.typeRef = null;
+      c.collation = null;
       c.default = { nextval: newSeq.id };
       if (!c.notNull) {
         c.notNull = true;
@@ -1714,7 +1732,29 @@ export const setColumnType = (m: Model, id: string, rawType: string, typeRef: st
   }
   c.type = type;
   c.typeRef = typeRef;
-  if (c.identity) c.identity.options.type = identityType(type);
+  if (c.collation !== null && !columnTypeSupportsCollation(m.dialect, type)) {
+    c.collation = null;
+  }
+  if (
+    m.dialect === 'mysql' &&
+    (c.ext?.mysql?.unsigned || c.ext?.mysql?.zerofill) &&
+    !isMysqlUnsignedEligibleType(type)
+  ) {
+    const nextMysql = { ...c.ext.mysql };
+    delete nextMysql.unsigned;
+    delete nextMysql.zerofill;
+    const cleaned = cleanExt({ ...c.ext, mysql: nextMysql });
+    if (cleaned) c.ext = cleaned as ColumnExt;
+    else delete c.ext;
+  }
+  if (c.identity) {
+    const nextIdType = identityType(type);
+    const clamped = clampSeqOptionsForType(c.identity.options, nextIdType);
+    c.identity.options.type = nextIdType;
+    c.identity.options.min = clamped.min;
+    c.identity.options.max = clamped.max;
+    c.identity.options.start = clamped.start;
+  }
 };
 
 export const setNotNull = (m: Model, id: string, notNull: boolean) => {
@@ -1746,6 +1786,9 @@ export const setCollation = (m: Model, id: string, collation: string | null) => 
   const next = parseCollationOrThrow(m.dialect, collation);
   if (m.dialect === 'mssql' && c.generated !== null && next !== null) {
     throw new EditError('SQL Server 计算列不支持列级排序规则（COLLATE）');
+  }
+  if (next !== null && !columnTypeSupportsCollation(m.dialect, c.type)) {
+    throw new EditError(`列类型 ${c.type} 不支持列级排序规则（COLLATE）`);
   }
   if (m.dialect === 'pg' && next !== c.collation) {
     assertNotPartitionKeyCol(m, id, '修改排序规则');

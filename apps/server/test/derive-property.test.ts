@@ -65,7 +65,7 @@ const TABLE_NAMES = ['orders', 'items', 'users2', 'ledger'] as const;
 const ENUM_NAMES = ['mood', 'tone', 'phase', 'Mood'] as const;
 const SCHEMA_NAMES = ['public', 'app'] as const;
 const TYPES = ['integer', 'bigint', 'text', 'numeric'] as const;
-const COLLATIONS = [null, 'C', 'POSIX'] as const;
+const COLLATIONS = [null, '"C"', '"POSIX"'] as const;
 const OPS = ['>', '<', '<>', '>='] as const;
 
 /** 类型注解：`::` 之后的单个标识符，带 `ty_` 前缀以与各方言规范化后的类型拼写及用户原文里的枚举转换彻底隔离（PG 列引用分析会跳过它，renameInExpr / exprReferences 不受影响） */
@@ -490,13 +490,14 @@ const applyEdit = (m: Model, e: Edit): boolean => {
       case 'addColumn': {
         const t = pick(tables, e.t);
         if (!t) return false;
+        const type = pick(TYPES, e.type)!;
         runMutator(m, 'addColumn', {
           table: t,
           column: {
             id: newId('c'),
             name: pick(COLUMN_NAMES, e.name)!,
-            type: pick(TYPES, e.type)!,
-            collation: pick(COLLATIONS, e.coll)!,
+            type,
+            collation: type === 'text' ? pick(COLLATIONS, e.coll)! : null,
           },
         });
         return true;

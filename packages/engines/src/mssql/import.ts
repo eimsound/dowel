@@ -171,7 +171,7 @@ export const importMssqlSnapshot = (snap: MssqlSnapshot): Model => {
         default: def,
         identity: null,
         generated: c.generated ? { expr: c.generated.expr, stored: c.generated.stored } : null,
-        collation: c.collation,
+        collation: c.generated ? null : c.collation,
         comment: c.comment,
         ...(ext ? { ext } : {}),
       });

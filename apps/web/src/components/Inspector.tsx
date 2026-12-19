@@ -17,6 +17,7 @@ import {
   isMssqlIdentityEligibleType,
   isMssqlPkClustered,
   isMysqlAutoIncrementType,
+  isMysqlUnsignedEligibleType,
   type Model,
   type ModelIndex,
   MYSQL_SAFE_IDENT_RE,
@@ -568,25 +569,6 @@ const isIntegerColumn = (c: Column) =>
 
 /** 开启 STRICT 被拦下时最多列出的列名个数，其余按数量概括 */
 const STRICT_BLOCKED_MAX_NAMES = 5;
-
-const MYSQL_UNSIGNED_BASE_TYPES = new Set([
-  'tinyint',
-  'smallint',
-  'mediumint',
-  'int',
-  'bigint',
-  'decimal',
-  'float',
-  'double',
-]);
-
-const isMysqlUnsignedEligible = (type: string): boolean => {
-  const base = splitMysqlTypeModifiers(type)
-    .baseType.replace(/\([^)]*\)/, '')
-    .trim()
-    .toLowerCase();
-  return MYSQL_UNSIGNED_BASE_TYPES.has(base);
-};
 
 const isMysqlOnUpdateTemporalType = (type: string): boolean =>
   /^(?:datetime|timestamp)(?:\(\d+\))?$/i.test(splitMysqlTypeModifiers(type).baseType.trim());
@@ -1574,7 +1556,7 @@ const TableInspector = ({
                               if (
                                 (unsigned || zerofill) &&
                                 c.generated === null &&
-                                isMysqlUnsignedEligible(baseType)
+                                isMysqlUnsignedEligibleType(baseType)
                               ) {
                                 updateMysqlColumnExt(
                                   c,
@@ -1582,14 +1564,11 @@ const TableInspector = ({
                                   usedTypeOp ? undefined : b,
                                 );
                               } else if (
-                                !isMysqlUnsignedEligible(baseType) &&
+                                !usedTypeOp &&
+                                !isMysqlUnsignedEligibleType(baseType) &&
                                 (c.ext?.mysql?.unsigned || c.ext?.mysql?.zerofill)
                               ) {
-                                updateMysqlColumnExt(
-                                  c,
-                                  { unsigned: undefined, zerofill: undefined },
-                                  usedTypeOp ? undefined : b,
-                                );
+                                updateMysqlColumnExt(c, { unsigned: undefined, zerofill: undefined }, b);
                               }
                               return;
                             }
@@ -1849,7 +1828,8 @@ const TableInspector = ({
                               type="checkbox"
                               checked={isMysqlUnsigned}
                               disabled={
-                                !isMysqlUnsigned && (c.generated !== null || !isMysqlUnsignedEligible(c.type))
+                                !isMysqlUnsigned &&
+                                (c.generated !== null || !isMysqlUnsignedEligibleType(c.type))
                               }
                               onChange={(e) => {
                                 const plan = planMysqlNumericFlagToggle(c, 'unsigned', e.target.checked);
@@ -1874,7 +1854,8 @@ const TableInspector = ({
                               type="checkbox"
                               checked={isMysqlZerofill}
                               disabled={
-                                !isMysqlZerofill && (c.generated !== null || !isMysqlUnsignedEligible(c.type))
+                                !isMysqlZerofill &&
+                                (c.generated !== null || !isMysqlUnsignedEligibleType(c.type))
                               }
                               onChange={(e) => {
                                 const plan = planMysqlNumericFlagToggle(c, 'zerofill', e.target.checked);

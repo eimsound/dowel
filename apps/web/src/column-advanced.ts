@@ -1,6 +1,7 @@
 import {
   all,
   type Column,
+  columnTypeSupportsCollation,
   type Dialect,
   get,
   getDialect,
@@ -34,7 +35,7 @@ export interface DefaultSequenceOption {
 export const collationPlaceholder = (dialect: Dialect): string => {
   switch (dialect) {
     case 'pg':
-      return '"C"';
+      return 'pg_catalog."C"';
     case 'mysql':
       return 'utf8mb4_unicode_ci';
     case 'mssql':
@@ -55,6 +56,9 @@ export const columnCollationState = (
   isPartKey: boolean,
 ): { visible: boolean; disabled: boolean } => {
   if (dialect === 'mssql' && column.generated !== null) {
+    return { visible: false, disabled: true };
+  }
+  if (!columnTypeSupportsCollation(dialect, column.type)) {
     return { visible: false, disabled: true };
   }
   if (dialect === 'pg' && isPartKey) {
@@ -112,6 +116,7 @@ export const validatePgIdentitySequenceName = (
   model: Model,
   column: Column,
   rawTrimmed: string,
+  t: SequenceTranslator,
 ): string | null => {
   if (!rawTrimmed) return null;
   const pg = getDialect('pg');
@@ -119,7 +124,7 @@ export const validatePgIdentitySequenceName = (
   if (identErr) return identErr;
   const schemaId = get(model, column.parent, 'table').parent;
   if (pg.isNameTaken(model, 'rel', schemaId, rawTrimmed, `${column.id}#seq`)) {
-    return `名字 ${rawTrimmed} 已被占用`;
+    return t('insp.nameTaken', { name: rawTrimmed });
   }
   return null;
 };
@@ -129,13 +134,18 @@ export const canEditPgNotNullName = (targetPgMajor: number | null): boolean =>
   pgCapabilities(targetPgMajor ?? LATEST_PG_MAJOR).namedNotNull;
 
 /** 校验 PG 18+ NOT NULL 约束显式名（空串表示重置为推导名，直接通过） */
-export const validatePgNotNullName = (model: Model, column: Column, rawTrimmed: string): string | null => {
+export const validatePgNotNullName = (
+  model: Model,
+  column: Column,
+  rawTrimmed: string,
+  t: SequenceTranslator,
+): string | null => {
   if (!rawTrimmed) return null;
   const pg = getDialect('pg');
   const identErr = pg.validateIdent(rawTrimmed, 'constraint');
   if (identErr) return identErr;
   if (pg.isNameTaken(model, 'con', column.parent, rawTrimmed, `${column.id}#nn`)) {
-    return `名字 ${rawTrimmed} 已被占用`;
+    return t('insp.nameTaken', { name: rawTrimmed });
   }
   return null;
 };

@@ -1,13 +1,15 @@
 import { describe, expect, test } from 'vitest';
 
+import { columnTypeSupportsCollation, validateCollation } from '../src/collation.ts';
 import * as E from '../src/edit.ts';
 import { type Column, emptyModel, Model, type Sequence } from '../src/ir.ts';
 import { runMacro } from '../src/macros.ts';
 import { get, validate } from '../src/model.ts';
-import { runMutator } from '../src/mutators.ts';
+import { PASTE_MUTATORS, runMutator } from '../src/mutators.ts';
 import { checkPgCompatibility } from '../src/pg/capabilities.ts';
 import { plan } from '../src/pg/plan.ts';
 import { pgSerialOf } from '../src/pg/serial.ts';
+import { PlanError } from '../src/plan-types.ts';
 
 const pgSetup = () => {
   const m = emptyModel('pg');
@@ -91,7 +93,15 @@ describe('Issue #225.1：setCollation 四方言校验与规范化', () => {
     const { m, s, t } = pgSetup();
     const c = E.addColumn(m, t, { id: 'c1', name: 'code', type: 'text' });
 
-    for (const valid of ['"C"', '"POSIX"', 'pg_catalog."default"', '"en_US.utf8"', 'pg_catalog."C"']) {
+    for (const valid of [
+      '"C"',
+      '"POSIX"',
+      'pg_catalog."default"',
+      '"en_US.utf8"',
+      'pg_catalog."C"',
+      'pg_catalog.ucs_basic',
+      'public.my_coll',
+    ]) {
       E.setCollation(m, c, valid);
       expect(get(m, c, 'column').collation).toBe(valid);
       expect(validate(m)).toEqual([]);
@@ -109,6 +119,20 @@ describe('Issue #225.1：setCollation 四方言校验与规范化', () => {
     expect(() => E.setCollation(m, c, 'a.b.c')).toThrow(E.EditError);
     expect(() => E.setCollation(m, c, `"${'a'.repeat(64)}"`)).toThrow(E.EditError);
     expect(() => E.setCollation(m, c, 'C\u0000')).toThrow(E.EditError);
+    // PG 未加引号的 C / POSIX / default 必须拒绝，防止生成非法 DDL
+    for (const invalidUnquoted of [
+      'C',
+      'c',
+      'POSIX',
+      'posix',
+      'default',
+      'pg_catalog.C',
+      'pg_catalog.POSIX',
+      'pg_catalog.default',
+    ]) {
+      expect(validateCollation('pg', invalidUnquoted).error).not.toBeNull();
+      expect(() => E.setCollation(m, c, invalidUnquoted)).toThrow(E.EditError);
+    }
 
     // 分区键列禁止改排序规则
     const pt = E.createTable(m, s, 'logs', 'tp');
@@ -179,6 +203,204 @@ describe('Issue #225.1：setCollation 四方言校验与规范化', () => {
     expect(() => E.setCollation(m, comp, null)).not.toThrow();
     expect(() => E.setCollation(m, a, 'Latin1; DROP TABLE docs')).toThrow(E.EditError);
     expect(() => E.setCollation(m, a, 'a'.repeat(129))).toThrow(E.EditError);
+
+    // 历史持久化模型中若计算列残留有效排序规则，validate() 不得拦截（避免阻塞既有项目发布/规范化）
+    const legacy = structuredClone(m);
+    (legacy.objects[comp] as Column).collation = 'Chinese_PRC_CI_AS';
+    expect(validate(legacy)).toEqual([]);
+  });
+
+  test('columnTypeSupportsCollation 保守黑名单：拒绝不可排序内建类型，放行字符串/自定义域/citext/text[]，切类型自动清空', () => {
+    // PG
+    for (const nonColl of [
+      'integer',
+      'int',
+      'int4',
+      'bigint',
+      'smallint',
+      'serial',
+      'numeric(10,2)',
+      'decimal(12,4)',
+      'real',
+      'double precision',
+      'boolean',
+      'date',
+      'timestamp with time zone',
+      'time(3) without time zone',
+      'interval',
+      'interval day to second(3)',
+      'uuid',
+      'bytea',
+      'json',
+      'jsonb',
+      'inet',
+      'bit varying(16)',
+      'oid',
+      'regclass',
+      'int4range',
+      'integer[]',
+      'uuid[]',
+      'pg_catalog.int4',
+    ]) {
+      expect(columnTypeSupportsCollation('pg', nonColl)).toBe(false);
+    }
+    for (const coll of [
+      'text',
+      'varchar(50)',
+      'character varying(50)',
+      'char(10)',
+      'bpchar',
+      'name',
+      'citext',
+      'text[]',
+      'varchar(50)[]',
+      'my_email_domain',
+      'region',
+      '',
+      '[]',
+    ]) {
+      expect(columnTypeSupportsCollation('pg', coll)).toBe(true);
+    }
+
+    // MySQL
+    for (const nonColl of [
+      'int',
+      'bigint unsigned',
+      'decimal(10,2)',
+      'tinyint(1)',
+      'float',
+      'double',
+      'date',
+      'datetime(6)',
+      'timestamp',
+      'binary(16)',
+      'varbinary(64)',
+      'blob',
+      'json',
+      'geometry',
+      'point',
+    ]) {
+      expect(columnTypeSupportsCollation('mysql', nonColl)).toBe(false);
+    }
+    for (const coll of [
+      'char(10)',
+      'varchar(64)',
+      'tinytext',
+      'text',
+      'mediumtext',
+      'longtext',
+      "enum('a','b')",
+      "set('x','y')",
+    ]) {
+      expect(columnTypeSupportsCollation('mysql', coll)).toBe(true);
+    }
+
+    // MSSQL
+    for (const nonColl of [
+      'bit',
+      'int',
+      'bigint',
+      'decimal(18,2)',
+      'money',
+      'float',
+      'date',
+      'datetime2(7)',
+      'varbinary(max)',
+      'uniqueidentifier',
+      'rowversion',
+      'xml',
+      'hierarchyid',
+      'geometry',
+      'sql_variant',
+    ]) {
+      expect(columnTypeSupportsCollation('mssql', nonColl)).toBe(false);
+    }
+    for (const coll of [
+      'char(10)',
+      'varchar(50)',
+      'nchar(10)',
+      'nvarchar(max)',
+      'text',
+      'ntext',
+      'sysname',
+    ]) {
+      expect(columnTypeSupportsCollation('mssql', coll)).toBe(true);
+    }
+
+    // SQLite 任意类型均放行
+    expect(columnTypeSupportsCollation('sqlite', 'INTEGER')).toBe(true);
+    expect(columnTypeSupportsCollation('sqlite', 'BLOB')).toBe(true);
+
+    // 写入拦截 + 切类型自动清空（PG / MySQL / MSSQL）
+    const pg = pgSetup();
+    const pgInt = E.addColumn(pg.m, pg.t, { id: 'ci', name: 'n', type: 'integer' });
+    const pgTxt = E.addColumn(pg.m, pg.t, {
+      id: 'ct',
+      name: 's',
+      type: 'text',
+      collation: 'pg_catalog."C"',
+    });
+    const pgArr = E.addColumn(pg.m, pg.t, {
+      id: 'ca',
+      name: 'tags',
+      type: 'text[]',
+      collation: 'pg_catalog."C"',
+    });
+    const pgDom = E.addColumn(pg.m, pg.t, {
+      id: 'cd',
+      name: 'email',
+      type: 'citext',
+      collation: 'pg_catalog."C"',
+    });
+    expect(get(pg.m, pgArr, 'column').collation).toBe('pg_catalog."C"');
+    expect(get(pg.m, pgDom, 'column').collation).toBe('pg_catalog."C"');
+    expect(() => E.setCollation(pg.m, pgInt, 'pg_catalog."C"')).toThrow(/不支持列级排序规则/);
+    expect(() =>
+      E.addColumn(pg.m, pg.t, { name: 'bad', type: 'numeric(10,2)', collation: 'pg_catalog."C"' }),
+    ).toThrow(/不支持列级排序规则/);
+    expect(() => E.addColumn(pg.m, pg.t, { name: 'bad_ser', type: 'serial', collation: '"C"' })).toThrow(
+      /不支持列级排序规则/,
+    );
+    // text → integer 自动清空 collation
+    E.setColumnType(pg.m, pgTxt, 'integer');
+    expect(get(pg.m, pgTxt, 'column').collation).toBeNull();
+    // text → serial 自动清空 collation
+    const pgTxt2 = E.addColumn(pg.m, pg.t, {
+      id: 'ct2',
+      name: 's2',
+      type: 'text',
+      collation: 'pg_catalog."C"',
+    });
+    E.setColumnType(pg.m, pgTxt2, 'serial');
+    expect(get(pg.m, pgTxt2, 'column').collation).toBeNull();
+
+    const my = emptyModel('mysql');
+    const ms = E.createSchema(my, 'default');
+    const mt = E.createTable(my, ms, 't');
+    const myInt = E.addColumn(my, mt, { id: 'm1', name: 'n', type: 'int' });
+    const myStr = E.addColumn(my, mt, {
+      id: 'm2',
+      name: 's',
+      type: 'varchar(64)',
+      collation: 'utf8mb4_unicode_ci',
+    });
+    expect(() => E.setCollation(my, myInt, 'utf8mb4_unicode_ci')).toThrow(/不支持列级排序规则/);
+    E.setColumnType(my, myStr, 'int');
+    expect(get(my, myStr, 'column').collation).toBeNull();
+
+    const sqs = emptyModel('mssql');
+    const dbo = E.createSchema(sqs, 'dbo');
+    const st = E.createTable(sqs, dbo, 't');
+    const ssDec = E.addColumn(sqs, st, { id: 's1', name: 'amt', type: 'decimal(18,2)' });
+    const ssStr = E.addColumn(sqs, st, {
+      id: 's2',
+      name: 'code',
+      type: 'nvarchar(50)',
+      collation: 'Latin1_General_CS_AS',
+    });
+    expect(() => E.setCollation(sqs, ssDec, 'Latin1_General_CS_AS')).toThrow(/不支持列级排序规则/);
+    E.setColumnType(sqs, ssStr, 'int');
+    expect(get(sqs, ssStr, 'column').collation).toBeNull();
   });
 });
 
@@ -255,6 +477,76 @@ describe('Issue #225.2：PG IDENTITY 完整选项（options / sequenceName / 重
     expect(() => E.setIdentity(m, id, { always: true, options: { type: 'bigint' } })).toThrow(/一致/);
     expect(() => E.setIdentity(m, id, { always: true, sequenceName: 'taken_seq' })).toThrow(/已被占用/);
     expect(() => E.setIdentity(m, id, { always: true, sequenceName: 'a'.repeat(64) })).toThrow(/63/);
+  });
+
+  test('缩窄 PG IDENTITY 列类型时自动夹紧越界 SequenceOptions，后续 validate 与 setIdentity 均不报错', () => {
+    // 1. min / start / max 全部超出 smallint 范围 → 全部归 null，validate=[]，可继续切换 ALWAYS
+    const { m, t } = pgSetup();
+    const id = E.addColumn(m, t, {
+      id: 'c1',
+      name: 'id',
+      type: 'bigint',
+      identity: {
+        always: false,
+        options: { min: '100000', start: '100000', max: '1000000000000' },
+      },
+    });
+    const beforeNarrowOutOfRange = structuredClone(m);
+    E.setColumnType(m, id, 'smallint');
+    expect(get(m, id, 'column').identity?.options).toEqual({
+      type: 'smallint',
+      increment: '1',
+      min: null,
+      max: null,
+      start: null,
+      cache: '1',
+      cycle: false,
+    });
+    expect(validate(m)).toEqual([]);
+    E.setIdentity(m, id, { always: true });
+    expect(get(m, id, 'column').identity?.always).toBe(true);
+    expect(validate(m)).toEqual([]);
+    // 原有效起点 100000 超出 smallint 范围，从旧库在线迁移到新库仍须由 ADR 08 规划器拦截（绝不静默 RESTART）
+    expect(() => plan(beforeNarrowOutOfRange, m, { pgMajor: 18 })).toThrow(PlanError);
+
+    // 2. min / max 越界但 start=100 落在 smallint 内 → 保留 start=100、夹紧 min/max 为 null，规划期先改选项再缩窄类型
+    const { m: mLive, t: tLive } = pgSetup();
+    const idLive = E.addColumn(mLive, tLive, {
+      id: 'c2',
+      name: 'id',
+      type: 'bigint',
+      identity: {
+        always: false,
+        options: { min: '-500000', start: '100', max: '1000000000000' },
+      },
+    });
+    const mNext = structuredClone(mLive);
+    E.setColumnType(mNext, idLive, 'smallint');
+    expect(get(mNext, idLive, 'column').identity?.options).toEqual({
+      type: 'smallint',
+      increment: '1',
+      min: null,
+      max: null,
+      start: '100',
+      cache: '1',
+      cycle: false,
+    });
+    E.setIdentity(mNext, idLive, { always: true });
+    expect(validate(mNext)).toEqual([]);
+    const steps = plan(mLive, mNext, { pgMajor: 18 });
+    expect(steps.map((st) => st.kind)).toEqual(['alterIdentity', 'alterType', 'alterIdentity']);
+    expect(steps.map((st) => st.sql).join('\n')).not.toContain('RESTART');
+
+    // 3. 边界退化保护：升序 min=-50000, max=-10 缩窄后 min 归 null(默认 1) >= max(-10)，同步清 max 保持合法
+    const { m: mNeg, t: tNeg } = pgSetup();
+    const idNeg = E.addColumn(mNeg, tNeg, {
+      id: 'c3',
+      name: 'id',
+      type: 'bigint',
+      identity: { always: false, options: { min: '-50000', max: '-10', start: '-20' } },
+    });
+    E.setColumnType(mNeg, idNeg, 'smallint');
+    expect(validate(mNeg)).toEqual([]);
   });
 
   test('非 PG 方言（含 MSSQL）拒绝 setIdentity', () => {
@@ -415,5 +707,24 @@ describe('alterColumn / defineTable 宏集成与 MySQL ZEROFILL / legacy enumVal
       mysql: { enumValues: ['a', 'b'], setValues: ['x', 'y'] },
     };
     expect(() => Model.parse(raw)).not.toThrow();
+
+    // MySQL setColumnType 切为非数值类型时自动清理 unsigned / zerofill 及空 ext
+    E.setColumnExt(m, c, { mysql: { unsigned: true, zerofill: true } });
+    E.setColumnType(m, c, 'varchar(64)');
+    expect(get(m, c, 'column').ext).toBeUndefined();
+
+    // 若同列还携带其他 ext.mysql 字段（如 charset），仅清理 unsigned / zerofill 并保留其余字段
+    const c2 = E.addColumn(m, t, {
+      id: 'c2',
+      name: 'tag',
+      type: 'int',
+      ext: { mysql: { unsigned: true, zerofill: true, charset: 'utf8mb4' } },
+    });
+    E.setColumnType(m, c2, 'text');
+    expect(get(m, c2, 'column').ext).toEqual({ mysql: { charset: 'utf8mb4' } });
+  });
+
+  test('PASTE_MUTATORS 不含未使用的 renameNotNull', () => {
+    expect((PASTE_MUTATORS as readonly string[]).includes('renameNotNull')).toBe(false);
   });
 });
