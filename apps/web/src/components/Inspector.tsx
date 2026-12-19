@@ -61,7 +61,6 @@ import {
   Layers,
   Link2,
   List,
-  ListTree,
   MousePointerClick,
   Pencil,
   Plus,
@@ -126,6 +125,7 @@ import {
 } from './ColumnNullability.tsx';
 import { EnumInspector } from './EnumInspector.tsx';
 import { ExtensionInspector } from './ExtensionInspector.tsx';
+import { IndexSection } from './IndexSection.tsx';
 import { Field, Labeled } from './InspectorField.tsx';
 import { Modal } from './Modal.tsx';
 import { SchemaInspector } from './SchemaInspector.tsx';
@@ -586,18 +586,6 @@ const STRICT_BLOCKED_MAX_NAMES = 5;
 const isMysqlOnUpdateTemporalType = (type: string): boolean =>
   /^(?:datetime|timestamp)(?:\(\d+\))?$/i.test(splitMysqlTypeModifiers(type).baseType.trim());
 
-type MysqlIndexType = 'BTREE' | 'HASH' | 'FULLTEXT' | 'SPATIAL';
-const MYSQL_INDEX_TYPES: readonly MysqlIndexType[] = ['BTREE', 'HASH', 'FULLTEXT', 'SPATIAL'];
-
-const parseFillFactorInput = (raw: string): number | null | 'invalid' => {
-  const s = raw.trim();
-  if (!s) return null;
-  if (!/^\d+$/.test(s)) return 'invalid';
-  const n = Number.parseInt(s, 10);
-  if (!Number.isInteger(n) || n < 1 || n > 100) return 'invalid';
-  return n;
-};
-
 export const ColumnGeneratedEditor = ({
   ws,
   model,
@@ -920,14 +908,9 @@ const TableInspector = ({
   const [genDraftStored, setGenDraftStored] = useState(true);
   const [genDraftErr, setGenDraftErr] = useState<string | null>(null);
   const genDraftBasisRef = useRef<Versions | null>(null);
-  const [adding, setAdding] = useState<'check' | 'unique' | 'fk' | 'index' | null>(null);
+  const [adding, setAdding] = useState<'check' | 'unique' | 'fk' | null>(null);
   const [picked, setPicked] = useState<string[]>([]);
-  const [indexUnique, setIndexUnique] = useState(false);
   const [uniqueClustered, setUniqueClustered] = useState(false);
-  const [mysqlIndexType, setMysqlIndexType] = useState<MysqlIndexType>('BTREE');
-  const [mssqlIndexClustered, setMssqlIndexClustered] = useState(false);
-  const [mssqlFillFactor, setMssqlFillFactor] = useState('');
-  const [mssqlFillFactorErr, setMssqlFillFactorErr] = useState<string | null>(null);
   const emptyFk = { col: '', ref: '', refCol: '', onDelete: 'noAction' as FkAction };
   const [fk, setFk] = useState(emptyFk);
   const typesId = useId();
@@ -935,7 +918,6 @@ const TableInspector = ({
   const serialHintId = useId();
   const nnInferredBaseId = useId();
   const untypedHintId = useId();
-  const fillFactorErrId = useId();
   // PG serial 列被重新选成普通整数类型时，在该列类型框下提示“自增仍保留”（只是提示，不改默认值与序列）
   const [serialHintCol, setSerialHintCol] = useState<string | null>(null);
   const serialLive = useRef<HTMLDivElement>(null);
@@ -976,12 +958,7 @@ const TableInspector = ({
   const startAdding = (k: typeof adding) => {
     setAdding(k);
     setPicked([]);
-    setIndexUnique(false);
     setUniqueClustered(false);
-    setMysqlIndexType('BTREE');
-    setMssqlIndexClustered(false);
-    setMssqlFillFactor('');
-    setMssqlFillFactorErr(null);
     setFk(emptyFk);
   };
   const validateMysqlSafeIdent = (trimmed: string): string | null =>
@@ -2438,194 +2415,17 @@ const TableInspector = ({
         )}
       </Section>
 
-      <Section
-        title={t('insp.indexes')}
-        count={indexes.length}
-        action={
-          <>
-            {!locked && (
-              <IconButton label={t('insp.addIndex')} size="sm" onClick={() => startAdding('index')}>
-                <Plus size={14} aria-hidden="true" />
-              </IconButton>
-            )}
-          </>
-        }
-      >
-        <ul className="list-none space-y-0.5 p-0">
-          {indexes.map((x) => {
-            const colList = x.elements.map((e) => (e.column ? name(e.column) : e.expr)).join(', ');
-            const label =
-              model.dialect === 'mysql'
-                ? `${x.ext?.mysql?.indexType ?? x.method.toUpperCase()} (${colList})`
-                : model.dialect === 'mssql'
-                  ? `${x.ext?.mssql?.clustered ? 'CLUSTERED' : 'NONCLUSTERED'} (${colList})${
-                      x.ext?.mssql?.fillFactor !== undefined
-                        ? ` · FILLFACTOR = ${x.ext.mssql.fillFactor}`
-                        : ''
-                    }`
-                  : `${x.method} (${colList})`;
-            return (
-              <Row
-                key={x.id}
-                icon={<ListTree size={14} aria-hidden="true" />}
-                name={x.name}
-                deleteLabel={`${t('insp.delete')} ${x.name}`}
-                onDelete={locked ? undefined : () => ws.act('dropKey', { id: x.id })}
-                onCopy={clip && !isChild && !locked ? () => clip.copyItems(table.id, [x.id]) : undefined}
-                copyLabel={t('clip.copyItem', { name: x.name })}
-              >
-                {x.unique && 'UNIQUE '}
-                {label}
-              </Row>
-            );
-          })}
-        </ul>
-        {!indexes.length && activeAdding !== 'index' && <p className="hint">{t('insp.noIndexes')}</p>}
-        {activeAdding === 'index' && (
-          <AddForm
-            title={t('insp.addIndex')}
-            onCancel={() => setAdding(null)}
-            submit={
-              <button
-                type="button"
-                className="btn primary"
-                disabled={!picked.length}
-                onClick={() => {
-                  if (model.dialect === 'mysql') {
-                    const isUnique =
-                      mysqlIndexType !== 'FULLTEXT' && mysqlIndexType !== 'SPATIAL' && indexUnique;
-                    if (
-                      ws.act('addIndex', {
-                        id: newId(),
-                        table: table.id,
-                        elements: picked.map((column) => ({ column })),
-                        unique: isUnique,
-                        method: mysqlIndexType === 'HASH' ? 'hash' : 'btree',
-                        ext: { mysql: { indexType: mysqlIndexType } },
-                      })
-                    ) {
-                      setAdding(null);
-                    }
-                    return;
-                  }
-                  if (model.dialect === 'mssql') {
-                    const parsedFf = parseFillFactorInput(mssqlFillFactor);
-                    if (parsedFf === 'invalid') {
-                      setMssqlFillFactorErr(t('insp.mssqlFillFactorErr'));
-                      return;
-                    }
-                    const mssqlExt = {
-                      ...(mssqlIndexClustered ? { clustered: true } : {}),
-                      ...(parsedFf !== null ? { fillFactor: parsedFf } : {}),
-                    };
-                    if (
-                      ws.act('addIndex', {
-                        id: newId(),
-                        table: table.id,
-                        elements: picked.map((column) => ({ column })),
-                        unique: indexUnique,
-                        ...(Object.keys(mssqlExt).length > 0 ? { ext: { mssql: mssqlExt } } : {}),
-                      })
-                    ) {
-                      setAdding(null);
-                    }
-                    return;
-                  }
-                  if (
-                    ws.act('addIndex', {
-                      id: newId(),
-                      table: table.id,
-                      elements: picked.map((column) => ({ column })),
-                      unique: indexUnique,
-                    })
-                  ) {
-                    setAdding(null);
-                  }
-                }}
-              >
-                {t('insp.addIndex')}
-              </button>
-            }
-          >
-            <ColumnPicker label={t('insp.pickColumns')} columns={cols} value={picked} onChange={setPicked} />
-            {model.dialect === 'mysql' && (
-              <label className="field">
-                <span className="label">{t('insp.mysqlIndexType')}</span>
-                <select
-                  aria-label={t('insp.mysqlIndexType')}
-                  className="select font-mono"
-                  value={mysqlIndexType}
-                  onChange={(e) => {
-                    const next = e.target.value as MysqlIndexType;
-                    setMysqlIndexType(next);
-                    if (next === 'FULLTEXT' || next === 'SPATIAL') setIndexUnique(false);
-                  }}
-                >
-                  {MYSQL_INDEX_TYPES.map((it) => (
-                    <option key={it} value={it}>
-                      {it}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
-            <label className="check text-sm">
-              <input
-                type="checkbox"
-                checked={indexUnique}
-                disabled={
-                  model.dialect === 'mysql' && (mysqlIndexType === 'FULLTEXT' || mysqlIndexType === 'SPATIAL')
-                }
-                onChange={(e) => setIndexUnique(e.target.checked)}
-              />
-              {t('insp.unique')}
-            </label>
-            {model.dialect === 'mssql' && (
-              <div className="space-y-2">
-                <div className="space-y-1">
-                  <label className="check text-sm">
-                    <input
-                      type="checkbox"
-                      checked={mssqlIndexClustered}
-                      disabled={hasOtherClustered('')}
-                      onChange={(e) => setMssqlIndexClustered(e.target.checked)}
-                    />
-                    {t('insp.mssqlClustered')}
-                  </label>
-                  {hasOtherClustered('') && <p className="hint m-0">{t('insp.mssqlClusteredConflict')}</p>}
-                </div>
-                <label className="field">
-                  <span className="label">{t('insp.mssqlFillFactor')}</span>
-                  <input
-                    aria-label={t('insp.mssqlFillFactor')}
-                    aria-invalid={mssqlFillFactorErr ? true : undefined}
-                    aria-describedby={mssqlFillFactorErr ? fillFactorErrId : undefined}
-                    className="input font-mono"
-                    placeholder="80"
-                    autoCapitalize="none"
-                    autoCorrect="off"
-                    spellCheck={false}
-                    value={mssqlFillFactor}
-                    onChange={(e) => {
-                      setMssqlFillFactor(e.target.value);
-                      if (mssqlFillFactorErr) setMssqlFillFactorErr(null);
-                    }}
-                    onBlur={() => {
-                      const parsed = parseFillFactorInput(mssqlFillFactor);
-                      setMssqlFillFactorErr(parsed === 'invalid' ? t('insp.mssqlFillFactorErr') : null);
-                    }}
-                  />
-                  {mssqlFillFactorErr && (
-                    <p id={fillFactorErrId} className="hint error m-0">
-                      {mssqlFillFactorErr}
-                    </p>
-                  )}
-                </label>
-              </div>
-            )}
-          </AddForm>
-        )}
-      </Section>
+      <IndexSection
+        model={model}
+        table={table}
+        cols={cols}
+        indexes={indexes}
+        ws={ws}
+        locked={locked}
+        isChild={isChild}
+        clip={clip}
+        hasOtherClustered={hasOtherClustered}
+      />
 
       {showPartitionSection && (
         <Section

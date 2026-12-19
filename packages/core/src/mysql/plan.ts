@@ -439,19 +439,22 @@ const colTypeKeySignature = (c: Column): unknown => {
   };
 };
 
-const indexDefSignature = (idx: Index, renames: [string, string][]): unknown => ({
-  unique: idx.unique,
-  indexType: (
-    idx.ext?.mysql?.indexType ?? (idx.method.toUpperCase() === 'HASH' ? 'HASH' : 'BTREE')
-  ).toUpperCase(),
-  lengths: idx.ext?.mysql?.lengths ?? null,
-  comment: idx.comment ?? null,
-  elements: idx.elements.map((e) => ({
-    column: e.column,
-    expr: e.expr ? migrateExprForRenames(e.expr, renames) : null,
-    desc: e.desc,
-  })),
-});
+const indexDefSignature = (idx: Index, renames: [string, string][]): unknown => {
+  const rawLengths = idx.ext?.mysql?.lengths;
+  return {
+    unique: idx.unique,
+    indexType: (
+      idx.ext?.mysql?.indexType ?? (idx.method.toUpperCase() === 'HASH' ? 'HASH' : 'BTREE')
+    ).toUpperCase(),
+    lengths: rawLengths?.some((l) => l !== null && l > 0) ? rawLengths : null,
+    comment: idx.comment ?? null,
+    elements: idx.elements.map((e) => ({
+      column: e.column,
+      expr: e.expr ? migrateExprForRenames(e.expr, renames) : null,
+      desc: e.desc,
+    })),
+  };
+};
 
 const fkSignature = (fk: ForeignKey): unknown => ({
   name: fk.name,

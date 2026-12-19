@@ -3724,4 +3724,141 @@ describe.each([
       ]);
     },
   );
+
+  test.skipIf(skip)(
+    'Wave 6 (#227)：list_mutators 暴露 updateIndex，apply_changes 支持高级 addIndex 与原地 updateIndex',
+    async () => {
+      const f = await setupEnv();
+      const tokAlice = await f.issueToken(f.alice.id, ['read', 'write']);
+
+      // 1. list_mutators 暴露 addIndex 与 updateIndex
+      const catalog = await f.callTool(tokAlice.token, 'list_mutators', {
+        names: ['addIndex', 'updateIndex'],
+      });
+      expect(catalog.isError).toBeFalsy();
+      const listed = (catalog.structuredContent!.mutators as { name: string }[]).map((x) => x.name);
+      expect(listed).toEqual(['addIndex', 'updateIndex']);
+
+      const head0 = await f.callTool(tokAlice.token, 'get_model', { project: f.p1Id });
+      const seq0 = head0.structuredContent!.seq as number;
+      const pubId = (head0.structuredContent!.schemas as { id: string; name: string }[]).find(
+        (s) => s.name === 'public',
+      )!.id;
+
+      // 2. 通过 addIndex 创建带高级选项的 PG 索引（表达式 + DESC + NULLS + opclass + collation + INCLUDE + WHERE + NULLS NOT DISTINCT）
+      const step1 = await f.callTool(tokAlice.token, 'apply_changes', {
+        project: f.p1Id,
+        baseSeq: seq0,
+        summary: 'Add table and advanced PG index',
+        ops: [
+          { name: 'createTable', args: { id: '$ref:tbl', schema: pubId, name: 'accounts' } },
+          {
+            name: 'addColumn',
+            args: {
+              table: '$ref:tbl',
+              column: { id: '$ref:email', name: 'email', type: 'text', notNull: true },
+            },
+          },
+          {
+            name: 'addColumn',
+            args: { table: '$ref:tbl', column: { id: '$ref:code', name: 'code', type: 'text' } },
+          },
+          {
+            name: 'addIndex',
+            args: {
+              id: '$ref:ix',
+              table: '$ref:tbl',
+              elements: [
+                {
+                  column: '$ref:email',
+                  desc: true,
+                  nullsFirst: false,
+                  opclass: 'pg_catalog.text_pattern_ops',
+                  collation: 'pg_catalog."C"',
+                },
+              ],
+              unique: true,
+              method: 'btree',
+              include: ['$ref:code'],
+              where: 'code IS NOT NULL',
+              nullsNotDistinct: true,
+            },
+          },
+          { name: 'setComment', args: { id: '$ref:ix', comment: 'unique email lookup' } },
+        ],
+      });
+      expect(step1.isError).toBeFalsy();
+      const refs = step1.structuredContent!.refs as Record<string, string>;
+      const seq1 = step1.structuredContent!.seq as number;
+
+      // 3. 原地 updateIndex：改为表达式索引、取消 unique（自动清 nullsNotDistinct）并刷新推导名，同时保留 comment
+      const step2 = await f.callTool(tokAlice.token, 'apply_changes', {
+        project: f.p1Id,
+        baseSeq: seq1,
+        summary: 'Update index to expression index',
+        ops: [
+          {
+            name: 'updateIndex',
+            args: {
+              id: refs.ix!,
+              elements: [{ expr: 'lower(email)', desc: false }],
+              unique: false,
+              method: 'btree',
+              include: [],
+              where: null,
+              nullsNotDistinct: true,
+            },
+          },
+        ],
+      });
+      expect(step2.isError).toBeFalsy();
+      const seq2 = step2.structuredContent!.seq as number;
+
+      const tbl = await f.callTool(tokAlice.token, 'get_table', {
+        project: f.p1Id,
+        table: refs.tbl!,
+      });
+      expect(tbl.isError).toBeFalsy();
+      const indexes = tbl.structuredContent!.indexes as {
+        id: string;
+        name: string;
+        unique: boolean;
+        nullsNotDistinct: boolean;
+        where: string | null;
+        include: string[];
+        comment: string | null;
+        elements: { column: string | null; expr: string | null; desc: boolean }[];
+      }[];
+      expect(indexes).toHaveLength(1);
+      expect(indexes[0]).toMatchObject({
+        id: refs.ix,
+        name: 'accounts_lower_idx',
+        unique: false,
+        nullsNotDistinct: false,
+        where: null,
+        include: [],
+        comment: 'unique email lookup',
+      });
+      expect(indexes[0]!.elements[0]).toMatchObject({ column: null, expr: 'lower(email)', desc: false });
+
+      // 4. 非法方言选项（如 hash + unique）被原子拒绝
+      const bad = await f.callTool(tokAlice.token, 'apply_changes', {
+        project: f.p1Id,
+        baseSeq: seq2,
+        ops: [
+          {
+            name: 'updateIndex',
+            args: {
+              id: refs.ix!,
+              elements: [{ column: refs.email! }],
+              method: 'hash',
+              unique: true,
+            },
+          },
+        ],
+      });
+      expect(bad.isError).toBe(true);
+      expect(bad.structuredContent!.code).toBe('invalid');
+    },
+  );
 });
