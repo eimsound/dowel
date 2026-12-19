@@ -929,6 +929,77 @@ describe('setGenerated（生成列 / 计算列原地编辑，#189）', () => {
       );
       E.renameColumn(m, cDate, 'dt_num');
       expect(E.get(m, cDsum, 'column').generated?.expr).toBe('`dt_num` + 1');
+
+      // F1-a / F1-b / F2: MySQL charset(...) in parens, trailing-dot 0. END, and unquoted charset column
+      const mysqlRefs = (expr: string) =>
+        E.getDialect('mysql')
+          .columnRefs(expr)
+          .map((t) => t.text);
+      expect(mysqlRefs('(CASE WHEN charset(a) = charset(b) THEN 1 ELSE 0 END)')).toEqual(['a', 'b']);
+      expect(mysqlRefs('(CASE WHEN a > 0 THEN 1 ELSE 0. END)')).toEqual(['a']);
+      expect(mysqlRefs('charset + 1')).toEqual(['charset']);
+      expect(mysqlRefs('charset = a')).toEqual(['charset', 'a']);
+      expect(mysqlRefs('CAST(charset AS CHAR CHARSET utf8mb4)')).toEqual(['charset']);
+      expect(mysqlRefs('CONVERT(charset USING utf8mb4)')).toEqual(['charset']);
+
+      const mCs = E.emptyModel('mysql');
+      const sCs = E.createSchema(mCs, 'default');
+      const tCs = E.createTable(mCs, sCs, 'cs_t');
+      E.addColumn(mCs, tCs, { id: 'cs_a', name: 'a', type: 'varchar(20)' });
+      E.addColumn(mCs, tCs, { id: 'cs_b', name: 'b', type: 'varchar(20)' });
+      const cCharset = E.addColumn(mCs, tCs, { id: 'cs_col', name: 'charset', type: 'int' });
+      const cEndCs = E.addColumn(mCs, tCs, {
+        id: 'cs_end',
+        name: 'end',
+        type: 'int',
+        generated: { expr: '(CASE WHEN charset(a) = charset(b) THEN 1 ELSE 0 END)', stored: true },
+      });
+      const cEndDot = E.addColumn(mCs, tCs, {
+        id: 'cs_end2',
+        name: 'flag',
+        type: 'decimal(10,1)',
+        generated: { expr: '(CASE WHEN charset > 0 THEN 1. ELSE 0. END)', stored: true },
+      });
+      expect(E.validate(mCs)).toEqual([]);
+      expect(() => E.setGenerated(mCs, cCharset, { expr: 'charset + 1', stored: true })).toThrow(/引用自身/);
+      E.renameColumn(mCs, cCharset, 'cs_num');
+      expect(E.get(mCs, cEndDot, 'column').generated?.expr).toBe(
+        '(CASE WHEN `cs_num` > 0 THEN 1. ELSE 0. END)',
+      );
+      expect(E.get(mCs, cEndCs, 'column').generated?.expr).toBe(
+        '(CASE WHEN charset(a) = charset(b) THEN 1 ELSE 0 END)',
+      );
+
+      // F1-b / F1-c: SQLite 0. END and CASE WHEN label LIKE/GLOB/REGEXP/MATCH end THEN ... END
+      const sqliteRefs = (expr: string) =>
+        E.getDialect('sqlite')
+          .columnRefs(expr)
+          .map((t) => t.text);
+      expect(sqliteRefs('CASE WHEN a > 0 THEN 1 ELSE 0. END')).toEqual(['a']);
+      expect(sqliteRefs('CASE WHEN label LIKE end THEN 1 ELSE 0 END')).toEqual(['label', 'end']);
+      expect(sqliteRefs('CASE WHEN label NOT LIKE end THEN 1 ELSE 0 END')).toEqual(['label', 'end']);
+      expect(sqliteRefs('CASE WHEN label GLOB end THEN 1 ELSE 0 END')).toEqual(['label', 'end']);
+      expect(sqliteRefs('CASE WHEN label REGEXP end THEN 1 ELSE 0 END')).toEqual(['label', 'end']);
+      expect(sqliteRefs('CASE WHEN label MATCH end THEN 1 ELSE 0 END')).toEqual(['label', 'end']);
+      expect(sqliteRefs('CASE WHEN a = 1 THEN like ELSE 0 END')).toEqual(['a', 'like']);
+      expect(sqliteRefs('CASE WHEN like LIKE end THEN 1 ELSE 0 END')).toEqual(['like', 'end']);
+
+      const mSq = E.emptyModel('sqlite');
+      const sSq = E.createSchema(mSq, 'main');
+      const tSq = E.createTable(mSq, sSq, 'sq_case');
+      E.addColumn(mSq, tSq, { id: 'sq_lbl', name: 'label', type: 'TEXT' });
+      const cSqEnd = E.addColumn(mSq, tSq, { id: 'sq_end', name: 'end', type: 'TEXT' });
+      const cSqMatch = E.addColumn(mSq, tSq, {
+        id: 'sq_match',
+        name: 'matched',
+        type: 'INTEGER',
+        generated: { expr: 'CASE WHEN label LIKE end THEN 1 ELSE 0. END', stored: false },
+      });
+      expect(E.validate(mSq)).toEqual([]);
+      E.renameColumn(mSq, cSqEnd, 'finish');
+      expect(E.get(mSq, cSqMatch, 'column').generated?.expr).toBe(
+        'CASE WHEN label LIKE finish THEN 1 ELSE 0. END',
+      );
     }
 
     // 3. MSSQL: precision / disk / dump / load / securityaudit & CASE ... END nesting
@@ -945,6 +1016,8 @@ describe('setGenerated（生成列 / 计算列原地编辑，#189）', () => {
         'securityaudit',
       ]);
       expect(refs('end - start')).toEqual(['end', 'start']);
+      expect(refs('CASE WHEN a > 0 THEN 1 ELSE 0. END')).toEqual(['a']);
+      expect(refs('CASE WHEN dt AT TIME ZONE end IS NOT NULL THEN 1 ELSE 0 END')).toEqual(['dt', 'end']);
       expect(refs('CASE WHEN a > 0 THEN 1 ELSE 0 END + end')).toEqual(['a', 'end']);
       expect(refs('CASE WHEN a > 0 THEN CASE WHEN b > 0 THEN 1 ELSE 2 END ELSE 3 END + end')).toEqual([
         'a',

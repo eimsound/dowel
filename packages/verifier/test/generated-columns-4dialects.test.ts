@@ -16,6 +16,7 @@ import {
   dropColumn,
   dropTable,
   emptyModel,
+  getDialect,
   MSSQL_EXPR_RESERVED_KEYWORDS,
   MYSQL_EXPR_RESERVED_KEYWORDS,
   PG_EXPR_RESERVED_KEYWORDS,
@@ -92,7 +93,7 @@ describe('四方言真实引擎生成列闭环验证（#189）', () => {
         CREATE TABLE items (
           id INTEGER PRIMARY KEY,
           a INTEGER NOT NULL,
-          "end" INTEGER GENERATED ALWAYS AS (CASE WHEN a > 0 THEN 1 ELSE 0 END) STORED,
+          "end" INTEGER GENERATED ALWAYS AS (CASE WHEN a > 0 THEN 1 ELSE 0. END) STORED,
           precision REAL GENERATED ALWAYS AS (CAST(a AS double precision)) VIRTUAL
         );
       `);
@@ -100,6 +101,35 @@ describe('四方言真实引擎生成列闭环验证（#189）', () => {
       const snap = await eng.readSnapshot(conn.db);
       const model = eng.importSnapshot(snap);
       expect(validate(model)).toEqual([]);
+
+      // F1-b / F1-c: SQLite ELSE 0. END 与 CASE WHEN label LIKE/GLOB end THEN 1 ELSE 0 END 改名闭环
+      const mCase0 = emptyModel('sqlite');
+      const sCase = createSchema(mCase0, 'main');
+      const tCase = createTable(mCase0, sCase, 'pat');
+      const cid = addColumn(mCase0, tCase, { id: 'p_id', name: 'id', type: 'INTEGER', notNull: true });
+      addColumn(mCase0, tCase, { id: 'p_lbl', name: 'label', type: 'TEXT', notNull: true });
+      const cEnd = addColumn(mCase0, tCase, { id: 'p_end', name: 'end', type: 'TEXT', notNull: true });
+      addColumn(mCase0, tCase, {
+        id: 'p_like',
+        name: 'm_like',
+        type: 'REAL',
+        generated: { expr: 'CASE WHEN label LIKE end THEN 1 ELSE 0. END', stored: false },
+      });
+      addColumn(mCase0, tCase, {
+        id: 'p_glob',
+        name: 'm_glob',
+        type: 'INTEGER',
+        generated: { expr: 'CASE WHEN label GLOB end THEN 1 ELSE 0 END', stored: false },
+      });
+      addPrimaryKey(mCase0, tCase, [cid]);
+      expect(validate(mCase0)).toEqual([]);
+
+      const mCase1 = structuredClone(mCase0);
+      renameColumn(mCase1, cEnd, 'finish');
+      expect(validate(mCase1)).toEqual([]);
+      const rCase = await verify(conn.db, mCase0, mCase1);
+      expect(rCase.upDiff).toEqual([]);
+      expect(rCase.downDiff).toEqual([]);
     } finally {
       conn.close();
     }
@@ -510,13 +540,21 @@ describe('四方言真实引擎生成列闭环验证（#189）', () => {
           \`timestamp\` timestamp GENERATED ALWAYS AS (TIMESTAMP '2020-01-01 12:34:56') STORED
         );
       `);
+      await handle.db.exec(`
+        CREATE TABLE t_charset_case (
+          id int PRIMARY KEY,
+          a varchar(20) NOT NULL,
+          b varchar(20) NOT NULL,
+          \`end\` int GENERATED ALWAYS AS (CASE WHEN charset(a) = charset(b) THEN 1 ELSE 0 END) STORED
+        );
+      `);
       const eng = getEngine('mysql');
       const snap = await eng.readSnapshot(handle.db);
       const model = eng.importSnapshot(snap);
       expect(validate(model)).toEqual([]);
     }, 60_000);
 
-    test('MYSQL_EXPR_RESERVED_KEYWORDS 真实引擎守门 + end 列重命名闭环（B1）', async () => {
+    test('MYSQL_EXPR_RESERVED_KEYWORDS 真实引擎守门 + end / charset 列重命名与反向守门（B1 / F1 / F2）', async () => {
       const handle = getMysql();
       if (!handle) return;
       await resetShadow(handle.db, 'mysql');
@@ -547,13 +585,49 @@ describe('四方言真实引擎生成列闭环验证（#189）', () => {
       expect(createOk).toEqual([]);
       expect(resolvedAsCol).toEqual([]);
 
-      // 2. end - start 与 CASE ... END + end 重命名 end -> finish 闭环验证
+      // 1b. 反向守门：MySQL 8.4 接受的未加引号非保留列名（含 charset/end/date/time/year/day 等），columnRefs 必须报告
+      const mysqlCols = getDialect('mysql');
+      const reverseCandidates = [
+        'charset',
+        'end',
+        'date',
+        'time',
+        'timestamp',
+        'year',
+        'day',
+        'month',
+        'hour',
+        'zone',
+        'value',
+        'status',
+        'data',
+        'text',
+        'type',
+        'action',
+        'engine',
+        'comment',
+      ];
+      for (const word of reverseCandidates) {
+        await handle.db.exec('DROP TABLE IF EXISTS `_probe_rev`');
+        await handle.db.exec(
+          `CREATE TABLE \`_probe_rev\` (${word} int); INSERT INTO \`_probe_rev\` VALUES (7)`,
+        );
+        const rows = await handle.db.query<{ v: unknown }>(`SELECT (${word} + 1) AS v FROM \`_probe_rev\``);
+        expect(Number(rows[0]?.v)).toBe(8);
+        expect(mysqlCols.columnRefs(`${word} + 1`).map((t) => t.text)).toContain(word);
+      }
+      await handle.db.exec('DROP TABLE IF EXISTS `_probe_rev`');
+
+      // 2. end - start / CASE WHEN charset(...) ... END / charset 列重命名闭环验证
       const m0 = emptyModel('mysql');
       const s = createSchema(m0, 'default');
       const t = createTable(m0, s, 'ev');
       const id = addColumn(m0, t, { id: 'c_id', name: 'id', type: 'int', notNull: true });
       addColumn(m0, t, { id: 'c_start', name: 'start', type: 'int', notNull: true });
+      addColumn(m0, t, { id: 'c_a', name: 'a', type: 'varchar(20)', notNull: true });
+      addColumn(m0, t, { id: 'c_b', name: 'b', type: 'varchar(20)', notNull: true });
       const cEnd = addColumn(m0, t, { id: 'c_end', name: 'end', type: 'int', notNull: true });
+      const cCharset = addColumn(m0, t, { id: 'c_cs', name: 'charset', type: 'int', notNull: true });
       addColumn(m0, t, {
         id: 'c_dur',
         name: 'dur',
@@ -564,7 +638,13 @@ describe('四方言真实引擎生成列闭环验证（#189）', () => {
         id: 'c_flag',
         name: 'flag',
         type: 'int',
-        generated: { expr: 'CASE WHEN start > 0 THEN 1 ELSE 0 END + end', stored: true },
+        generated: { expr: '(CASE WHEN charset(a) = charset(b) THEN 1 ELSE 0 END) + end', stored: true },
+      });
+      addColumn(m0, t, {
+        id: 'c_cs_plus',
+        name: 'cs_plus',
+        type: 'int',
+        generated: { expr: 'charset + 1', stored: true },
       });
       addPrimaryKey(m0, t, [id]);
       addCheck(m0, t, '(end > start)');
@@ -572,6 +652,7 @@ describe('四方言真实引擎生成列闭环验证（#189）', () => {
 
       const m1 = structuredClone(m0);
       renameColumn(m1, cEnd, 'finish');
+      renameColumn(m1, cCharset, 'cs_val');
       expect(validate(m1)).toEqual([]);
       const r = await verify(handle.db, m0, m1);
       expect(r.upDiff).toEqual([]);
