@@ -129,7 +129,7 @@ Extra context in `get_model` (in `summary`, `full`, and the truncated result abo
 | `section`     | A section ID, `$none` (tables in no section), or a section name (case-insensitive and must be unique; duplicates return `invalid_arguments` listing the candidate IDs). Returns only those tables and the objects attached to them; with `full`, also the enums and sequences their columns reference                    |
 | `diagnostics` | `true` adds the same `diagnostics` as `apply_changes` (platform cache only; target databases are never contacted)                                                                                                                                                                                                        |
 
-When `q` or `section` is given, the response includes `filter` (the effective `schema`, `section`, and `q`). In summaries, enums include `values`, sequences include `options` and `ownedBy`, extensions include their `schema`, and views, triggers, and other objects include `parentKind` (`schema` or `table`) and, for table-level objects, `tableId` / `table`.
+When `q` or `section` is given, the response includes `filter` (the effective `schema`, `section`, and `q`). In summaries, enums include `values`, sequences include `options` and `ownedBy`, extensions include their `schema` and optional `version`, and views, triggers, and other objects include `parentKind` (`schema` or `table`) and, for table-level objects, `tableId` / `table`.
 
 ### Object context {#objects}
 
@@ -241,6 +241,12 @@ The server expands it in a fixed, safe order: drop identity → clear the defaul
   "currentSeq": 12
 }
 ```
+
+**Schema-level primitive mutators.** Inspect exact argument schemas with `list_mutators`, including:
+
+- **PostgreSQL extensions**: `createExtension` (`id`, `schema`, `name`, optional `version`; database-wide unique, PG only), `dropExtension` (`id`), and `setComment`.
+- **PostgreSQL enums**: `createEnum`, `renameEnum`, `addEnumValue` (with optional insertion `index`), `setEnumValues` (replaces the full ordered value list for reordering or removal; triggers type rebuild during migration planning and is rejected when referenced by a partition key or early opaque object), and `dropEnum` (rejected while referenced by any column).
+- **Multi-schema management & cross-schema moves** (PostgreSQL / SQL Server): `createSchema`, `renameSchema` (SQL Server built-in `dbo` cannot be renamed), `dropSchema` (blocks dropping the last remaining schema, SQL Server built-in `dbo`, or a schema whose enum is still used by another schema's column, and cascades contained tables, sequences, enums, extensions, and opaques), and `moveToSchema` (`id`, `schema`; supports tables, sequences, and PG enums, validates target-schema name collisions, co-moves PG owned sequences with their table while rejecting independent moves of owned sequences, and rewrites qualified references).
 
 Read-only resources are also available: `dowel://projects`, `dowel://projects/{owner}/{project}/model`, `…/ddl`, `…/versions`, `…/environments`, and `dowel://mutators`.
 

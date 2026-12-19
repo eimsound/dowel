@@ -136,6 +136,12 @@ export const mutators = {
   createSchema: def(z.object({ id, name }), (m, a) => E.createSchema(m, a.name, a.id)),
   renameSchema: def(z.object({ id, name }), (m, a) => E.renameSchema(m, a.id, a.name)),
   dropSchema: def(z.object({ id }), (m, a) => E.dropSchema(m, a.id)),
+  moveToSchema: def(z.object({ id, schema: id }), (m, a) => E.moveToSchema(m, a.id, a.schema)),
+
+  createExtension: def(z.object({ id, schema: id, name, version: text.nullable().optional() }), (m, a) =>
+    E.createExtension(m, a.schema, a.name, a.version ?? null, a.id),
+  ),
+  dropExtension: def(z.object({ id }), (m, a) => E.dropExtension(m, a.id)),
 
   createEnum: def(z.object({ id, schema: id, name, values: z.array(text.min(1)).min(1) }), (m, a) =>
     E.createEnum(m, a.schema, a.name, a.values, a.id),
@@ -143,6 +149,9 @@ export const mutators = {
   renameEnum: def(z.object({ id, name }), (m, a) => E.renameEnum(m, a.id, a.name)),
   addEnumValue: def(z.object({ id, value: text.min(1), index: z.number().int().min(0).optional() }), (m, a) =>
     E.addEnumValue(m, a.id, a.value, a.index),
+  ),
+  setEnumValues: def(z.object({ id, values: z.array(text.min(1)).min(1) }), (m, a) =>
+    E.setEnumValues(m, a.id, a.values),
   ),
   dropEnum: def(z.object({ id }), (m, a) => E.dropEnum(m, a.id)),
 

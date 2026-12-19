@@ -48,6 +48,7 @@ import {
 import { Canvas, type CanvasApi } from '../components/Canvas.tsx';
 import { CanvasHistory } from '../components/CanvasHistory.tsx';
 import { ImportDialog, MigrationDialog, VersionDialog } from '../components/Dialogs.tsx';
+import { CreateExtensionModal } from '../components/ExtensionInspector.tsx';
 import { Inspector } from '../components/Inspector.tsx';
 import { NormalizeStatus } from '../components/NormalizeStatus.tsx';
 import {
@@ -83,7 +84,7 @@ import {
 } from '../sections.ts';
 import { useWorkspace } from '../workspace.ts';
 
-type DialogKey = 'import' | 'publish' | 'migration' | 'history' | 'sections' | null;
+type DialogKey = 'import' | 'publish' | 'migration' | 'history' | 'sections' | 'extension' | null;
 
 /** 属性面板的固定状态存在 localStorage（DESIGN.md：Layout） */
 const PIN_KEY = 'dowel.inspector';
@@ -197,6 +198,45 @@ export const Model = () => {
   }, [liveRole, project.role, qc, pid, toast, t]);
 
   const uiSpec = dialectUiSpec(model.dialect);
+  const newSchema = useCallback(() => {
+    if (readOnly || !uiSpec.schemas) return;
+    const taken = new Set(
+      Object.values(model.objects)
+        .filter((o) => o.kind === 'schema')
+        .map((o) => o.name.toLowerCase()),
+    );
+    let n = 1;
+    while (taken.has(`schema_${n}`)) n++;
+    const id = newId();
+    if (ws.act('createSchema', { id, name: `schema_${n}` })) {
+      updateSelected(id);
+    }
+  }, [model.objects, readOnly, uiSpec.schemas, updateSelected, ws]);
+
+  const newEnum = useCallback(() => {
+    if (readOnly || !uiSpec.enums) return;
+    const schema =
+      Object.values(model.objects).find((o) => o.kind === 'schema' && o.name === uiSpec.defaultSchema) ??
+      Object.values(model.objects).find((o) => o.kind === 'schema');
+    if (!schema) return;
+    const taken = new Set(
+      Object.values(model.objects)
+        .filter((o) => o.kind === 'table' || o.kind === 'enum')
+        .map((o) => o.name.toLowerCase()),
+    );
+    let n = 1;
+    while (taken.has(`enum_${n}`)) n++;
+    const id = newId();
+    if (ws.act('createEnum', { id, schema: schema.id, name: `enum_${n}`, values: ['value_1'] })) {
+      updateSelected(id);
+    }
+  }, [model.objects, readOnly, uiSpec.defaultSchema, uiSpec.enums, updateSelected, ws]);
+
+  const openAddExtension = useCallback(() => {
+    if (readOnly || model.dialect !== 'pg') return;
+    setDialog('extension');
+  }, [model.dialect, readOnly]);
+
   const newSequence = useCallback(() => {
     if (readOnly || !uiSpec.sequences) return;
     const schema =
@@ -337,7 +377,10 @@ export const Model = () => {
       modelIndex={modelIndex}
       selectedStore={selectedStore}
       onSelect={handleSelectObject}
+      onAddSchema={!readOnly && uiSpec.schemas ? newSchema : undefined}
+      onAddEnum={!readOnly && uiSpec.enums ? newEnum : undefined}
       onAddSequence={!readOnly && uiSpec.sequences ? newSequence : undefined}
+      onAddExtension={!readOnly && model.dialect === 'pg' ? openAddExtension : undefined}
       sections={sections}
       defaultGrouping={viewPrefs.sidebarGrouping}
       onChangeGrouping={persistSidebarGrouping}
@@ -355,8 +398,13 @@ export const Model = () => {
       handleSelectObject,
       t,
       readOnly,
+      uiSpec.schemas,
+      uiSpec.enums,
       uiSpec.sequences,
+      newSchema,
+      newEnum,
       newSequence,
+      openAddExtension,
       sections,
       persistSidebarGrouping,
       openSectionManager,
@@ -1081,6 +1129,15 @@ export const Model = () => {
         readOnly={readOnly}
         onSaveSections={onSetSections}
       />
+      {model.dialect === 'pg' && !readOnly && (
+        <CreateExtensionModal
+          open={dialog === 'extension'}
+          onClose={close}
+          model={model}
+          ws={ws}
+          onCreated={handleSelectObject}
+        />
+      )}
     </>
   );
 };

@@ -295,6 +295,7 @@ export const Extension = z.object({
   kind: z.literal('extension'),
   name,
   parent: id, // 安装到的 schema
+  version: z.string().nullable().default(null),
   comment,
 });
 

@@ -100,7 +100,15 @@ export interface DialectCompatibility {
   issues: ModelCompatibilityIssue[];
 }
 
-export type IdentKind = 'schema' | 'table' | 'column' | 'enum' | 'sequence' | 'constraint' | 'index';
+export type IdentKind =
+  | 'schema'
+  | 'table'
+  | 'column'
+  | 'enum'
+  | 'sequence'
+  | 'extension'
+  | 'constraint'
+  | 'index';
 
 export interface DialectSpec {
   readonly id: Dialect;

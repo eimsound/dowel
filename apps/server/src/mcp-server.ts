@@ -652,6 +652,7 @@ const summarizeOrReadModel = async (
     schemaId: x.parent,
     schema: schemaName(x.parent),
     name: x.name,
+    version: x.version ?? null,
     ver: versions[x.id] ?? 0,
     comment: x.comment ?? null,
   }));
@@ -1039,6 +1040,11 @@ const PRIMITIVE_MUTATOR_DESCRIPTIONS: Readonly<Record<string, string>> = {
   resetNotNullName: `${PRIMITIVE_MUTATOR_DESCRIPTION} PostgreSQL 18+: reset a column's NOT NULL constraint name back to derived mode.`,
   setGenerated: `${PRIMITIVE_MUTATOR_DESCRIPTION} Set, update, or clear (null) a column's generated/computed definition ({ expr, stored }). Enforces dialect mutual exclusions (cannot coexist with default, identity, serial, autoIncrement, SPARSE, ROWGUIDCOL, ON UPDATE CURRENT_TIMESTAMP, PG partition key, or SQL Server non-PERSISTED NOT NULL) and clears stale SQL Server inferredNotNull.`,
   updateSequence: `${PRIMITIVE_MUTATOR_DESCRIPTION} Partial update of sequence options (type, increment, min, max, start, cache, cycle); validates bounds and cache rules per dialect (PostgreSQL / SQL Server).`,
+  createExtension: `${PRIMITIVE_MUTATOR_DESCRIPTION} PostgreSQL only: declare a database extension in a target schema, with an optional pinned \`version\` (non-empty string or null for the server default). Extension names are unique across the whole database.`,
+  dropExtension: `${PRIMITIVE_MUTATOR_DESCRIPTION} PostgreSQL only: remove a declared extension by ID.`,
+  setEnumValues: `${PRIMITIVE_MUTATOR_DESCRIPTION} PostgreSQL only: replace the full ordered list of enum values (non-empty unique labels, <= 63 UTF-8 bytes each). Reordering or removing values on a published enum triggers type rebuild during migration planning (blocked if used by a partition key or early opaque object).`,
+  moveToSchema: `${PRIMITIVE_MUTATOR_DESCRIPTION} PostgreSQL / SQL Server: move a table, sequence, or (PostgreSQL) enum to another existing schema by schema ID. Checks target-schema name collisions, co-moves PostgreSQL owned sequences with their table (rejects moving an owned sequence independently), and rewrites qualified references.`,
+  dropSchema: `${PRIMITIVE_MUTATOR_DESCRIPTION} PostgreSQL / SQL Server: drop a schema and its contained objects (tables, sequences, enums, extensions, opaques). Rejects dropping the last remaining schema, SQL Server built-in \`dbo\`, or a schema whose enum is still referenced by columns in another schema.`,
 };
 
 /**

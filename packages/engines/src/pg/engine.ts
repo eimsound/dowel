@@ -74,10 +74,18 @@ const normalizeDerivedNotNullNames = (snap: Snapshot, model: Model): Snapshot =>
   return { ...snap, tables };
 };
 
-/** 对齐线上导入模型的非显式 NOT NULL 约束名 */
+/** 对齐线上导入模型的非显式 NOT NULL 约束名与未锁定版本的扩展版本 */
 const alignDerivedNotNullNames = (live: Model, target: Model): Model => {
   let objects: Model['objects'] | null = null;
   for (const tObj of Object.values(target.objects)) {
+    if (tObj.kind === 'extension') {
+      if ((tObj.version ?? null) !== null) continue;
+      const lObj = live.objects[tObj.id];
+      if (lObj?.kind !== 'extension' || (lObj.version ?? null) === null) continue;
+      objects ??= { ...live.objects };
+      objects[tObj.id] = { ...lObj, version: null };
+      continue;
+    }
     if (tObj.kind !== 'column' || !tObj.notNull) continue;
     if (tObj.notNullNameMode === 'explicit' && tObj.notNullName !== null) continue;
     const lObj = live.objects[tObj.id];

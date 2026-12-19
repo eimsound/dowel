@@ -549,6 +549,7 @@ interface RegclassQualifiedRef {
   token: Token;
   inner: string;
   innerSchema: Token;
+  innerName: Token;
 }
 
 interface OperatorSchemaRef {
@@ -645,6 +646,7 @@ const parseRegclassLiteral = (expr: string, token: Token): RegclassQualifiedRef 
     token,
     inner,
     innerSchema,
+    innerName,
   };
 };
 
@@ -704,10 +706,11 @@ export const qualifiedRefs = (expr: string): { schema: Token; name: Token }[] =>
 /** 类型改名映射：(schema 旧名, 类型旧名) → 新的限定名 */
 export type QualifiedTypeRemap = ReadonlyMap<string, ReadonlyMap<string, { schema: string; name: string }>>;
 
-/** 同时改名用的映射：schema 旧名 → 新名；(schema 旧名, 类型旧名) → 新的限定名 */
+/** 同时改名用的映射：schema 旧名 → 新名；(schema 旧名, 类型旧名) → 新的限定名；(schema 旧名, 关系/序列旧名) → 新的限定名（仅作用于 ::regclass） */
 export interface QualifiedRemap {
   schemas: ReadonlyMap<string, string>;
   types: QualifiedTypeRemap;
+  relations?: QualifiedTypeRemap;
 }
 
 const exprMentionsAnyKey = (expr: string, keys: Iterable<string>): boolean => {
@@ -732,9 +735,17 @@ const exprMentionsAnyKey = (expr: string, keys: Iterable<string>): boolean => {
  * （其他对象如函数、`::regclass` 字面量、`OPERATOR(schema.op)` 仅跟着 schema 改名走，不应用类型映射）。
  */
 export const remapQualifiedInExpr = (expr: string, remap: QualifiedRemap): string => {
-  if (remap.schemas.size === 0 && remap.types.size === 0) return expr;
+  const hasRels = (remap.relations?.size ?? 0) > 0;
+  if (remap.schemas.size === 0 && remap.types.size === 0 && !hasRels) return expr;
   // 快速路径：表达式里根本没出现任何旧 schema 名时不必分词
-  if (!exprMentionsAnyKey(expr, [...remap.schemas.keys(), ...remap.types.keys()])) return expr;
+  if (
+    !exprMentionsAnyKey(expr, [
+      ...remap.schemas.keys(),
+      ...remap.types.keys(),
+      ...(remap.relations ? remap.relations.keys() : []),
+    ])
+  )
+    return expr;
 
   let out = '';
   let last = 0;
@@ -760,7 +771,19 @@ export const remapQualifiedInExpr = (expr: string, remap: QualifiedRemap): strin
       out += expr.slice(last, ref.schema.start) + ident(sch);
       last = ref.schema.end;
     } else {
-      // `::regclass` 引用关系（表/序列/索引），绝不是枚举类型：只响应 schema 改名，跳过 remap.types
+      // `::regclass` 引用关系（表/序列/索引），绝不是枚举类型：命中 relations 映射时整体替换，否则仅响应 schema 改名
+      const rel = remap.relations?.get(ref.innerSchema.text)?.get(ref.innerName.text);
+      if (rel) {
+        const nextInner =
+          ref.inner.slice(0, ref.innerSchema.start) +
+          ident(rel.schema) +
+          ref.inner.slice(ref.innerSchema.end, ref.innerName.start) +
+          ident(rel.name) +
+          ref.inner.slice(ref.innerName.end);
+        out += expr.slice(last, ref.token.start) + literal(nextInner);
+        last = ref.token.end;
+        continue;
+      }
       const sch = remap.schemas.get(ref.innerSchema.text);
       if (sch === undefined) continue;
       const nextInner =

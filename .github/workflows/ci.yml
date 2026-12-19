@@ -260,7 +260,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-node-pnpm
-      - run: pnpm vitest run packages/engines/test/roundtrip.test.ts packages/engines/test/pagila.test.ts packages/verifier/test/pg-matrix.test.ts packages/verifier/test/column-advanced-4dialects.test.ts
+      - run: pnpm vitest run packages/engines/test/roundtrip.test.ts packages/engines/test/pagila.test.ts packages/verifier/test/pg-matrix.test.ts packages/verifier/test/column-advanced-4dialects.test.ts packages/verifier/test/schema-objects-verifier.test.ts
         env:
           DOWEL_PG_IMAGE: pgvector/pgvector:pg${{ matrix.pg }}
           DOWEL_TEST_MYSQL: skip
@@ -302,7 +302,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-node-pnpm
-      - run: pnpm vitest run packages/core/test/mssql.test.ts packages/executor/test/mssql-execute.test.ts apps/server/test/mssql-target.test.ts packages/verifier/test/mssql-random.test.ts packages/verifier/test/generated-columns-4dialects.test.ts packages/verifier/test/column-advanced-4dialects.test.ts
+      - run: pnpm vitest run packages/core/test/mssql.test.ts packages/executor/test/mssql-execute.test.ts apps/server/test/mssql-target.test.ts packages/verifier/test/mssql-random.test.ts packages/verifier/test/generated-columns-4dialects.test.ts packages/verifier/test/column-advanced-4dialects.test.ts packages/verifier/test/schema-objects-verifier.test.ts
         env:
           MSSQL_VERSION: ${{ matrix.mssql }}
           DOWEL_TEST_PG: skip

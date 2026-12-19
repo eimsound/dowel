@@ -65,6 +65,7 @@ export const importSnapshot = (snap: Snapshot): Model => {
       kind: 'extension' as const,
       name,
       parent: schemaId.get(x.schema)!,
+      version: x.extVersion ?? null,
       comment: x.comment,
     });
 

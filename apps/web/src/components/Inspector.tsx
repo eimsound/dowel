@@ -55,6 +55,7 @@ import {
   FileCode,
   Fingerprint,
   Focus,
+  Folder,
   Hash,
   KeyRound,
   Layers,
@@ -64,6 +65,7 @@ import {
   MousePointerClick,
   Pencil,
   Plus,
+  Puzzle,
   Table2,
   Trash2,
   Unlink,
@@ -89,6 +91,13 @@ import {
 } from '../pg-serial.ts';
 import { useProject } from '../project.tsx';
 import { publishedPartitionKeyChange, usePublishedHeadModel } from '../published-head.ts';
+import {
+  availableSchemas,
+  canMoveObjectToSchema,
+  enumReferencingColumns,
+  schemaChildCounts,
+  schemaDeleteBlockReason,
+} from '../schema-objects.ts';
 import { resolveTopLevelTableId } from '../sections.ts';
 import {
   eligibleSequenceOwnerColumns,
@@ -114,8 +123,11 @@ import {
   ColumnNotNullCheckbox,
   ColumnNotNullInferredHint,
 } from './ColumnNullability.tsx';
+import { EnumInspector } from './EnumInspector.tsx';
+import { ExtensionInspector } from './ExtensionInspector.tsx';
 import { Field, Labeled } from './InspectorField.tsx';
 import { Modal } from './Modal.tsx';
+import { SchemaInspector } from './SchemaInspector.tsx';
 import { Banner, cx, Empty, IconButton, Menu, type MenuItem, Sql } from './ui.tsx';
 
 /** 复制粘贴入口（ADR 0013 第 2 节）：由模型页提供；不传则不显示复制粘贴按钮 */
@@ -1151,6 +1163,11 @@ const TableInspector = ({
   const editBoundError = editBoundEval.errorKey
     ? t(editBoundEval.errorKey, editBoundEval.errorParams ?? {})
     : null;
+  const tableSchemaSelectId = useId();
+  const tableSchemas = useMemo(
+    () => (dialectSpec.capabilities.schemas ? availableSchemas(model) : []),
+    [dialectSpec.capabilities.schemas, model],
+  );
 
   return (
     <fieldset disabled={locked} className="min-w-0 space-y-3 border-0 p-0">
@@ -1181,6 +1198,34 @@ const TableInspector = ({
           onCommit={(v, b) => ws.act('renameTable', { id: table.id, name: v.trim() }, b)}
         />
       </Labeled>
+      {dialectSpec.capabilities.schemas && (
+        <div className="field">
+          <label htmlFor={tableSchemaSelectId} className="label">
+            {t('insp.schema')}
+          </label>
+          <select
+            id={tableSchemaSelectId}
+            name="tableSchema"
+            className="select font-mono"
+            value={table.parent}
+            onChange={(e) => {
+              const nextSchema = e.target.value;
+              if (!nextSchema || nextSchema === table.parent) return;
+              ws.act(
+                'moveToSchema',
+                { id: table.id, schema: nextSchema },
+                ws.client.basisOf([table.id, table.parent, nextSchema]),
+              );
+            }}
+          >
+            {tableSchemas.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.name}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
       {dialectSpec.capabilities.comments && (
         <Labeled label={t('insp.comment')}>
           <Field
@@ -3073,7 +3118,13 @@ const TableInspector = ({
   );
 };
 
-const KIND_ICON = { table: Table2, enum: List, sequence: Hash } as const;
+const KIND_ICON = {
+  schema: Folder,
+  table: Table2,
+  enum: List,
+  sequence: Hash,
+  extension: Puzzle,
+} as const;
 
 /**
  * 表的复制菜单（放在面板标题栏、表单之外，查看者也能用）：复制整张表，或它的全部列 / 约束 / 索引。
@@ -3213,9 +3264,15 @@ const SequenceInspector = ({
   const typeId = useId();
   const typeErrId = useId();
   const ownedById = useId();
+  const seqSchemaId = useId();
   const [rejectedType, setRejectedType] = useState<SequenceOptions['type'] | null>(null);
 
   const { publishedHeadModel } = usePublishedHeadModel(pid);
+  const schemas = useMemo(
+    () => (dialectSpec.capabilities.schemas ? availableSchemas(model) : []),
+    [dialectSpec.capabilities.schemas, model],
+  );
+  const canMoveSeq = canMoveObjectToSchema(model, sequence);
 
   const placeholders = sequenceOptionPlaceholders(model.dialect, sequence.options);
   const typeErrObj = rejectedType
@@ -3254,6 +3311,36 @@ const SequenceInspector = ({
           onCommit={(v, b) => ws.act('renameSequence', { id: sequence.id, name: v.trim() }, b)}
         />
       </Labeled>
+      {dialectSpec.capabilities.schemas && (
+        <div className="field">
+          <label htmlFor={seqSchemaId} className="label">
+            {t('insp.schema')}
+          </label>
+          <select
+            id={seqSchemaId}
+            name="sequenceSchema"
+            className="select font-mono"
+            disabled={!canMoveSeq}
+            value={sequence.parent}
+            onChange={(e) => {
+              const nextSchema = e.target.value;
+              if (!nextSchema || nextSchema === sequence.parent) return;
+              ws.act(
+                'moveToSchema',
+                { id: sequence.id, schema: nextSchema },
+                ws.client.basisOf([sequence.id, sequence.parent, nextSchema]),
+              );
+            }}
+          >
+            {schemas.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.name}
+              </option>
+            ))}
+          </select>
+          {!canMoveSeq && <p className="hint m-0">{t('insp.sequenceMoveOwnedLocked')}</p>}
+        </div>
+      )}
       {dialectSpec.capabilities.comments && (
         <Labeled label={t('insp.comment')}>
           <Field
@@ -3526,8 +3613,75 @@ const InspectorContent = ({
         : KIND_ICON[o.kind as keyof typeof KIND_ICON];
   const canDelete = o.kind === 'table' && !readOnly;
   const canDeleteSequence = o.kind === 'sequence' && !readOnly && !o.ownedBy;
+  const canDeleteExtension = o.kind === 'extension' && !readOnly;
+  const schemaBlockReason = o.kind === 'schema' ? schemaDeleteBlockReason(model, o) : null;
+  const showSchemaMenu = o.kind === 'schema' && !readOnly;
+  const enumRefCols = o.kind === 'enum' ? enumReferencingColumns(model, o.id) : [];
+  const showEnumMenu = o.kind === 'enum' && !readOnly;
+  const schemaBlockTitle =
+    schemaBlockReason === 'mssql_dbo'
+      ? t('insp.schemaDeleteBlockedDbo')
+      : schemaBlockReason === 'last_schema'
+        ? t('insp.schemaDeleteBlockedLast')
+        : schemaBlockReason === 'enum_referenced_outside'
+          ? t('insp.schemaDeleteBlockedEnumRef')
+          : undefined;
+  const enumBlockTitle =
+    enumRefCols.length > 0 ? t('insp.enumDeleteBlocked', { count: enumRefCols.length }) : undefined;
   const focusTargetId = o.kind === 'table' ? (resolveTopLevelTableId(model, o.id) ?? o.id) : null;
   const isFocusedTable = focusTargetId !== null && focusedTableId === focusTargetId;
+
+  const moreMenuItems: MenuItem[] = [];
+  if (o.kind === 'table' && !readOnly) {
+    if (onOpenSectionManager) {
+      moreMenuItems.push({
+        label: t('sec.manage'),
+        icon: <Layers size={16} aria-hidden="true" />,
+        onSelect: onOpenSectionManager,
+      });
+    }
+    moreMenuItems.push({
+      label: t('insp.deleteTable'),
+      icon: <Trash2 size={16} aria-hidden="true" />,
+      danger: true,
+      separatorBefore: Boolean(onOpenSectionManager),
+      onSelect: () => setConfirm(true),
+    });
+  } else if (canDeleteSequence) {
+    moreMenuItems.push({
+      label: t('insp.deleteSequence'),
+      icon: <Trash2 size={16} aria-hidden="true" />,
+      danger: true,
+      onSelect: () => {
+        if (ws.act('dropSequence', { id: o.id })) onSelect(null);
+      },
+    });
+  } else if (showSchemaMenu) {
+    moreMenuItems.push({
+      label: t('insp.deleteSchema'),
+      icon: <Trash2 size={16} aria-hidden="true" />,
+      danger: true,
+      disabled: schemaBlockReason !== null,
+      title: schemaBlockTitle,
+      onSelect: () => setConfirm(true),
+    });
+  } else if (showEnumMenu) {
+    moreMenuItems.push({
+      label: t('insp.deleteEnum'),
+      icon: <Trash2 size={16} aria-hidden="true" />,
+      danger: true,
+      disabled: enumRefCols.length > 0,
+      title: enumBlockTitle,
+      onSelect: () => setConfirm(true),
+    });
+  } else if (canDeleteExtension) {
+    moreMenuItems.push({
+      label: t('insp.deleteExtension'),
+      icon: <Trash2 size={16} aria-hidden="true" />,
+      danger: true,
+      onSelect: () => setConfirm(true),
+    });
+  }
 
   return (
     <>
@@ -3535,6 +3689,7 @@ const InspectorContent = ({
         <Icon size={16} aria-hidden="true" className="text-text-3" />
         <h2 className="min-w-0 flex-1 truncate font-mono text-[length:var(--fs-lg)] font-semibold">
           {schema &&
+            o.kind !== 'extension' &&
             (getDialect(model.dialect).capabilities.schemas ||
               schema !== getDialect(model.dialect).capabilities.defaultSchema) && (
               <span className="font-normal text-text-3">{schema}.</span>
@@ -3561,41 +3716,18 @@ const InspectorContent = ({
             />
           </IconButton>
         )}
-        {(canDelete || canDeleteSequence) && (
+        {moreMenuItems.length > 0 && (
           <Menu
             label={t('insp.more')}
             trigger={<Ellipsis size={16} aria-hidden="true" />}
-            items={[
-              ...(o.kind === 'table' && onOpenSectionManager
-                ? [
-                    {
-                      label: t('sec.manage'),
-                      icon: <Layers size={16} aria-hidden="true" />,
-                      onSelect: onOpenSectionManager,
-                    },
-                  ]
-                : []),
-              canDelete
-                ? {
-                    label: t('insp.deleteTable'),
-                    icon: <Trash2 size={16} aria-hidden="true" />,
-                    danger: true,
-                    separatorBefore: o.kind === 'table' && Boolean(onOpenSectionManager),
-                    onSelect: () => setConfirm(true),
-                  }
-                : {
-                    label: t('insp.deleteSequence'),
-                    icon: <Trash2 size={16} aria-hidden="true" />,
-                    danger: true,
-                    onSelect: () => {
-                      if (ws.act('dropSequence', { id: o.id })) onSelect(null);
-                    },
-                  },
-            ]}
+            items={moreMenuItems}
           />
         )}
       </div>
       <div className="min-h-0 flex-1 overflow-auto px-3.5 pt-3 pb-5">
+        {o.kind === 'schema' && (
+          <SchemaInspector key={o.id} schema={o} ws={ws} model={model} readOnly={readOnly} />
+        )}
         {o.kind === 'table' && (
           <TableInspector
             table={o}
@@ -3606,39 +3738,13 @@ const InspectorContent = ({
           />
         )}
         {o.kind === 'enum' && (
-          <fieldset disabled={readOnly} className="min-w-0 space-y-3 border-0 p-0">
-            <Labeled label={t('insp.name')}>
-              <Field
-                ws={ws}
-                label={t('insp.name')}
-                value={o.name}
-                basisIds={[o.id]}
-                mono
-                onCommit={(v, b) => ws.act('renameEnum', { id: o.id, name: v.trim() }, b)}
-              />
-            </Labeled>
-            <Section title={t('insp.values')} count={o.values.length}>
-              <ul className="flex list-none flex-wrap gap-1.5 p-0">
-                {o.values.map((v) => (
-                  <li key={v} className="chip font-mono">
-                    {v}
-                  </li>
-                ))}
-              </ul>
-              <Field
-                ws={ws}
-                label={t('insp.addValue')}
-                placeholder={t('insp.addValue')}
-                value=""
-                basisIds={[o.id]}
-                mono
-                onCommit={(v, b) => v.trim() && ws.act('addEnumValue', { id: o.id, value: v.trim() }, b)}
-              />
-            </Section>
-          </fieldset>
+          <EnumInspector key={o.id} enumObj={o} ws={ws} model={model} readOnly={readOnly} />
         )}
         {o.kind === 'sequence' && (
           <SequenceInspector key={o.id} sequence={o} ws={ws} model={model} readOnly={readOnly} />
+        )}
+        {o.kind === 'extension' && (
+          <ExtensionInspector key={o.id} extension={o} ws={ws} model={model} readOnly={readOnly} />
         )}
         {o.kind === 'opaque' && (
           <div className="space-y-3">
@@ -3649,7 +3755,7 @@ const InspectorContent = ({
           </div>
         )}
       </div>
-      {o.kind === 'table' && confirm && !readOnly && (
+      {canDelete && confirm && (
         <Modal
           open
           onClose={() => setConfirm(false)}
@@ -3676,6 +3782,92 @@ const InspectorContent = ({
           }
         >
           <p className="text-sm text-text-2">{t('insp.deleteTableHint')}</p>
+        </Modal>
+      )}
+      {o.kind === 'schema' && confirm && !readOnly && schemaBlockReason === null && (
+        <Modal
+          open
+          onClose={() => setConfirm(false)}
+          size="sm"
+          title={t('insp.deleteSchemaTitle', { name: o.name })}
+          footer={
+            <form
+              method="dialog"
+              className="flex w-full justify-end gap-2"
+              onSubmit={(e) => {
+                if ((e.nativeEvent as SubmitEvent).submitter?.getAttribute('value') === 'delete') {
+                  if (ws.act('dropSchema', { id: o.id })) onSelect(null);
+                }
+              }}
+            >
+              <button type="submit" value="cancel" className="btn" autoFocus>
+                {t('dlg.cancel')}
+              </button>
+              <button type="submit" value="delete" className="btn danger solid">
+                {t('insp.deleteSchema')}
+              </button>
+            </form>
+          }
+        >
+          <p className="text-sm text-text-2">
+            {t('insp.deleteSchemaHint', { count: schemaChildCounts(model, o.id).total })}
+          </p>
+        </Modal>
+      )}
+      {o.kind === 'enum' && confirm && !readOnly && enumRefCols.length === 0 && (
+        <Modal
+          open
+          onClose={() => setConfirm(false)}
+          size="sm"
+          title={t('insp.deleteEnumTitle', { name: o.name })}
+          footer={
+            <form
+              method="dialog"
+              className="flex w-full justify-end gap-2"
+              onSubmit={(e) => {
+                if ((e.nativeEvent as SubmitEvent).submitter?.getAttribute('value') === 'delete') {
+                  if (ws.act('dropEnum', { id: o.id })) onSelect(null);
+                }
+              }}
+            >
+              <button type="submit" value="cancel" className="btn" autoFocus>
+                {t('dlg.cancel')}
+              </button>
+              <button type="submit" value="delete" className="btn danger solid">
+                {t('insp.deleteEnum')}
+              </button>
+            </form>
+          }
+        >
+          <p className="text-sm text-text-2">{t('insp.deleteEnumHint')}</p>
+        </Modal>
+      )}
+      {o.kind === 'extension' && confirm && !readOnly && (
+        <Modal
+          open
+          onClose={() => setConfirm(false)}
+          size="sm"
+          title={t('insp.deleteExtensionTitle', { name: o.name })}
+          footer={
+            <form
+              method="dialog"
+              className="flex w-full justify-end gap-2"
+              onSubmit={(e) => {
+                if ((e.nativeEvent as SubmitEvent).submitter?.getAttribute('value') === 'delete') {
+                  if (ws.act('dropExtension', { id: o.id })) onSelect(null);
+                }
+              }}
+            >
+              <button type="submit" value="cancel" className="btn" autoFocus>
+                {t('dlg.cancel')}
+              </button>
+              <button type="submit" value="delete" className="btn danger solid">
+                {t('insp.deleteExtension')}
+              </button>
+            </form>
+          }
+        >
+          <p className="text-sm text-text-2">{t('insp.deleteExtensionHint')}</p>
         </Modal>
       )}
     </>
@@ -3716,7 +3908,7 @@ export const Inspector = memo(
       return <MultiSelection ids={multi} model={model} clip={ctx.clip} onClear={onClearMulti} />;
 
     const o = selected ? model.objects[selected] : undefined;
-    if (!o || !['table', 'enum', 'sequence', 'opaque'].includes(o.kind))
+    if (!o || !['schema', 'table', 'enum', 'sequence', 'extension', 'opaque'].includes(o.kind))
       return (
         <div className="p-4">
           <Empty

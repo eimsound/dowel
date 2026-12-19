@@ -336,6 +336,27 @@ describe('mutator 自由文本字段上限', () => {
     });
   });
 
+  test('createExtension.version 与 setEnumValues.values 受限于 MAX_TEXT_ARG_LENGTH', () => {
+    const { m, schema } = setup('pg');
+    const before = structuredClone(m);
+    expect(() =>
+      runMutator(m, 'createExtension', {
+        id: 'ext_over',
+        schema,
+        name: 'pg_trgm',
+        version: overLimit('1.6'),
+      }),
+    ).toThrow(tooLongMsg);
+    expect(m).toEqual(before);
+
+    runMutator(m, 'createEnum', { id: 'e_lim', schema, name: 'mood', values: ['ok'] });
+    const beforeEnum = structuredClone(m);
+    expect(() => runMutator(m, 'setEnumValues', { id: 'e_lim', values: [overLimit('ok')] })).toThrow(
+      tooLongMsg,
+    );
+    expect(m).toEqual(beforeEnum);
+  });
+
   test('IR Model.parse 仍兼容已有存量模型中的超长文本字段', () => {
     const { m, t } = setup('pg');
     runMutator(m, 'addColumn', { table: t, column: { id: 'c1', name: 'body', type: 'text' } });

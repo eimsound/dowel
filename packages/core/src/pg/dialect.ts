@@ -311,15 +311,30 @@ const validatePgModel = (m: Model): string[] => {
         break;
       case 'extension':
         claim('extension', o.name, o);
+        if (o.version !== null && o.version !== undefined && !o.version.trim()) {
+          errs.push(`extension ${o.name}：扩展版本不能为空字符串`);
+        }
         break;
       case 'opaque':
         claim(`opaque:${o.objType}:${o.parent}`, o.name, o);
         break;
       case 'enum':
         claim(`type:${o.parent}`, o.name, o);
+        for (const v of o.values) {
+          if (textEncoder.encode(v).length > PG_MAX_BYTES) {
+            errs.push(`enum ${o.name}：枚举值 ${v} 超出 PostgreSQL 长度上限（${PG_MAX_BYTES} 字节）`);
+          }
+        }
         break;
       case 'sequence':
         claim(`rel:${o.parent}`, o.name, o);
+        if (o.ownedBy !== null) {
+          const ownerCol = m.objects[o.ownedBy];
+          const ownerTable = ownerCol?.kind === 'column' ? m.objects[ownerCol.parent] : undefined;
+          if (ownerTable?.kind === 'table' && ownerTable.parent !== o.parent) {
+            errs.push(`sequence ${o.name}：归属列所在表与序列不在同一个 schema 中`);
+          }
+        }
         for (const err of validateSequenceOptions('pg', o.options)) {
           errs.push(`sequence ${o.name}：${err.message}`);
         }
