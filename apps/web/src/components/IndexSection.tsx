@@ -20,6 +20,7 @@ import {
   addExprElementToDraft,
   availableIncludeColumns,
   buildAddIndexArgs,
+  buildUpdateIndexArgs,
   draftFromIndex,
   emptyIndexDraft,
   formatIndexSummary,
@@ -37,7 +38,17 @@ import {
   updateElementInDraft,
   validateAndBuildIndexPayload,
 } from '../index-editor.ts';
-import { normalizeCommentInput } from '../key-meta-editor.ts';
+import {
+  buildAtomicEditOps,
+  buildCreateWithCommentOps,
+  buildKeyMetaOps,
+  dispatchAtomicOps,
+  draftFromKeyMeta,
+  emptyKeyMetaDraft,
+  isIndexDefUnchanged,
+  type KeyMetaDraft,
+  localizeKeyRenameError,
+} from '../key-meta-editor.ts';
 import type { Workspace } from '../workspace.ts';
 import { KeyCommentPreview, KeyMetaFields, KeyNameModeBadge } from './KeyMetaControls.tsx';
 import { cx, IconButton } from './ui.tsx';
@@ -80,8 +91,10 @@ export const IndexSection = ({
   const [prevTableId, setPrevTableId] = useState(table.id);
   const [mode, setMode] = useState<FormMode | null>(null);
   const [draft, setDraft] = useState<IndexFormDraft>(() => emptyIndexDraft(dialect));
+  const [metaDraft, setMetaDraft] = useState<KeyMetaDraft>(() => emptyKeyMetaDraft());
   const [addComment, setAddComment] = useState('');
   const [formErr, setFormErr] = useState<string | null>(null);
+  const [metaErr, setMetaErr] = useState<string | null>(null);
   const [fillFactorErr, setFillFactorErr] = useState<string | null>(null);
   const basisRef = useRef<Versions | undefined>(undefined);
 
@@ -89,8 +102,10 @@ export const IndexSection = ({
     setPrevTableId(table.id);
     setMode(null);
     setDraft(emptyIndexDraft(dialect));
+    setMetaDraft(emptyKeyMetaDraft());
     setAddComment('');
     setFormErr(null);
+    setMetaErr(null);
     setFillFactorErr(null);
   }
 
@@ -108,8 +123,10 @@ export const IndexSection = ({
 
   const openAdd = () => {
     setDraft(emptyIndexDraft(dialect));
+    setMetaDraft(emptyKeyMetaDraft());
     setAddComment('');
     setFormErr(null);
+    setMetaErr(null);
     setFillFactorErr(null);
     basisRef.current = undefined;
     setMode({ kind: 'add' });
@@ -117,8 +134,10 @@ export const IndexSection = ({
 
   const openEdit = (ix: Index) => {
     setDraft(draftFromIndex(dialect, ix));
+    setMetaDraft(draftFromKeyMeta(ix));
     setAddComment('');
     setFormErr(null);
+    setMetaErr(null);
     setFillFactorErr(null);
     basisRef.current = ws.client.basisOf([table.id, ix.id, ...cols.map((c) => c.id)]);
     setMode({ kind: 'edit', id: ix.id });
@@ -126,8 +145,10 @@ export const IndexSection = ({
 
   const closeForm = () => {
     setMode(null);
+    setMetaDraft(emptyKeyMetaDraft());
     setAddComment('');
     setFormErr(null);
+    setMetaErr(null);
     setFillFactorErr(null);
   };
 
@@ -172,32 +193,32 @@ export const IndexSection = ({
 
     if (activeMode.kind === 'add') {
       const id = newId();
-      const created = ws.act('addIndex', buildAddIndexArgs(id, table.id, res));
-      if (created) {
-        const comment = supportsObjectComment(dialect, 'index') ? normalizeCommentInput(addComment) : null;
-        if (comment !== null) ws.act('setComment', { id, comment });
-        closeForm();
-      } else {
-        setFormErr(t('insp.indexErrInvalid'));
-      }
+      const ops = buildCreateWithCommentOps(
+        dialect,
+        'index',
+        { name: 'addIndex', args: buildAddIndexArgs(id, table.id, res) },
+        id,
+        addComment,
+      );
+      if (dispatchAtomicOps(ws, ops)) closeForm();
+      else setFormErr(t('insp.indexErrInvalid'));
       return;
     }
 
-    const updated = ws.act(
-      'updateIndex',
-      {
-        id: activeMode.id,
-        elements: res.spec.elements,
-        unique: res.spec.unique,
-        method: res.spec.method,
-        include: res.spec.include ?? [],
-        where: res.spec.where ?? null,
-        nullsNotDistinct: res.spec.nullsNotDistinct ?? false,
-        ext: res.spec.ext ?? null,
-      },
-      basisRef.current,
-    );
-    if (updated) closeForm();
+    const target = indexes.find((ix) => ix.id === activeMode.id);
+    if (!target) {
+      closeForm();
+      return;
+    }
+    const metaRes = buildKeyMetaOps(model, target, metaDraft);
+    if (!metaRes.ok) {
+      setMetaErr(localizeKeyRenameError(metaRes.error, (k, opts) => (opts ? t(k, opts) : t(k))));
+      return;
+    }
+    const updateArgs = buildUpdateIndexArgs(activeMode.id, res);
+    const defOp = isIndexDefUnchanged(target, updateArgs) ? null : { name: 'updateIndex', args: updateArgs };
+    const ops = buildAtomicEditOps(defOp, metaRes.ops);
+    if (dispatchAtomicOps(ws, ops, basisRef.current)) closeForm();
     else setFormErr(t('insp.indexErrInvalid'));
   };
 
@@ -304,6 +325,7 @@ export const IndexSection = ({
 
       {activeMode && (
         <form
+          key={activeMode.kind === 'edit' ? activeMode.id : 'add'}
           className="space-y-2.5 rounded-sm border border-border bg-surface-2 p-2.5"
           onSubmit={(e) => {
             e.preventDefault();
@@ -315,7 +337,19 @@ export const IndexSection = ({
           </div>
 
           {activeMode.kind === 'edit' && editingIndexObj && (
-            <KeyMetaFields ws={ws} model={model} tableId={table.id} item={editingIndexObj} locked={locked} />
+            <KeyMetaFields
+              key={editingIndexObj.id}
+              model={model}
+              item={editingIndexObj}
+              draft={metaDraft}
+              error={metaErr}
+              locked={locked}
+              onChange={(next) => {
+                setMetaDraft(next);
+                if (metaErr) setMetaErr(null);
+                if (formErr) setFormErr(null);
+              }}
+            />
           )}
 
           {activeMode.kind === 'add' && (

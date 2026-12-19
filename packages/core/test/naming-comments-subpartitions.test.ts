@@ -10,9 +10,10 @@ import {
   createPartition,
   createSchema,
   createTable,
-  detectPublishedPartitionChange,
   detachPartition,
+  detectPublishedPartitionChange,
   type Dialect,
+  dropTable,
   emptyModel,
   type ForeignKey,
   type Index,
@@ -21,6 +22,7 @@ import {
   MutableModelIndex,
   type Obj,
   OverlayModelIndex,
+  plan,
   type PrimaryKey,
   renameKey,
   resetKeyName,
@@ -328,5 +330,54 @@ describe('Wave 8 (#229): Core 显式命名、对象注释与多级分区能力',
     expect(m.objects[cReg]?.comment).toBe('region code');
     setComment(m, cReg, null);
     expect(m.objects[cReg]?.comment).toBeNull();
+  });
+
+  test('PG 规划器 B2 & B3：四级子分区整体脱离/三级子树挂载、同版本脱离+删根表、新建根表+挂载已有分区表均可双向规划', () => {
+    // B2 detach: root -> l1 -> l2 -> l3, detachPartition(l1)
+    const d0 = emptyModel('pg');
+    const ds = createSchema(d0, 'public', 'ds');
+    const dRoot = createTable(d0, ds, 'logs', 'dr');
+    const dId = addColumn(d0, dRoot, { id: 'dc_id', name: 'id', type: 'bigint', notNull: true });
+    const dDay = addColumn(d0, dRoot, { id: 'dc_day', name: 'day', type: 'date', notNull: true });
+    const dReg = addColumn(d0, dRoot, { id: 'dc_reg', name: 'region', type: 'text', notNull: true });
+    const dTen = addColumn(d0, dRoot, { id: 'dc_ten', name: 'tenant', type: 'integer', notNull: true });
+    addPrimaryKey(d0, dRoot, [dId, dDay, dReg, dTen], 'dpk');
+    setPartitionBy(d0, dRoot, {
+      strategy: 'range',
+      keys: [{ column: dDay, expr: null, collation: null, opclass: null }],
+    });
+    const dL1 = createPartition(
+      d0,
+      dRoot,
+      'logs_2025',
+      "FOR VALUES FROM ('2025-01-01') TO ('2026-01-01')",
+      'dl1',
+    );
+    setPartitionBy(d0, dL1, {
+      strategy: 'list',
+      keys: [{ column: dReg, expr: null, collation: null, opclass: null }],
+    });
+    const dL2 = createPartition(d0, dL1, 'logs_2025_us', "FOR VALUES IN ('us')", 'dl2');
+    setPartitionBy(d0, dL2, {
+      strategy: 'hash',
+      keys: [{ column: dTen, expr: null, collation: null, opclass: null }],
+    });
+    createPartition(d0, dL2, 'logs_2025_us_0', 'FOR VALUES WITH (modulus 2, remainder 0)', 'dl3');
+
+    const d1 = structuredClone(d0);
+    detachPartition(d1, dL1);
+    expect(plan(d0, d1).some((s) => s.sql.includes('DETACH PARTITION'))).toBe(true);
+    expect(plan(d1, d0).some((s) => s.sql.includes('ATTACH PARTITION'))).toBe(true);
+
+    // B3 detach + drop root (and reverse = create root + attach existing partitioned table)
+    const b1 = structuredClone(d0);
+    detachPartition(b1, dL1);
+    dropTable(b1, dRoot);
+    expect(plan(d0, b1).some((s) => s.sql.includes('DROP TABLE'))).toBe(true);
+    const downSteps = plan(b1, d0);
+    expect(downSteps.some((s) => s.sql.includes('CREATE TABLE') && s.sql.includes('PARTITION BY'))).toBe(
+      true,
+    );
+    expect(downSteps.some((s) => s.sql.includes('ATTACH PARTITION'))).toBe(true);
   });
 });

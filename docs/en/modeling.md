@@ -193,10 +193,10 @@ Clicking Verify in shadow database runs two checks. Verification in the migratio
 
 ### PostgreSQL partitioned table editing {#pg-partitioning}
 
-- Create and edit declarative partitioned tables in the modeler with `RANGE`, `LIST`, or `HASH` strategies and column or expression partition keys, including operator classes and collations.
+- Create and edit declarative partitioned tables—including multi-level sub-partitions—in the modeler with `RANGE`, `LIST`, or `HASH` strategies and column or expression partition keys, including operator classes and collations, and configure sub-partitioning directly on child partitions.
 - Add, edit, and remove child partitions and bounds (`FOR VALUES FROM (...) TO (...)`, `FOR VALUES IN (...)`, `FOR VALUES WITH (modulus M, remainder R)`, and at most one `DEFAULT` partition per parent).
-- Attach an existing regular table as a partition (`ATTACH PARTITION`) or detach a partition into an independent regular table (`DETACH PARTITION`).
-- Because PostgreSQL forbids changing partitioning strategy in place, published partitioned tables lock the strategy field as read-only. Multi-level sub-partitions display as read-only badges in the properties panel. Primary keys and unique constraints on partitioned tables must include all partition key columns, and tables with expression partition keys cannot define primary keys or unique constraints.
+- Attach an existing regular table or compatible standalone partitioned table as a partition (`ATTACH PARTITION`), or detach a partition (along with its nested sub-partition subtree) into an independent table (`DETACH PARTITION`).
+- Because PostgreSQL forbids changing partitioning strategy or keys in place, published partitioned tables (including published sub-partitions) display an incompatibility warning if their strategy or keys are modified. Primary keys and unique constraints on partitioned tables must include all partition key columns, and tables with expression partition keys cannot define primary keys or unique constraints.
 
 ### General modeling boundaries {#modeling-limits}
 

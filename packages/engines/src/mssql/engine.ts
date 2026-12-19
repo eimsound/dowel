@@ -1,5 +1,5 @@
 // MSSQL EngineAdapter 实现（SQL Server 2019 / 2022 / 2025）。
-import { mssqlIdent, mssqlMajorOf, mssqlQualified, mssqlTokenize } from '@dowel/core';
+import { mssqlIdent, mssqlLiteral, mssqlMajorOf, mssqlQualified, mssqlTokenize } from '@dowel/core';
 
 import {
   type AppliedTimeouts,
@@ -86,7 +86,7 @@ export const stripMssqlImportNoise = (sql: string): string => {
 /**
  * 清空 MSSQL 影子库中全部非系统对象（保留 dbo 与系统 schema）：
  * - 安全护栏：拒绝清空任何系统库（master/tempdb/model/msdb）；若连接挂载了 shadowGuard，严格校验当前 DB_NAME() 与 dowel_shadow 扩展属性；
- * - 依赖顺序：数据库级触发器 → 外键 → 表级触发器 → 视图/存储过程/函数 → 表 → 序列 → 同义词 → 用户类型 → 非 dbo 用户 schema（含 dowel）。
+ * - 依赖顺序：数据库级触发器 → 外键 → 表级触发器 → 视图/存储过程/函数 → 表 → 序列 → 同义词 → 用户类型 → 非 dbo 用户 schema（含 dowel）→ 清理保留 schema（dbo）上的 MS_Description。
  */
 export const resetMssqlShadow = async (db: Db): Promise<void> => {
   const [ctx] = await db.query<{ dbName: string | null }>(`SELECT DB_NAME() AS dbName`);
@@ -275,6 +275,22 @@ export const resetMssqlShadow = async (db: Db): Promise<void> => {
   );
   for (const s of schemas) {
     await db.exec(`DROP SCHEMA ${mssqlIdent(s.name)}`);
+  }
+
+  // 8. 清理保留内置 schema（如 dbo）上残留的 MS_Description 扩展属性，避免后续验证重复添加报错或产生幽灵 diff
+  const preservedSchemaDescs = await db.query<{ name: string }>(
+    `SELECT s.name
+       FROM sys.extended_properties ep
+       JOIN sys.schemas s ON s.schema_id = ep.major_id
+      WHERE ep.class = 3 AND ep.minor_id = 0 AND ep.name = N'MS_Description'
+        AND s.schema_id < 16384
+        AND s.name NOT IN (N'sys', N'INFORMATION_SCHEMA', N'guest', N'cdc')
+        AND s.name NOT LIKE N'db[_]%'`,
+  );
+  for (const s of preservedSchemaDescs) {
+    await db.exec(
+      `EXEC sys.sp_dropextendedproperty @name = N'MS_Description', @level0type = N'SCHEMA', @level0name = ${mssqlLiteral(s.name)}`,
+    );
   }
 };
 

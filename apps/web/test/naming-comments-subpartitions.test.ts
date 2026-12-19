@@ -6,12 +6,14 @@ import {
   addPrimaryKey,
   addUnique,
   buildModelIndex,
+  type Check,
   createEnum,
   createPartition,
   createSchema,
   createTable,
   type Dialect,
   emptyModel,
+  type ForeignKey,
   type Index,
   type Model,
   type PrimaryKey,
@@ -21,6 +23,7 @@ import {
   type Table,
   type Unique,
 } from '@dowel/core';
+import { emptyRoomState, memoryStore, Room } from '@dowel/sync';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -29,13 +32,49 @@ import { afterEach, describe, expect, test } from 'vitest';
 
 import { EnumInspector } from '../src/components/EnumInspector.tsx';
 import { Inspector } from '../src/components/Inspector.tsx';
+import { KeyMetaFields } from '../src/components/KeyMetaControls.tsx';
 import { Sidebar } from '../src/components/Sidebar.tsx';
+import {
+  buildAddCheckArgs,
+  buildAddForeignKeyArgs,
+  buildAddUniqueArgs,
+  buildUpdateCheckArgs,
+  buildUpdateUniqueArgs,
+  draftFromCheck,
+  draftFromUnique,
+  emptyCheckDraft,
+  emptyForeignKeyDraft,
+  emptyUniqueDraft,
+  selectForeignKeyRefTable,
+  toggleUniqueColumn,
+  updateForeignKeyPair,
+  validateAndBuildCheckPayload,
+  validateAndBuildForeignKeyPayload,
+  validateAndBuildUniquePayload,
+} from '../src/constraint-editor.ts';
 import i18n from '../src/i18n.ts';
 import {
+  buildAddIndexArgs,
+  buildUpdateIndexArgs,
+  draftFromIndex,
+  emptyIndexDraft,
+  toggleColumnInDraft,
+  validateAndBuildIndexPayload,
+} from '../src/index-editor.ts';
+import {
+  buildAtomicEditOps,
+  buildCreateWithCommentOps,
+  buildKeyMetaOps,
   canEditKeyMeta,
+  dispatchAtomicOps,
+  draftFromKeyMeta,
+  isCheckDefUnchanged,
+  isIndexDefUnchanged,
+  isUniqueDefUnchanged,
   localizeKeyRenameError,
   normalizeCommentInput,
   validateKeyRename,
+  validateKeyRenameDraft,
 } from '../src/key-meta-editor.ts';
 import { compatibleAttachTables } from '../src/partition-editor.ts';
 import { ProjectProvider } from '../src/project.tsx';
@@ -426,5 +465,325 @@ describe('Wave 8 (#229): Web 约束/索引命名、注释能力门控与多级�
     expect(html).not.toContain('自动推导');
     expect(html).not.toContain('显式');
     expect(html).toContain('编辑主键 PK_orders');
+  });
+
+  test('B1 + Polish #1/#2/#3：编辑索引与约束时定义+改名+注释单批原子提交，无自冲突且仅 1 条历史记录', async () => {
+    const m = emptyModel('pg');
+    const s = createSchema(m, 'public', 's1');
+    const tId = createTable(m, s, 'orders', 't1');
+    const cId = addColumn(m, tId, { id: 'c_id', name: 'id', type: 'bigint', notNull: true });
+    const cCode = addColumn(m, tId, { id: 'c_code', name: 'code', type: 'text', notNull: true });
+    const cAmt = addColumn(m, tId, { id: 'c_amt', name: 'amount', type: 'integer', notNull: true });
+    addPrimaryKey(m, tId, [cId], 'pk1');
+    const ixId = addIndex(m, tId, [{ column: cCode }], {}, 'ix1');
+    const uqId = addUnique(m, tId, [cCode], false, 'uq1');
+    const ckId = addCheck(m, tId, 'amount > 0', 'ck1');
+
+    // 使用真实 Room 验证服务端并发冲突检测：打开表单时记录 basis，提交时绝不触发自冲突
+    const room = new Room(emptyRoomState(structuredClone(m)), memoryStore());
+    const ws = new Workspace('proj-b1-atomic');
+    const sent: unknown[] = [];
+    const inFlight: Promise<void>[] = [];
+    ws.client.send = (msg) => {
+      sent.push(msg);
+      if (msg.t === 'op') {
+        inFlight.push(
+          room.handle(ws.client.id, 'Alice', msg).then((outs) => {
+            for (const out of outs) {
+              if (out.to === ws.client.id || out.to === '*') ws.client.receive(out.msg);
+            }
+          }),
+        );
+      }
+    };
+    const flush = async () => {
+      await Promise.all(inFlight.splice(0));
+    };
+    ws.client.receive({
+      t: 'snapshot',
+      model: structuredClone(room.model),
+      versions: { ...room.versions },
+      seq: room.seq,
+      lastProcessed: 0,
+    });
+    ws.client.online = true;
+    ws.client.ready = true;
+
+    const table = ws.client.view.objects[tId] as Table;
+    const ix0 = ws.client.view.objects[ixId] as Index;
+    const ixBasis = ws.client.basisOf([tId, ixId, cId, cCode, cAmt]);
+
+    // 1. 索引同时改定义（unique: true）、显式改名、加注释 -> 单条 batch op，服务端一次接受，无自冲突
+    const ixDraft = { ...draftFromIndex('pg', ix0), unique: true };
+    const ixMetaDraft = {
+      ...draftFromKeyMeta(ix0),
+      name: 'ix_orders_code_uniq',
+      comment: 'unique code lookup',
+    };
+    const ixPayload = validateAndBuildIndexPayload(ws.client.view, table, ixDraft, {
+      mode: 'edit',
+      editingId: ixId,
+    });
+    expect(ixPayload.ok).toBe(true);
+    const ixMetaRes = buildKeyMetaOps(ws.client.view, ix0, ixMetaDraft);
+    expect(ixMetaRes.ok).toBe(true);
+    if (ixPayload.ok && ixMetaRes.ok) {
+      const updateArgs = buildUpdateIndexArgs(ixId, ixPayload);
+      expect(isIndexDefUnchanged(ix0, updateArgs)).toBe(false);
+      const ops = buildAtomicEditOps({ name: 'updateIndex', args: updateArgs }, ixMetaRes.ops);
+      expect(ops.map((o) => o.name)).toEqual(['updateIndex', 'renameKey', 'setComment']);
+      expect(dispatchAtomicOps(ws, ops, ixBasis)).toBe(true);
+    }
+    await flush();
+
+    expect(sent).toHaveLength(1);
+    expect((sent[0] as { op: { name: string } }).op.name).toBe('batch');
+    expect(ws.client.notices).toEqual([]);
+    expect(room.seq).toBe(1);
+    const ixAfter = room.model.objects[ixId] as Index;
+    expect(ixAfter.unique).toBe(true);
+    expect(ixAfter.name).toBe('ix_orders_code_uniq');
+    expect(ixAfter.nameMode).toBe('explicit');
+    expect(ixAfter.comment).toBe('unique code lookup');
+
+    // 2. 索引同时改列 + 点击“恢复推导名” + 修改注释 -> updateIndex 先执行，resetKeyName 按新列重算推导名
+    const ixBasis2 = ws.client.basisOf([tId, ixId, cId, cCode, cAmt]);
+    const ix1 = ws.client.view.objects[ixId] as Index;
+    const ixDraft2 = toggleColumnInDraft(
+      toggleColumnInDraft(draftFromIndex('pg', ix1), cCode, false, undefined, 'pg'),
+      cAmt,
+      true,
+      undefined,
+      'pg',
+    );
+    const ixMetaDraft2 = { ...draftFromKeyMeta(ix1), name: '', resetToDerived: true, comment: 'by amount' };
+    const ixPayload2 = validateAndBuildIndexPayload(ws.client.view, table, ixDraft2, {
+      mode: 'edit',
+      editingId: ixId,
+    });
+    const ixMetaRes2 = buildKeyMetaOps(ws.client.view, ix1, ixMetaDraft2);
+    expect(ixPayload2.ok && ixMetaRes2.ok).toBe(true);
+    if (ixPayload2.ok && ixMetaRes2.ok) {
+      const ops = buildAtomicEditOps(
+        { name: 'updateIndex', args: buildUpdateIndexArgs(ixId, ixPayload2) },
+        ixMetaRes2.ops,
+      );
+      expect(ops.map((o) => o.name)).toEqual(['updateIndex', 'resetKeyName', 'setComment']);
+      expect(dispatchAtomicOps(ws, ops, ixBasis2)).toBe(true);
+    }
+    await flush();
+    expect(room.seq).toBe(2);
+    expect(ws.client.notices).toEqual([]);
+    const ixReset = room.model.objects[ixId] as Index;
+    expect(ixReset.nameMode).toBe('derived');
+    expect(ixReset.name).toContain('amount');
+    expect(ixReset.comment).toBe('by amount');
+
+    // 3. 约束（Unique & Check）同时改定义 + 改名 + 改注释 -> 单条 batch op，无自冲突；仅改元数据时不发无意义 update*
+    const uq0 = ws.client.view.objects[uqId] as Unique;
+    const uqBasis = ws.client.basisOf([tId, uqId, cId, cCode, cAmt]);
+    const uqDraft = { ...draftFromUnique(uq0), nullsNotDistinct: true };
+    const uqMetaDraft = { ...draftFromKeyMeta(uq0), name: 'uq_orders_code_nnd', comment: 'nnd unique' };
+    const uqPayload = validateAndBuildUniquePayload(ws.client.view, table, uqDraft, {
+      mode: 'edit',
+      editingId: uqId,
+    });
+    const uqMetaRes = buildKeyMetaOps(ws.client.view, uq0, uqMetaDraft);
+    expect(uqPayload.ok && uqMetaRes.ok).toBe(true);
+    if (uqPayload.ok && uqMetaRes.ok) {
+      const updateArgs = buildUpdateUniqueArgs(uqId, uqPayload);
+      expect(isUniqueDefUnchanged(uq0, updateArgs)).toBe(false);
+      const ops = buildAtomicEditOps({ name: 'updateUnique', args: updateArgs }, uqMetaRes.ops);
+      expect(ops.map((o) => o.name)).toEqual(['updateUnique', 'renameKey', 'setComment']);
+      expect(dispatchAtomicOps(ws, ops, uqBasis)).toBe(true);
+    }
+    await flush();
+    expect(room.seq).toBe(3);
+    expect(ws.client.notices).toEqual([]);
+    const uqAfter = room.model.objects[uqId] as Unique;
+    expect(uqAfter.nullsNotDistinct).toBe(true);
+    expect(uqAfter.name).toBe('uq_orders_code_nnd');
+    expect(uqAfter.nameMode).toBe('explicit');
+    expect(uqAfter.comment).toBe('nnd unique');
+
+    // 仅改 Check 注释（定义未变）-> 省略 updateCheck，直发单条 setComment
+    const ck0 = ws.client.view.objects[ckId] as Check;
+    const ckBasis = ws.client.basisOf([ckId, tId, cId, cCode, cAmt]);
+    const ckPayload = validateAndBuildCheckPayload(ws.client.view, table, draftFromCheck(ck0), {
+      mode: 'edit',
+    });
+    const ckMetaRes = buildKeyMetaOps(ws.client.view, ck0, {
+      ...draftFromKeyMeta(ck0),
+      comment: 'positive amount only',
+    });
+    expect(ckPayload.ok && ckMetaRes.ok).toBe(true);
+    if (ckPayload.ok && ckMetaRes.ok) {
+      const updateArgs = buildUpdateCheckArgs(ckId, ckPayload);
+      expect(isCheckDefUnchanged(ck0, updateArgs)).toBe(true);
+      const ops = buildAtomicEditOps(null, ckMetaRes.ops);
+      expect(ops.map((o) => o.name)).toEqual(['setComment']);
+      expect(dispatchAtomicOps(ws, ops, ckBasis)).toBe(true);
+    }
+    await flush();
+    expect(room.seq).toBe(4);
+    expect((room.model.objects[ckId] as Check).comment).toBe('positive amount only');
+  });
+
+  test('Polish #2：从编辑非法/重名草稿的索引 A 切换到索引 B 时，B 显示自身干净名称且零错误泄漏', () => {
+    const m = emptyModel('pg');
+    const s = createSchema(m, 'public', 's1');
+    const tId = createTable(m, s, 'orders', 't1');
+    const cCode = addColumn(m, tId, { id: 'c_code', name: 'code', type: 'text', notNull: true });
+    const cAmt = addColumn(m, tId, { id: 'c_amt', name: 'amount', type: 'integer', notNull: true });
+    const ixAId = addIndex(m, tId, [{ column: cCode }], { name: 'ix_alpha' }, 'ix_a');
+    const ixBId = addIndex(m, tId, [{ column: cAmt }], { name: 'ix_beta' }, 'ix_b');
+
+    const ixA = m.objects[ixAId] as Index;
+    const ixB = m.objects[ixBId] as Index;
+
+    // 在索引 A 上输入已被 B 占用的名称 -> 触发重名错误
+    const badDraftA = { ...draftFromKeyMeta(ixA), name: 'ix_beta' };
+    const errA = validateKeyRenameDraft(m, ixA, badDraftA);
+    expect(errA).toEqual({ code: 'duplicate_name', name: 'ix_beta' });
+    const errMsgA = localizeKeyRenameError(errA!, (k, p) => (p ? i18n.t(k, p) : i18n.t(k)));
+
+    const htmlA = renderToStaticMarkup(
+      createElement(
+        I18nextProvider,
+        { i18n },
+        createElement(KeyMetaFields, {
+          key: ixA.id,
+          model: m,
+          item: ixA,
+          draft: badDraftA,
+          error: errMsgA,
+          locked: false,
+          onChange: () => {},
+        }),
+      ),
+    );
+    expect(htmlA).toContain(errMsgA);
+
+    // 切换到编辑索引 B：草稿与错误均重置为 B 的干净状态
+    const cleanDraftB = draftFromKeyMeta(ixB);
+    expect(validateKeyRenameDraft(m, ixB, cleanDraftB)).toBeNull();
+    const htmlB = renderToStaticMarkup(
+      createElement(
+        I18nextProvider,
+        { i18n },
+        createElement(KeyMetaFields, {
+          key: ixB.id,
+          model: m,
+          item: ixB,
+          draft: cleanDraftB,
+          error: null,
+          locked: false,
+          onChange: () => {},
+        }),
+      ),
+    );
+    expect(htmlB).toContain('value="ix_beta"');
+    expect(htmlB).not.toContain(errMsgA);
+    expect(htmlB).not.toContain('hint error');
+  });
+
+  test('Polish #3：新建带注释的索引与约束通过单个原子 batch op 提交（单步撤销）', () => {
+    const m = emptyModel('pg');
+    const s = createSchema(m, 'public', 's1');
+    const tId = createTable(m, s, 'orders', 't1');
+    const cId = addColumn(m, tId, { id: 'c_id', name: 'id', type: 'bigint', notNull: true });
+    const cCode = addColumn(m, tId, { id: 'c_code', name: 'code', type: 'text', notNull: true });
+    const cAmt = addColumn(m, tId, { id: 'c_amt', name: 'amount', type: 'integer', notNull: true });
+    addPrimaryKey(m, tId, [cId], 'pk1');
+
+    const ws = new Workspace('proj-create-comment-atomic');
+    ws.client.receive({ t: 'snapshot', model: m, versions: {}, seq: 1, lastProcessed: 0 });
+    const table = ws.client.view.objects[tId] as Table;
+
+    // 1. 新建带注释的索引 -> pending 仅增加 1 条 batch op
+    const ixDraft = {
+      ...toggleColumnInDraft(emptyIndexDraft('pg'), cCode, true, undefined, 'pg'),
+      name: 'ix_orders_code_new',
+    };
+    const ixRes = validateAndBuildIndexPayload(ws.client.view, table, ixDraft, { mode: 'add' });
+    expect(ixRes.ok).toBe(true);
+    if (ixRes.ok) {
+      const ops = buildCreateWithCommentOps(
+        'pg',
+        'index',
+        { name: 'addIndex', args: buildAddIndexArgs('ix_new', tId, ixRes) },
+        'ix_new',
+        'new index note',
+      );
+      expect(ops.map((o) => o.name)).toEqual(['addIndex', 'setComment']);
+      expect(dispatchAtomicOps(ws, ops)).toBe(true);
+    }
+    expect(ws.client.pending).toHaveLength(1);
+    expect(ws.client.pending[0]!.name).toBe('batch');
+    expect((ws.client.view.objects['ix_new'] as Index).comment).toBe('new index note');
+
+    // 2. 新建带注释的 Unique 约束 -> pending 仅再增加 1 条 batch op
+    const uqDraft = { ...toggleUniqueColumn(emptyUniqueDraft(), cCode, true), name: 'uq_orders_code_new' };
+    const uqRes = validateAndBuildUniquePayload(ws.client.view, table, uqDraft, { mode: 'add' });
+    expect(uqRes.ok).toBe(true);
+    if (uqRes.ok) {
+      const ops = buildCreateWithCommentOps(
+        'pg',
+        'unique',
+        { name: 'addUnique', args: buildAddUniqueArgs('uq_new', tId, uqRes) },
+        'uq_new',
+        'new unique note',
+      );
+      expect(ops.map((o) => o.name)).toEqual(['addUnique', 'setComment']);
+      expect(dispatchAtomicOps(ws, ops)).toBe(true);
+    }
+    expect(ws.client.pending).toHaveLength(2);
+    expect(ws.client.pending[1]!.name).toBe('batch');
+    expect((ws.client.view.objects['uq_new'] as Unique).comment).toBe('new unique note');
+
+    // 3. 新建带注释的 Check 约束 -> pending 仅再增加 1 条 batch op
+    const ckDraft = { ...emptyCheckDraft(), name: 'ck_orders_amt_new', expr: 'amount >= 0' };
+    const ckRes = validateAndBuildCheckPayload(ws.client.view, table, ckDraft, { mode: 'add' });
+    expect(ckRes.ok).toBe(true);
+    if (ckRes.ok) {
+      const ops = buildCreateWithCommentOps(
+        'pg',
+        'check',
+        { name: 'addCheck', args: buildAddCheckArgs('ck_new', tId, ckRes) },
+        'ck_new',
+        'new check note',
+      );
+      expect(ops.map((o) => o.name)).toEqual(['addCheck', 'setComment']);
+      expect(dispatchAtomicOps(ws, ops)).toBe(true);
+    }
+    expect(ws.client.pending).toHaveLength(3);
+    expect(ws.client.pending[2]!.name).toBe('batch');
+    expect((ws.client.view.objects['ck_new'] as Check).comment).toBe('new check note');
+
+    // 4. 新建带注释的 ForeignKey 约束 -> pending 仅再增加 1 条 batch op
+    const refTId = createTable(m, s, 'accounts', 't_acc');
+    const refId = addColumn(m, refTId, { id: 'acc_id', name: 'id', type: 'bigint', notNull: true });
+    addPrimaryKey(m, refTId, [refId], 'pk_acc');
+    ws.client.receive({ t: 'snapshot', model: m, versions: {}, seq: 2, lastProcessed: 0 });
+    const table2 = ws.client.view.objects[tId] as Table;
+    let fkDraft = selectForeignKeyRefTable(ws.client.view, emptyForeignKeyDraft(), refTId);
+    fkDraft = { ...updateForeignKeyPair(fkDraft, 0, { column: cId }), name: 'fk_orders_acc_new' };
+    const fkRes = validateAndBuildForeignKeyPayload(ws.client.view, table2, fkDraft, { mode: 'add' });
+    expect(fkRes.ok).toBe(true);
+    if (fkRes.ok) {
+      const ops = buildCreateWithCommentOps(
+        'pg',
+        'foreignKey',
+        { name: 'addForeignKey', args: buildAddForeignKeyArgs('fk_new', tId, fkRes) },
+        'fk_new',
+        'new fk note',
+      );
+      expect(ops.map((o) => o.name)).toEqual(['addForeignKey', 'setComment']);
+      expect(dispatchAtomicOps(ws, ops)).toBe(true);
+    }
+    expect(ws.client.pending).toHaveLength(4);
+    expect(ws.client.pending[3]!.name).toBe('batch');
+    expect((ws.client.view.objects['fk_new'] as ForeignKey).comment).toBe('new fk note');
+    expect(cAmt).toBe('c_amt');
   });
 });

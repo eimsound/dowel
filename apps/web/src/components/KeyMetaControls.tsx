@@ -1,4 +1,4 @@
-// 约束与索引共享的命名状态徽标、显式改名 / 恢复推导名控件与对象注释输入框。
+// 约束与索引共享的命名状态徽标、受控显式改名 / 恢复推导名控件与对象注释输入框（随外层表单原子提交，无失焦提前提交）。
 import {
   type Dialect,
   type KeyKind,
@@ -6,17 +6,17 @@ import {
   supportsKeyExplicitName,
   supportsObjectComment,
 } from '@dowel/core';
+import { type KeyboardEvent, useId } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import {
-  type KeyMetaTarget,
-  type KeyMetaTranslator,
-  localizeKeyRenameError,
-  normalizeCommentInput,
-  validateKeyRename,
-} from '../key-meta-editor.ts';
-import type { Workspace } from '../workspace.ts';
-import { Field, Labeled } from './InspectorField.tsx';
+import type { KeyMetaDraft, KeyMetaTarget } from '../key-meta-editor.ts';
+import { Labeled } from './InspectorField.tsx';
+
+const guardImeEnter = (e: KeyboardEvent<HTMLInputElement>) => {
+  if (e.key === 'Enter' && e.nativeEvent.isComposing) {
+    e.preventDefault();
+  }
+};
 
 /** 列表行上的紧凑命名模式徽标（仅在方言支持该对象显式命名时显示） */
 export const KeyNameModeBadge = ({
@@ -55,26 +55,32 @@ export const KeyCommentPreview = ({
   );
 };
 
-/** 编辑表单内的约束/索引命名（renameKey / resetKeyName）与注释（setComment）控件 */
+/** 编辑表单内的受控约束/索引命名（renameKey / resetKeyName）与注释（setComment）草稿字段 */
 export const KeyMetaFields = ({
-  ws,
   model,
-  tableId,
   item,
+  draft,
+  error,
   locked,
+  onChange,
 }: {
-  ws: Workspace;
   model: Model;
-  tableId: string;
   item: KeyMetaTarget;
+  draft: KeyMetaDraft;
+  error: string | null;
   locked: boolean;
+  onChange: (next: KeyMetaDraft) => void;
 }) => {
   const { t } = useTranslation();
+  const errId = useId();
   const canRename = supportsKeyExplicitName(model.dialect, item.kind);
   const canComment = supportsObjectComment(model.dialect, item.kind);
   if (!canRename && !canComment) return null;
 
-  const tr: KeyMetaTranslator = (key, params) => (params ? t(key, params) : t(key));
+  const effectiveMode = draft.resetToDerived ? 'derived' : item.nameMode;
+  const nameLabel = item.kind === 'index' ? t('insp.indexNameLabel') : t('insp.keyName');
+  const resetPlaceholder =
+    item.kind === 'index' ? t('insp.indexNamePlaceholder') : t('insp.constraintNamePlaceholder');
 
   return (
     <div className="space-y-2">
@@ -82,69 +88,58 @@ export const KeyMetaFields = ({
         <div className="field">
           <div className="flex items-center justify-between gap-1.5">
             <span className="label m-0" aria-hidden="true">
-              {item.kind === 'index' ? t('insp.indexNameLabel') : t('insp.keyName')}
+              {nameLabel}
             </span>
             <span className="flex items-center gap-1">
-              <KeyNameModeBadge dialect={model.dialect} kind={item.kind} nameMode={item.nameMode} />
-              {item.nameMode === 'explicit' && !locked && (
+              <KeyNameModeBadge dialect={model.dialect} kind={item.kind} nameMode={effectiveMode} />
+              {item.nameMode === 'explicit' && !draft.resetToDerived && !locked && (
                 <button
                   type="button"
                   className="btn ghost sm"
                   aria-label={t('insp.keyNameResetLabel', { name: item.name })}
-                  onClick={() =>
-                    ws.act('resetKeyName', { id: item.id }, ws.client.basisOf([tableId, item.id]))
-                  }
+                  onClick={() => onChange({ ...draft, name: '', resetToDerived: true })}
                 >
                   {t('insp.keyNameReset')}
                 </button>
               )}
             </span>
           </div>
-          <Field
-            ws={ws}
+          <input
+            type="text"
             name={`keyName_${item.id}`}
-            label={`${item.kind === 'index' ? t('insp.indexNameLabel') : t('insp.keyName')} ${item.name}`}
-            value={item.name}
-            basisIds={[tableId, item.id]}
-            mono
+            aria-label={`${nameLabel} ${item.name}`}
+            aria-invalid={error ? true : undefined}
+            aria-describedby={error ? errId : undefined}
+            className="input font-mono"
+            placeholder={draft.resetToDerived ? resetPlaceholder : undefined}
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
             disabled={locked}
-            validate={(trimmed) => {
-              if (!trimmed) {
-                return item.nameMode === 'explicit' ? null : t('insp.keyRenameErrEmpty');
-              }
-              const err = validateKeyRename(model, item, trimmed);
-              return err ? localizeKeyRenameError(err, tr) : null;
-            }}
-            onCommit={(v, b) => {
-              const trimmed = v.trim();
-              if (!trimmed) {
-                if (item.nameMode === 'explicit') {
-                  ws.act('resetKeyName', { id: item.id }, b);
-                }
-                return;
-              }
-              if (trimmed === item.name && item.nameMode === 'explicit') return;
-              ws.act('renameKey', { id: item.id, name: trimmed }, b);
-            }}
+            value={draft.name}
+            onKeyDown={guardImeEnter}
+            onChange={(e) => onChange({ ...draft, name: e.target.value, resetToDerived: false })}
           />
+          {error && (
+            <p id={errId} className="hint error m-0">
+              {error}
+            </p>
+          )}
         </div>
       )}
 
       {canComment && (
         <Labeled label={t('insp.comment')}>
-          <Field
-            ws={ws}
+          <input
+            type="text"
             name={`keyComment_${item.id}`}
-            label={`${t('insp.comment')} ${item.name}`}
+            aria-label={`${t('insp.comment')} ${item.name}`}
+            className="input"
             placeholder={t('insp.commentPlaceholder')}
-            value={item.comment ?? ''}
-            basisIds={[item.id]}
             disabled={locked}
-            onCommit={(v, b) => {
-              const next = normalizeCommentInput(v);
-              if (next === (item.comment ?? null)) return;
-              ws.act('setComment', { id: item.id, comment: next }, b);
-            }}
+            value={draft.comment}
+            onKeyDown={guardImeEnter}
+            onChange={(e) => onChange({ ...draft, comment: e.target.value })}
           />
         </Labeled>
       )}

@@ -64,7 +64,20 @@ import {
   validateAndBuildForeignKeyPayload,
   validateAndBuildUniquePayload,
 } from '../constraint-editor.ts';
-import { canEditKeyMeta, normalizeCommentInput } from '../key-meta-editor.ts';
+import {
+  buildAtomicEditOps,
+  buildCreateWithCommentOps,
+  buildKeyMetaOps,
+  canEditKeyMeta,
+  dispatchAtomicOps,
+  draftFromKeyMeta,
+  emptyKeyMetaDraft,
+  isCheckDefUnchanged,
+  isForeignKeyDefUnchanged,
+  isUniqueDefUnchanged,
+  type KeyMetaDraft,
+  localizeKeyRenameError,
+} from '../key-meta-editor.ts';
 import type { Workspace } from '../workspace.ts';
 import { Field } from './InspectorField.tsx';
 import { KeyCommentPreview, KeyMetaFields, KeyNameModeBadge } from './KeyMetaControls.tsx';
@@ -122,8 +135,10 @@ export const ConstraintSection = ({
   const [uniqueDraft, setUniqueDraft] = useState<UniqueFormDraft>(() => emptyUniqueDraft());
   const [checkDraft, setCheckDraft] = useState<CheckFormDraft>(() => emptyCheckDraft());
   const [fkDraft, setFkDraft] = useState<ForeignKeyFormDraft>(() => emptyForeignKeyDraft());
+  const [metaDraft, setMetaDraft] = useState<KeyMetaDraft>(() => emptyKeyMetaDraft());
   const [addComment, setAddComment] = useState('');
   const [formErr, setFormErr] = useState<string | null>(null);
+  const [metaErr, setMetaErr] = useState<string | null>(null);
   const [pkErr, setPkErr] = useState<string | null>(null);
   const basisRef = useRef<Versions | undefined>(undefined);
 
@@ -134,8 +149,10 @@ export const ConstraintSection = ({
     setUniqueDraft(emptyUniqueDraft());
     setCheckDraft(emptyCheckDraft());
     setFkDraft(emptyForeignKeyDraft());
+    setMetaDraft(emptyKeyMetaDraft());
     setAddComment('');
     setFormErr(null);
+    setMetaErr(null);
     setPkErr(null);
   }
 
@@ -155,13 +172,17 @@ export const ConstraintSection = ({
 
   const closeForm = () => {
     setMode(null);
+    setMetaDraft(emptyKeyMetaDraft());
     setAddComment('');
     setFormErr(null);
+    setMetaErr(null);
   };
 
   const openAdd = (target: 'check' | 'unique' | 'fk') => {
     setFormErr(null);
+    setMetaErr(null);
     setPkErr(null);
+    setMetaDraft(emptyKeyMetaDraft());
     setAddComment('');
     if (target === 'check') {
       setCheckDraft(emptyCheckDraft());
@@ -177,13 +198,18 @@ export const ConstraintSection = ({
   };
 
   const openEditPk = (targetPk: PrimaryKey) => {
+    setMetaDraft(draftFromKeyMeta(targetPk));
+    setMetaErr(null);
     setFormErr(null);
     setPkErr(null);
+    basisRef.current = ws.client.basisOf([table.id, targetPk.id]);
     setMode({ kind: 'edit', target: 'pk', id: targetPk.id });
   };
 
   const openEditUnique = (u: Unique) => {
     setUniqueDraft(draftFromUnique(u));
+    setMetaDraft(draftFromKeyMeta(u));
+    setMetaErr(null);
     setFormErr(null);
     basisRef.current = ws.client.basisOf([table.id, u.id, ...cols.map((c) => c.id)]);
     setMode({ kind: 'edit', target: 'unique', id: u.id });
@@ -191,6 +217,8 @@ export const ConstraintSection = ({
 
   const openEditCheck = (ck: Check) => {
     setCheckDraft(draftFromCheck(ck));
+    setMetaDraft(draftFromKeyMeta(ck));
+    setMetaErr(null);
     setFormErr(null);
     basisRef.current = ws.client.basisOf([ck.id, ...tableIds]);
     setMode({ kind: 'edit', target: 'check', id: ck.id });
@@ -198,9 +226,26 @@ export const ConstraintSection = ({
 
   const openEditFk = (fk: ForeignKey) => {
     setFkDraft(draftFromForeignKey(model, fk));
+    setMetaDraft(draftFromKeyMeta(fk));
+    setMetaErr(null);
     setFormErr(null);
     basisRef.current = ws.client.basisOf([table.id, fk.id, fk.refTable, ...cols.map((c) => c.id)]);
     setMode({ kind: 'edit', target: 'fk', id: fk.id });
+  };
+
+  const handleSubmitPk = () => {
+    if (!activeMode || activeMode.target !== 'pk') return;
+    if (!pk || pk.id !== activeMode.id) {
+      closeForm();
+      return;
+    }
+    const metaRes = buildKeyMetaOps(model, pk, metaDraft);
+    if (!metaRes.ok) {
+      setMetaErr(localizeKeyRenameError(metaRes.error, tr));
+      return;
+    }
+    if (dispatchAtomicOps(ws, metaRes.ops, basisRef.current)) closeForm();
+    else setFormErr(t('insp.constraintErrInvalid'));
   };
 
   const handleReorderPk = (index: number, delta: -1 | 1) => {
@@ -228,18 +273,31 @@ export const ConstraintSection = ({
     }
     if (activeMode.kind === 'add') {
       const id = newId();
-      const ok = ws.act('addCheck', buildAddCheckArgs(id, table.id, res), basisRef.current);
-      if (ok) {
-        const comment = supportsObjectComment(dialect, 'check') ? normalizeCommentInput(addComment) : null;
-        if (comment !== null) ws.act('setComment', { id, comment });
-        closeForm();
-      } else {
-        setFormErr(t('insp.constraintErrInvalid'));
-      }
+      const ops = buildCreateWithCommentOps(
+        dialect,
+        'check',
+        { name: 'addCheck', args: buildAddCheckArgs(id, table.id, res) },
+        id,
+        addComment,
+      );
+      if (dispatchAtomicOps(ws, ops, basisRef.current)) closeForm();
+      else setFormErr(t('insp.constraintErrInvalid'));
       return;
     }
-    const ok = ws.act('updateCheck', buildUpdateCheckArgs(activeMode.id, res), basisRef.current);
-    if (ok) closeForm();
+    const target = checks.find((x) => x.id === activeMode.id);
+    if (!target) {
+      closeForm();
+      return;
+    }
+    const metaRes = buildKeyMetaOps(model, target, metaDraft);
+    if (!metaRes.ok) {
+      setMetaErr(localizeKeyRenameError(metaRes.error, tr));
+      return;
+    }
+    const updateArgs = buildUpdateCheckArgs(activeMode.id, res);
+    const defOp = isCheckDefUnchanged(target, updateArgs) ? null : { name: 'updateCheck', args: updateArgs };
+    const ops = buildAtomicEditOps(defOp, metaRes.ops);
+    if (dispatchAtomicOps(ws, ops, basisRef.current)) closeForm();
     else setFormErr(t('insp.constraintErrInvalid'));
   };
 
@@ -257,18 +315,33 @@ export const ConstraintSection = ({
     }
     if (activeMode.kind === 'add') {
       const id = newId();
-      const ok = ws.act('addUnique', buildAddUniqueArgs(id, table.id, res));
-      if (ok) {
-        const comment = supportsObjectComment(dialect, 'unique') ? normalizeCommentInput(addComment) : null;
-        if (comment !== null) ws.act('setComment', { id, comment });
-        closeForm();
-      } else {
-        setFormErr(t('insp.constraintErrInvalid'));
-      }
+      const ops = buildCreateWithCommentOps(
+        dialect,
+        'unique',
+        { name: 'addUnique', args: buildAddUniqueArgs(id, table.id, res) },
+        id,
+        addComment,
+      );
+      if (dispatchAtomicOps(ws, ops)) closeForm();
+      else setFormErr(t('insp.constraintErrInvalid'));
       return;
     }
-    const ok = ws.act('updateUnique', buildUpdateUniqueArgs(activeMode.id, res), basisRef.current);
-    if (ok) closeForm();
+    const target = uniques.find((x) => x.id === activeMode.id);
+    if (!target) {
+      closeForm();
+      return;
+    }
+    const metaRes = buildKeyMetaOps(model, target, metaDraft);
+    if (!metaRes.ok) {
+      setMetaErr(localizeKeyRenameError(metaRes.error, tr));
+      return;
+    }
+    const updateArgs = buildUpdateUniqueArgs(activeMode.id, res);
+    const defOp = isUniqueDefUnchanged(target, updateArgs)
+      ? null
+      : { name: 'updateUnique', args: updateArgs };
+    const ops = buildAtomicEditOps(defOp, metaRes.ops);
+    if (dispatchAtomicOps(ws, ops, basisRef.current)) closeForm();
     else setFormErr(t('insp.constraintErrInvalid'));
   };
 
@@ -281,20 +354,33 @@ export const ConstraintSection = ({
     }
     if (activeMode.kind === 'add') {
       const id = newId();
-      const ok = ws.act('addForeignKey', buildAddForeignKeyArgs(id, table.id, res));
-      if (ok) {
-        const comment = supportsObjectComment(dialect, 'foreignKey')
-          ? normalizeCommentInput(addComment)
-          : null;
-        if (comment !== null) ws.act('setComment', { id, comment });
-        closeForm();
-      } else {
-        setFormErr(t('insp.constraintErrInvalid'));
-      }
+      const ops = buildCreateWithCommentOps(
+        dialect,
+        'foreignKey',
+        { name: 'addForeignKey', args: buildAddForeignKeyArgs(id, table.id, res) },
+        id,
+        addComment,
+      );
+      if (dispatchAtomicOps(ws, ops)) closeForm();
+      else setFormErr(t('insp.constraintErrInvalid'));
       return;
     }
-    const ok = ws.act('updateForeignKey', buildUpdateForeignKeyArgs(activeMode.id, res), basisRef.current);
-    if (ok) closeForm();
+    const target = fks.find((x) => x.id === activeMode.id);
+    if (!target) {
+      closeForm();
+      return;
+    }
+    const metaRes = buildKeyMetaOps(model, target, metaDraft);
+    if (!metaRes.ok) {
+      setMetaErr(localizeKeyRenameError(metaRes.error, tr));
+      return;
+    }
+    const updateArgs = buildUpdateForeignKeyArgs(activeMode.id, res);
+    const defOp = isForeignKeyDefUnchanged(target, updateArgs)
+      ? null
+      : { name: 'updateForeignKey', args: updateArgs };
+    const ops = buildAtomicEditOps(defOp, metaRes.ops);
+    if (dispatchAtomicOps(ws, ops, basisRef.current)) closeForm();
     else setFormErr(t('insp.constraintErrInvalid'));
   };
 
@@ -693,24 +779,48 @@ export const ConstraintSection = ({
       {totalCount === 0 && !activeMode && <p className="hint">{t('insp.noConstraints')}</p>}
 
       {activeMode?.target === 'pk' && pk && (
-        <div className="space-y-2.5 rounded-sm border border-border bg-surface-2 p-2.5">
+        <form
+          key={pk.id}
+          className="space-y-2.5 rounded-sm border border-border bg-surface-2 p-2.5"
+          onSubmit={(e) => {
+            e.preventDefault();
+            handleSubmitPk();
+          }}
+        >
           <div className="text-xs font-semibold text-text-2">{t('insp.editPk')}</div>
-          <KeyMetaFields ws={ws} model={model} tableId={table.id} item={pk} locked={locked} />
-          <div className="flex justify-end">
+          <KeyMetaFields
+            key={pk.id}
+            model={model}
+            item={pk}
+            draft={metaDraft}
+            error={metaErr}
+            locked={locked}
+            onChange={(next) => {
+              setMetaDraft(next);
+              if (metaErr) setMetaErr(null);
+              if (formErr) setFormErr(null);
+            }}
+          />
+          {formErr && <p className="hint error m-0">{formErr}</p>}
+          <div className="flex justify-end gap-1.5">
             <button
               type="button"
               className="btn ghost"
               onMouseDown={(e) => e.preventDefault()}
               onClick={closeForm}
             >
-              {t('dlg.close')}
+              {t('dlg.cancel')}
+            </button>
+            <button type="submit" className="btn primary">
+              {t('insp.savePk')}
             </button>
           </div>
-        </div>
+        </form>
       )}
 
       {activeMode?.target === 'check' && (
         <form
+          key={activeMode.kind === 'edit' ? activeMode.id : 'add-check'}
           className="space-y-2.5 rounded-sm border border-border bg-surface-2 p-2.5"
           onSubmit={(e) => {
             e.preventDefault();
@@ -722,7 +832,19 @@ export const ConstraintSection = ({
           </div>
 
           {activeMode.kind === 'edit' && editingCheckObj && (
-            <KeyMetaFields ws={ws} model={model} tableId={table.id} item={editingCheckObj} locked={locked} />
+            <KeyMetaFields
+              key={editingCheckObj.id}
+              model={model}
+              item={editingCheckObj}
+              draft={metaDraft}
+              error={metaErr}
+              locked={locked}
+              onChange={(next) => {
+                setMetaDraft(next);
+                if (metaErr) setMetaErr(null);
+                if (formErr) setFormErr(null);
+              }}
+            />
           )}
 
           {activeMode.kind === 'add' && (
@@ -826,6 +948,7 @@ export const ConstraintSection = ({
 
       {activeMode?.target === 'unique' && (
         <form
+          key={activeMode.kind === 'edit' ? activeMode.id : 'add-unique'}
           className="space-y-2.5 rounded-sm border border-border bg-surface-2 p-2.5"
           onSubmit={(e) => {
             e.preventDefault();
@@ -837,7 +960,19 @@ export const ConstraintSection = ({
           </div>
 
           {activeMode.kind === 'edit' && editingUniqueObj && (
-            <KeyMetaFields ws={ws} model={model} tableId={table.id} item={editingUniqueObj} locked={locked} />
+            <KeyMetaFields
+              key={editingUniqueObj.id}
+              model={model}
+              item={editingUniqueObj}
+              draft={metaDraft}
+              error={metaErr}
+              locked={locked}
+              onChange={(next) => {
+                setMetaDraft(next);
+                if (metaErr) setMetaErr(null);
+                if (formErr) setFormErr(null);
+              }}
+            />
           )}
 
           {activeMode.kind === 'add' && (
@@ -1020,6 +1155,7 @@ export const ConstraintSection = ({
 
       {activeMode?.target === 'fk' && (
         <form
+          key={activeMode.kind === 'edit' ? activeMode.id : 'add-fk'}
           className="space-y-2.5 rounded-sm border border-border bg-surface-2 p-2.5"
           onSubmit={(e) => {
             e.preventDefault();
@@ -1031,7 +1167,19 @@ export const ConstraintSection = ({
           </div>
 
           {activeMode.kind === 'edit' && editingFkObj && (
-            <KeyMetaFields ws={ws} model={model} tableId={table.id} item={editingFkObj} locked={locked} />
+            <KeyMetaFields
+              key={editingFkObj.id}
+              model={model}
+              item={editingFkObj}
+              draft={metaDraft}
+              error={metaErr}
+              locked={locked}
+              onChange={(next) => {
+                setMetaDraft(next);
+                if (metaErr) setMetaErr(null);
+                if (formErr) setFormErr(null);
+              }}
+            />
           )}
 
           {activeMode.kind === 'add' && (

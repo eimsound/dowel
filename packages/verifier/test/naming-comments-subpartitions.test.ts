@@ -25,6 +25,7 @@ import {
   createSequence,
   createTable,
   detachPartition,
+  dropTable,
   emptyModel,
   type PrimaryKey,
   renameKey,
@@ -35,7 +36,7 @@ import {
   setPartitionBy,
   validate,
 } from '@dowel/core';
-import { openSqliteDb } from '@dowel/engines';
+import { openSqliteDb, resetMssqlShadow } from '@dowel/engines';
 import { beforeAll, describe, expect, test } from 'vitest';
 
 import { createTestMssqlDb, getMssqlAdminUrl, MSSQL_VERSION } from '../../../test/mssql.ts';
@@ -232,6 +233,173 @@ describe('Wave 8 (#229) 四方言真实引擎闭环验证', () => {
       expect(r12.upDiff).toEqual([]);
       expect(r12.downDiff).toEqual([]);
     }, 60_000);
+
+    test('B2 脱离四级子分区子树（root -> l1 -> l2 -> l3，detachPartition(l1)）双向 0-diff', async () => {
+      const m0 = emptyModel('pg');
+      const s = createSchema(m0, 'public', 's_pub');
+      const root = createTable(m0, s, 'logs', 't_root');
+      const cId = addColumn(m0, root, { id: 'c_id', name: 'id', type: 'bigint', notNull: true });
+      const cDay = addColumn(m0, root, { id: 'c_day', name: 'day', type: 'date', notNull: true });
+      const cReg = addColumn(m0, root, { id: 'c_reg', name: 'region', type: 'text', notNull: true });
+      const cTenant = addColumn(m0, root, { id: 'c_ten', name: 'tenant', type: 'integer', notNull: true });
+      addPrimaryKey(m0, root, [cId, cDay, cReg, cTenant], 'pk_root');
+      setPartitionBy(m0, root, {
+        strategy: 'range',
+        keys: [{ column: cDay, expr: null, collation: null, opclass: null }],
+      });
+
+      const l1 = createPartition(
+        m0,
+        root,
+        'logs_2025',
+        "FOR VALUES FROM ('2025-01-01') TO ('2026-01-01')",
+        't_l1',
+      );
+      setPartitionBy(m0, l1, {
+        strategy: 'list',
+        keys: [{ column: cReg, expr: null, collation: null, opclass: null }],
+      });
+      const l2 = createPartition(m0, l1, 'logs_2025_us', "FOR VALUES IN ('us')", 't_l2');
+      setPartitionBy(m0, l2, {
+        strategy: 'hash',
+        keys: [{ column: cTenant, expr: null, collation: null, opclass: null }],
+      });
+      const l3 = createPartition(
+        m0,
+        l2,
+        'logs_2025_us_0',
+        'FOR VALUES WITH (modulus 2, remainder 0)',
+        't_l3',
+      );
+      addIndex(m0, l3, [{ column: cId }], {}, 'ix_l3_local');
+      expect(validate(m0)).toEqual([]);
+
+      const m1 = structuredClone(m0);
+      detachPartition(m1, l1);
+      expect(validate(m1)).toEqual([]);
+
+      const r = await verify(db(), m0, m1);
+      expect(r.upDiff).toEqual([]);
+      expect(r.downDiff).toEqual([]);
+    }, 60_000);
+
+    test('B2 挂载独立三级分区子树（x(LIST) -> x1(HASH) -> x2，attachPartition(root, x)）双向 0-diff', async () => {
+      const m0 = emptyModel('pg');
+      const s = createSchema(m0, 'public', 's_pub');
+      const root = createTable(m0, s, 'events', 't_root');
+      const rId = addColumn(m0, root, { id: 'r_id', name: 'id', type: 'bigint', notNull: true });
+      const rDay = addColumn(m0, root, { id: 'r_day', name: 'day', type: 'date', notNull: true });
+      const rReg = addColumn(m0, root, { id: 'r_reg', name: 'region', type: 'text', notNull: true });
+      const rTen = addColumn(m0, root, { id: 'r_ten', name: 'tenant', type: 'integer', notNull: true });
+      addPrimaryKey(m0, root, [rId, rDay, rReg, rTen], 'pk_root');
+      setPartitionBy(m0, root, {
+        strategy: 'range',
+        keys: [{ column: rDay, expr: null, collation: null, opclass: null }],
+      });
+
+      const x = createTable(m0, s, 'events_2026', 't_x');
+      const xId = addColumn(m0, x, { id: 'x_id', name: 'id', type: 'bigint', notNull: true });
+      const xDay = addColumn(m0, x, { id: 'x_day', name: 'day', type: 'date', notNull: true });
+      const xReg = addColumn(m0, x, { id: 'x_reg', name: 'region', type: 'text', notNull: true });
+      const xTen = addColumn(m0, x, { id: 'x_ten', name: 'tenant', type: 'integer', notNull: true });
+      addPrimaryKey(m0, x, [xId, xDay, xReg, xTen], 'pk_x');
+      setPartitionBy(m0, x, {
+        strategy: 'list',
+        keys: [{ column: xReg, expr: null, collation: null, opclass: null }],
+      });
+      const x1 = createPartition(m0, x, 'events_2026_eu', "FOR VALUES IN ('eu')", 't_x1');
+      setPartitionBy(m0, x1, {
+        strategy: 'hash',
+        keys: [{ column: xTen, expr: null, collation: null, opclass: null }],
+      });
+      const x2 = createPartition(
+        m0,
+        x1,
+        'events_2026_eu_0',
+        'FOR VALUES WITH (modulus 2, remainder 0)',
+        't_x2',
+      );
+      addIndex(m0, x2, [{ column: xId }], {}, 'ix_x2_local');
+      expect(validate(m0)).toEqual([]);
+
+      const m1 = structuredClone(m0);
+      attachPartition(m1, root, x, "FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')");
+      expect(validate(m1)).toEqual([]);
+
+      const r = await verify(db(), m0, m1);
+      expect(r.upDiff).toEqual([]);
+      expect(r.downDiff).toEqual([]);
+    }, 60_000);
+
+    test('B3 同版本脱离中间分区表并删除根父表（detachPartition(mid) + dropTable(root)）双向 0-diff', async () => {
+      const m0 = emptyModel('pg');
+      const s = createSchema(m0, 'public', 's_pub');
+      const root = createTable(m0, s, 'archive_root', 't_root');
+      const cId = addColumn(m0, root, { id: 'c_id', name: 'id', type: 'bigint', notNull: true });
+      const cDay = addColumn(m0, root, { id: 'c_day', name: 'day', type: 'date', notNull: true });
+      const cReg = addColumn(m0, root, { id: 'c_reg', name: 'region', type: 'text', notNull: true });
+      addPrimaryKey(m0, root, [cId, cDay, cReg], 'pk_root');
+      setPartitionBy(m0, root, {
+        strategy: 'range',
+        keys: [{ column: cDay, expr: null, collation: null, opclass: null }],
+      });
+
+      const mid = createPartition(
+        m0,
+        root,
+        'archive_2025',
+        "FOR VALUES FROM ('2025-01-01') TO ('2026-01-01')",
+        't_mid',
+      );
+      setPartitionBy(m0, mid, {
+        strategy: 'list',
+        keys: [{ column: cReg, expr: null, collation: null, opclass: null }],
+      });
+      createPartition(m0, mid, 'archive_2025_us', "FOR VALUES IN ('us')", 't_leaf');
+      expect(validate(m0)).toEqual([]);
+
+      const m1 = structuredClone(m0);
+      detachPartition(m1, mid);
+      dropTable(m1, root);
+      expect(validate(m1)).toEqual([]);
+
+      const r = await verify(db(), m0, m1);
+      expect(r.upDiff).toEqual([]);
+      expect(r.downDiff).toEqual([]);
+    }, 60_000);
+
+    test('B3 同版本新建根分区表并挂载已有分区表（createTable(root) + attachPartition(root, existingSubPart)）双向 0-diff', async () => {
+      const m0 = emptyModel('pg');
+      const s = createSchema(m0, 'public', 's_pub');
+      const sub = createTable(m0, s, 'telemetry_2026', 't_sub');
+      const sId = addColumn(m0, sub, { id: 's_id', name: 'id', type: 'bigint', notNull: true });
+      const sDay = addColumn(m0, sub, { id: 's_day', name: 'day', type: 'date', notNull: true });
+      const sReg = addColumn(m0, sub, { id: 's_reg', name: 'region', type: 'text', notNull: true });
+      addPrimaryKey(m0, sub, [sId, sDay, sReg], 'pk_sub');
+      setPartitionBy(m0, sub, {
+        strategy: 'list',
+        keys: [{ column: sReg, expr: null, collation: null, opclass: null }],
+      });
+      createPartition(m0, sub, 'telemetry_2026_us', "FOR VALUES IN ('us')", 't_leaf');
+      expect(validate(m0)).toEqual([]);
+
+      const m1 = structuredClone(m0);
+      const root = createTable(m1, s, 'telemetry', 't_root');
+      const rId = addColumn(m1, root, { id: 'r_id', name: 'id', type: 'bigint', notNull: true });
+      const rDay = addColumn(m1, root, { id: 'r_day', name: 'day', type: 'date', notNull: true });
+      const rReg = addColumn(m1, root, { id: 'r_reg', name: 'region', type: 'text', notNull: true });
+      addPrimaryKey(m1, root, [rId, rDay, rReg], 'pk_root');
+      setPartitionBy(m1, root, {
+        strategy: 'range',
+        keys: [{ column: rDay, expr: null, collation: null, opclass: null }],
+      });
+      attachPartition(m1, root, sub, "FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')");
+      expect(validate(m1)).toEqual([]);
+
+      const r = await verify(db(), m0, m1);
+      expect(r.upDiff).toEqual([]);
+      expect(r.downDiff).toEqual([]);
+    }, 60_000);
   });
 
   describe.skipIf(!MYSQL_URL)('MySQL 真实引擎闭环（#229）', () => {
@@ -384,6 +552,67 @@ describe('Wave 8 (#229) 四方言真实引擎闭环验证', () => {
         const r12 = await verify(handle.db, v1, v2);
         expect(r12.upDiff).toEqual([]);
         expect(r12.downDiff).toEqual([]);
+      } finally {
+        await handle.close();
+      }
+    }, 120_000);
+
+    test('B4 保留内置 schema dbo 的 MS_Description 注释增改删闭环 0-diff，且 resetMssqlShadow 彻底清理残留属性', async (ctx) => {
+      if (!adminUrl) {
+        ctx.skip();
+        return;
+      }
+      const handle = await createTestMssqlDb('ver_w8_mssql_dbo');
+      try {
+        const m0 = emptyModel('mssql');
+        const dbo = createSchema(m0, 'dbo', 's_dbo');
+        expect(validate(m0)).toEqual([]);
+
+        // m0 -> m1：给内置 dbo 添加注释
+        const m1 = structuredClone(m0);
+        setComment(m1, dbo, 'default dbo schema note');
+        expect(validate(m1)).toEqual([]);
+        const r01 = await verify(handle.db, m0, m1);
+        expect(r01.upDiff).toEqual([]);
+        expect(r01.downDiff).toEqual([]);
+
+        // m1 -> m2：修改 dbo 注释
+        const m2 = structuredClone(m1);
+        setComment(m2, dbo, 'default dbo schema note v2');
+        expect(validate(m2)).toEqual([]);
+        const r12 = await verify(handle.db, m1, m2);
+        expect(r12.upDiff).toEqual([]);
+        expect(r12.downDiff).toEqual([]);
+
+        // m2 -> m3：清空 dbo 注释为 null
+        const m3 = structuredClone(m2);
+        setComment(m3, dbo, null);
+        expect(validate(m3)).toEqual([]);
+        const r23 = await verify(handle.db, m2, m3);
+        expect(r23.upDiff).toEqual([]);
+        expect(r23.downDiff).toEqual([]);
+
+        // verify(m2, m3) 结束于回滚后的 m2 状态（dbo 上仍带 MS_Description）；验证 resetMssqlShadow 会彻底清理
+        const beforeReset = await handle.db.query<{ name: string }>(
+          `SELECT s.name
+             FROM sys.extended_properties ep
+             JOIN sys.schemas s ON s.schema_id = ep.major_id
+            WHERE ep.class = 3 AND ep.minor_id = 0 AND ep.name = N'MS_Description' AND s.name = N'dbo'`,
+        );
+        expect(beforeReset).toEqual([{ name: 'dbo' }]);
+        await resetMssqlShadow(handle.db);
+        const rows = await handle.db.query<{ name: string }>(
+          `SELECT s.name
+             FROM sys.extended_properties ep
+             JOIN sys.schemas s ON s.schema_id = ep.major_id
+            WHERE ep.class = 3 AND ep.minor_id = 0 AND ep.name = N'MS_Description' AND s.name = N'dbo'`,
+        );
+        expect(rows).toEqual([]);
+
+        // 再次验证 m0 -> m1，绝不再触发 Property 'MS_Description' already exists for 'dbo'
+        const rAgain = await verify(handle.db, m0, m1);
+        expect(rAgain.upDiff).toEqual([]);
+        expect(rAgain.downDiff).toEqual([]);
       } finally {
         await handle.close();
       }
