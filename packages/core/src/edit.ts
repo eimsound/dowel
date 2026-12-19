@@ -1244,10 +1244,7 @@ export const attachPartition = (m: Model, parentId: string, childId: string, bou
     if (
       ancUniques.some(
         (au) =>
-          Boolean(au.nullsNotDistinct) === Boolean(u.nullsNotDistinct) &&
-          Boolean(au.deferrable) === Boolean(u.deferrable) &&
-          Boolean(au.initiallyDeferred) === Boolean(u.initiallyDeferred) &&
-          deepEqual(au.columns, mappedCols),
+          Boolean(au.nullsNotDistinct) === Boolean(u.nullsNotDistinct) && deepEqual(au.columns, mappedCols),
       )
     ) {
       absorbedIds.add(u.id);

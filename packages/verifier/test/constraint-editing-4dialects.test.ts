@@ -14,6 +14,7 @@ import {
   addIndex,
   addPrimaryKey,
   addUnique,
+  attachPartition,
   type Check,
   computeVersionEngineDiff,
   createPartition,
@@ -504,6 +505,46 @@ describe('四方言真实引擎约束高级选项与原地编辑闭环验证（#
         chain: [cv1, cv2],
       });
       expect(dr.status).toBe('ok');
+    }, 60_000);
+
+    test('R2-1: PG attachPartition 吸收子表唯一约束不看 DEFERRABLE 差异（双向均零差异）', async () => {
+      const conn = db();
+      for (const [label, parentDef, childDef] of [
+        ['parent_deferrable', true, false],
+        ['child_deferrable', false, true],
+      ] as const) {
+        const m0 = emptyModel('pg');
+        const s = createSchema(m0, 'public');
+        const pt = createTable(m0, s, `pt_${label}`, `t_pt_${label}`);
+        const pA = addColumn(m0, pt, { id: `pa_${label}`, name: 'a', type: 'integer', notNull: true });
+        const pB = addColumn(m0, pt, { id: `pb_${label}`, name: 'b', type: 'integer', notNull: true });
+        setPartitionBy(m0, pt, {
+          strategy: 'range',
+          keys: [{ column: pA, expr: null, opclass: null, collation: null }],
+        });
+        addUnique(m0, pt, [pA, pB], false, `uq_pt_${label}`, undefined, {
+          deferrable: parentDef,
+          initiallyDeferred: parentDef,
+        });
+
+        const xx = createTable(m0, s, `xx_${label}`, `t_xx_${label}`);
+        const xA = addColumn(m0, xx, { id: `xa_${label}`, name: 'a', type: 'integer', notNull: true });
+        const xB = addColumn(m0, xx, { id: `xb_${label}`, name: 'b', type: 'integer', notNull: true });
+        const uqChild = addUnique(m0, xx, [xA, xB], false, `uq_xx_${label}`, undefined, {
+          deferrable: childDef,
+          initiallyDeferred: childDef,
+        });
+
+        const m1 = structuredClone(m0);
+        attachPartition(m1, pt, xx, 'FOR VALUES FROM (0) TO (100)');
+        // 子表唯一约束被父表唯一约束吸收，不再独立保留
+        expect(m1.objects[uqChild]).toBeUndefined();
+        expect(validate(m1)).toEqual([]);
+
+        const r = await verify(conn, m0, m1);
+        expect(r.upDiff).toEqual([]);
+        expect(r.downDiff).toEqual([]);
+      }
     }, 60_000);
   });
 

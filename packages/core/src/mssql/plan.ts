@@ -38,7 +38,6 @@ export type MssqlPlanOptions = PlanOptions;
 const clone = clonePlain;
 const fresh = <T extends Obj>(o: T): T => ({ ...clonePlain(o), comment: null });
 const same = deepEqual;
-const pick = <T extends object>(o: T, keys: (keyof T)[]) => keys.map((k) => o[k]);
 
 const FK_ACTION: Record<ForeignKey['onDelete'], string> = {
   noAction: 'NO ACTION',
@@ -199,8 +198,16 @@ const definition = (o: Obj, m: Model): unknown => {
       return [o.columns, isMssqlPkClustered(m, o)];
     case 'unique':
       return [o.columns, Boolean(o.ext?.mssql?.clustered)];
-    case 'foreignKey':
-      return pick(o, ['columns', 'refTable', 'refColumns', 'onDelete', 'onUpdate']);
+    case 'foreignKey': {
+      const normAction = (a: string) => (a === 'restrict' ? 'noAction' : a);
+      return {
+        columns: o.columns,
+        refTable: o.refTable,
+        refColumns: o.refColumns,
+        onDelete: normAction(o.onDelete),
+        onUpdate: normAction(o.onUpdate),
+      };
+    }
     case 'check':
       return o.expr;
     case 'index':
