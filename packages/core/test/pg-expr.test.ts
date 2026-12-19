@@ -917,4 +917,45 @@ describe('PG 表达式列引用提取：保留字、EXTRACT、AT TIME ZONE 与�
       'CASE WHEN a > 0 THEN end_at ELSE 0 END',
     );
   });
+
+  test('上下文跳过 IS [NOT] JSON / DOCUMENT / NORMALIZED 谓词关键字，同时保留同名真实列引用', () => {
+    expect(columnRefs('s IS JSON').map((t) => t.text)).toEqual(['s']);
+    expect(columnRefs('s IS NOT JSON').map((t) => t.text)).toEqual(['s']);
+    expect(columnRefs('s IS JSON VALUE').map((t) => t.text)).toEqual(['s']);
+    expect(columnRefs('s IS JSON ARRAY').map((t) => t.text)).toEqual(['s']);
+    expect(columnRefs('s IS JSON SCALAR').map((t) => t.text)).toEqual(['s']);
+    expect(columnRefs('s IS JSON OBJECT WITH UNIQUE KEYS').map((t) => t.text)).toEqual(['s']);
+    expect(columnRefs('s IS NOT JSON OBJECT WITHOUT UNIQUE KEYS').map((t) => t.text)).toEqual(['s']);
+    expect(columnRefs('s IS JSON WITH UNIQUE').map((t) => t.text)).toEqual(['s']);
+    expect(columnRefs('x IS DOCUMENT').map((t) => t.text)).toEqual(['x']);
+    expect(columnRefs('x IS NOT DOCUMENT').map((t) => t.text)).toEqual(['x']);
+    expect(columnRefs('s IS NORMALIZED').map((t) => t.text)).toEqual(['s']);
+    expect(columnRefs('s IS NOT NORMALIZED').map((t) => t.text)).toEqual(['s']);
+    expect(columnRefs('s IS NFC NORMALIZED').map((t) => t.text)).toEqual(['s']);
+    expect(columnRefs('s IS NOT NFKD NORMALIZED').map((t) => t.text)).toEqual(['s']);
+
+    // 正向：非谓词位置的 json / document / normalized / nfc / object / keys 仍是真实列引用
+    expect(columnRefs('json + document + normalized + nfc + object + keys').map((t) => t.text)).toEqual([
+      'json',
+      'document',
+      'normalized',
+      'nfc',
+      'object',
+      'keys',
+    ]);
+    expect(columnRefs('json IS JSON OBJECT WITH UNIQUE KEYS').map((t) => t.text)).toEqual(['json']);
+    expect(columnRefs('document IS DOCUMENT').map((t) => t.text)).toEqual(['document']);
+    expect(columnRefs('normalized IS NFC NORMALIZED').map((t) => t.text)).toEqual(['normalized']);
+
+    expect(renameInExpr('json IS JSON OBJECT WITH UNIQUE KEYS', 'json', 'payload')).toBe(
+      'payload IS JSON OBJECT WITH UNIQUE KEYS',
+    );
+    expect(renameInExpr('s IS JSON OBJECT WITH UNIQUE KEYS', 'object', 'obj')).toBe(
+      's IS JSON OBJECT WITH UNIQUE KEYS',
+    );
+    expect(renameInExpr('document IS DOCUMENT', 'document', 'doc')).toBe('doc IS DOCUMENT');
+    expect(renameInExpr('normalized IS NFC NORMALIZED', 'normalized', 'norm_txt')).toBe(
+      'norm_txt IS NFC NORMALIZED',
+    );
+  });
 });

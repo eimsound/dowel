@@ -16,14 +16,19 @@ import {
   dropColumn,
   dropTable,
   emptyModel,
+  MSSQL_EXPR_RESERVED_KEYWORDS,
+  MYSQL_EXPR_RESERVED_KEYWORDS,
+  PG_EXPR_RESERVED_KEYWORDS,
   pgMajorOf,
   pgSerialOf,
+  renameColumn,
   runMacro,
   setDefault,
   setGenerated,
   setMssqlInferredNotNull,
   setNotNull,
   setSequenceOwnedBy,
+  SQLITE_EXPR_RESERVED_KEYWORDS,
   validate,
 } from '@dowel/core';
 import { type Db, getEngine, openSqliteDb } from '@dowel/engines';
@@ -95,6 +100,100 @@ describe('四方言真实引擎生成列闭环验证（#189）', () => {
       const snap = await eng.readSnapshot(conn.db);
       const model = eng.importSnapshot(snap);
       expect(validate(model)).toEqual([]);
+    } finally {
+      conn.close();
+    }
+  });
+
+  test('SQLite（node:sqlite）：SQLITE_EXPR_RESERVED_KEYWORDS 真实引擎守门 + end/true 列改名与删列重建闭环（B1）', async () => {
+    const conn = openSqliteDb(':memory:');
+    try {
+      // 1. 真实引擎守门：SQLITE_EXPR_RESERVED_KEYWORDS 中没有任何词能在表达式里以未加引号形式解析到同名列
+      const sqliteNiladicTimeLiterals = new Set(['current_date', 'current_time', 'current_timestamp']);
+      const resolvedAsCol: string[] = [];
+      const unexpectedCreateOk: string[] = [];
+      for (const word of SQLITE_EXPR_RESERVED_KEYWORDS) {
+        if (!sqliteNiladicTimeLiterals.has(word)) {
+          try {
+            await conn.db.exec(`DROP TABLE IF EXISTS _probe_unq; CREATE TABLE _probe_unq (${word} INT)`);
+            unexpectedCreateOk.push(word);
+          } catch {
+            // 预期被引擎拒绝作为未加引号列名
+          }
+        }
+        await conn.db.exec(
+          `DROP TABLE IF EXISTS _probe_q; CREATE TABLE _probe_q ("${word}" INT); INSERT INTO _probe_q VALUES (12345)`,
+        );
+        try {
+          const rows = await conn.db.query<{ v: unknown }>(`SELECT ${word} AS v FROM _probe_q`);
+          if (rows[0]?.v === 12345) resolvedAsCol.push(word);
+        } catch {
+          // 预期语法错误
+        }
+      }
+      expect(unexpectedCreateOk).toEqual([]);
+      expect(resolvedAsCol).toEqual([]);
+
+      // 2. end - start / CASE ... END + end / CHECK (end > start) 重命名 end -> finish 真实引擎闭环
+      const m0 = emptyModel('sqlite');
+      const s = createSchema(m0, 'main');
+      const t = createTable(m0, s, 'ev');
+      const id = addColumn(m0, t, { id: 'c_id', name: 'id', type: 'INTEGER', notNull: true });
+      addColumn(m0, t, { id: 'c_start', name: 'start', type: 'INTEGER', notNull: true });
+      const cEnd = addColumn(m0, t, { id: 'c_end', name: 'end', type: 'INTEGER', notNull: true });
+      const cDur = addColumn(m0, t, {
+        id: 'c_dur',
+        name: 'dur',
+        type: 'INTEGER',
+        generated: { expr: 'end - start', stored: false },
+      });
+      const cFlag = addColumn(m0, t, {
+        id: 'c_flag',
+        name: 'flag',
+        type: 'INTEGER',
+        generated: { expr: 'CASE WHEN start > 0 THEN 1 ELSE 0 END + end', stored: false },
+      });
+      addPrimaryKey(m0, t, [id]);
+      addCheck(m0, t, 'end > start');
+      expect(validate(m0)).toEqual([]);
+
+      const m1 = structuredClone(m0);
+      renameColumn(m1, cEnd, 'finish');
+      expect(validate(m1)).toEqual([]);
+      const rRen = await verify(conn.db, m0, m1);
+      expect(rRen.upDiff).toEqual([]);
+      expect(rRen.downDiff).toEqual([]);
+
+      // 3. 删除仍被 CHECK 引用的 unquoted end 列触发重建表且闭环零漂移
+      const mDrop = structuredClone(m0);
+      dropColumn(mDrop, cDur);
+      dropColumn(mDrop, cFlag);
+      dropColumn(mDrop, cEnd);
+      expect(validate(mDrop)).toEqual([]);
+      const rDrop = await verify(conn.db, m0, mDrop);
+      expect(rDrop.up.some((st) => st.kind === 'rebuildTable')).toBe(true);
+      expect(rDrop.upDiff).toEqual([]);
+      expect(rDrop.downDiff).toEqual([]);
+
+      // 4. SQLite 未加引号 true 列在表达式中重命名闭环
+      const mb0 = emptyModel('sqlite');
+      const sb = createSchema(mb0, 'main');
+      const tb = createTable(mb0, sb, 'flags');
+      const bid = addColumn(mb0, tb, { id: 'b_id', name: 'id', type: 'INTEGER', notNull: true });
+      const bTrue = addColumn(mb0, tb, { id: 'b_true', name: 'true', type: 'INTEGER', notNull: true });
+      addColumn(mb0, tb, {
+        id: 'b_g',
+        name: 'g',
+        type: 'INTEGER',
+        generated: { expr: 'true + 1', stored: false },
+      });
+      addPrimaryKey(mb0, tb, [bid]);
+      const mb1 = structuredClone(mb0);
+      renameColumn(mb1, bTrue, 'is_on');
+      expect(validate(mb1)).toEqual([]);
+      const rBool = await verify(conn.db, mb0, mb1);
+      expect(rBool.upDiff).toEqual([]);
+      expect(rBool.downDiff).toEqual([]);
     } finally {
       conn.close();
     }
@@ -273,11 +372,16 @@ describe('四方言真实引擎生成列闭环验证（#189）', () => {
           d date NOT NULL,
           ts timestamp with time zone NOT NULL,
           a integer NOT NULL,
+          s text NOT NULL,
+          x xml NOT NULL,
           year integer GENERATED ALWAYS AS (extract(year from d)) STORED,
           "time" time GENERATED ALWAYS AS ((ts at time zone 'UTC')::time) STORED,
           y2 integer GENERATED ALWAYS AS (extract(year from d)) STORED,
           precision double precision GENERATED ALWAYS AS (a::double precision) STORED,
-          "end" integer GENERATED ALWAYS AS (CASE WHEN a > 0 THEN 1 ELSE 0 END) STORED
+          "end" integer GENERATED ALWAYS AS (CASE WHEN a > 0 THEN 1 ELSE 0 END) STORED,
+          json boolean GENERATED ALWAYS AS (s IS JSON OBJECT WITH UNIQUE KEYS) STORED,
+          document boolean GENERATED ALWAYS AS (x IS DOCUMENT) STORED,
+          normalized boolean GENERATED ALWAYS AS (s IS NFC NORMALIZED) STORED
         );
         CREATE SEQUENCE public.s_gen_owned OWNED BY public.t_expr.y2;
       `);
@@ -296,6 +400,31 @@ describe('四方言真实引擎生成列闭环验证（#189）', () => {
       const snap = await eng.readSnapshot(conn);
       const model = eng.importSnapshot(snap);
       expect(validate(model)).toEqual([]);
+    }, 60_000);
+
+    test('PG_EXPR_RESERVED_KEYWORDS 真实引擎守门：集合中零词可作为未加引号列名（B1）', async () => {
+      const conn = db();
+      const createOk: string[] = [];
+      const resolvedAsCol: string[] = [];
+      for (const word of PG_EXPR_RESERVED_KEYWORDS) {
+        try {
+          await conn.exec(`CREATE TEMP TABLE _probe_unq (${word} int); DROP TABLE _probe_unq`);
+          createOk.push(word);
+        } catch {
+          // 预期被 PG 拒绝
+        }
+        await conn.exec(
+          `DROP TABLE IF EXISTS _probe_q; CREATE TEMP TABLE _probe_q ("${word}" int); INSERT INTO _probe_q VALUES (12345)`,
+        );
+        try {
+          const rows = await conn.query<{ v: unknown }>(`SELECT ${word} AS v FROM _probe_q`);
+          if (Number(rows[0]?.v) === 12345) resolvedAsCol.push(word);
+        } catch {
+          // 预期语法错误
+        }
+      }
+      expect(createOk).toEqual([]);
+      expect(resolvedAsCol).toEqual([]);
     }, 60_000);
   });
 
@@ -373,11 +502,81 @@ describe('四方言真实引擎生成列闭环验证（#189）', () => {
           \`day\` date GENERATED ALWAYS AS (d + interval 1 day) STORED
         );
       `);
+      await handle.db.exec(`
+        CREATE TABLE t_typed_lit (
+          id int PRIMARY KEY,
+          \`date\` date GENERATED ALWAYS AS (DATE '2020-01-01') STORED,
+          \`time\` time GENERATED ALWAYS AS (TIME '12:34:56') STORED,
+          \`timestamp\` timestamp GENERATED ALWAYS AS (TIMESTAMP '2020-01-01 12:34:56') STORED
+        );
+      `);
       const eng = getEngine('mysql');
       const snap = await eng.readSnapshot(handle.db);
       const model = eng.importSnapshot(snap);
       expect(validate(model)).toEqual([]);
     }, 60_000);
+
+    test('MYSQL_EXPR_RESERVED_KEYWORDS 真实引擎守门 + end 列重命名闭环（B1）', async () => {
+      const handle = getMysql();
+      if (!handle) return;
+      await resetShadow(handle.db, 'mysql');
+
+      // 1. 真实引擎守门：MYSQL_EXPR_RESERVED_KEYWORDS 中零词可作为未加引号列名
+      const createOk: string[] = [];
+      const resolvedAsCol: string[] = [];
+      for (const word of MYSQL_EXPR_RESERVED_KEYWORDS) {
+        await handle.db.exec('DROP TABLE IF EXISTS `_probe_unq`');
+        try {
+          await handle.db.exec(`CREATE TABLE \`_probe_unq\` (${word} int)`);
+          createOk.push(word);
+        } catch {
+          // 预期被 MySQL 拒绝
+        }
+        await handle.db.exec('DROP TABLE IF EXISTS `_probe_q`');
+        await handle.db.exec(`CREATE TABLE \`_probe_q\` (\`${word}\` int)`);
+        await handle.db.exec('INSERT INTO `_probe_q` VALUES (12345)');
+        try {
+          const rows = await handle.db.query<{ v: unknown }>(`SELECT ${word} AS v FROM \`_probe_q\``);
+          if (Number(rows[0]?.v) === 12345) resolvedAsCol.push(word);
+        } catch {
+          // 预期语法错误
+        }
+      }
+      await handle.db.exec('DROP TABLE IF EXISTS `_probe_unq`');
+      await handle.db.exec('DROP TABLE IF EXISTS `_probe_q`');
+      expect(createOk).toEqual([]);
+      expect(resolvedAsCol).toEqual([]);
+
+      // 2. end - start 与 CASE ... END + end 重命名 end -> finish 闭环验证
+      const m0 = emptyModel('mysql');
+      const s = createSchema(m0, 'default');
+      const t = createTable(m0, s, 'ev');
+      const id = addColumn(m0, t, { id: 'c_id', name: 'id', type: 'int', notNull: true });
+      addColumn(m0, t, { id: 'c_start', name: 'start', type: 'int', notNull: true });
+      const cEnd = addColumn(m0, t, { id: 'c_end', name: 'end', type: 'int', notNull: true });
+      addColumn(m0, t, {
+        id: 'c_dur',
+        name: 'dur',
+        type: 'int',
+        generated: { expr: 'end - start', stored: true },
+      });
+      addColumn(m0, t, {
+        id: 'c_flag',
+        name: 'flag',
+        type: 'int',
+        generated: { expr: 'CASE WHEN start > 0 THEN 1 ELSE 0 END + end', stored: true },
+      });
+      addPrimaryKey(m0, t, [id]);
+      addCheck(m0, t, '(end > start)');
+      expect(validate(m0)).toEqual([]);
+
+      const m1 = structuredClone(m0);
+      renameColumn(m1, cEnd, 'finish');
+      expect(validate(m1)).toEqual([]);
+      const r = await verify(handle.db, m0, m1);
+      expect(r.upDiff).toEqual([]);
+      expect(r.downDiff).toEqual([]);
+    }, 120_000);
   });
 
   describe(`SQL Server (${MSSQL_VERSION}) 真实容器（Finding 4）`, () => {
@@ -479,5 +678,60 @@ describe('四方言真实引擎生成列闭环验证（#189）', () => {
         await shadow.close();
       }
     }, 90_000);
+
+    test('MSSQL_EXPR_RESERVED_KEYWORDS 真实引擎守门 + precision 列重命名闭环（B1）', async () => {
+      if (!adminUrl) return;
+      const shadow = await createTestMssqlDb('ver_gen_mssql_kw');
+      try {
+        // 1. 真实引擎守门：MSSQL_EXPR_RESERVED_KEYWORDS 中零词可作为未加引号列名
+        const createOk: string[] = [];
+        const resolvedAsCol: string[] = [];
+        for (const word of MSSQL_EXPR_RESERVED_KEYWORDS) {
+          try {
+            await shadow.db.exec(
+              `IF OBJECT_ID('tempdb..#_probe_unq') IS NOT NULL DROP TABLE #_probe_unq; CREATE TABLE #_probe_unq (${word} int);`,
+            );
+            createOk.push(word);
+          } catch {
+            // 预期被 SQL Server 拒绝
+          }
+          await shadow.db.exec(
+            `IF OBJECT_ID('tempdb..#_probe_q') IS NOT NULL DROP TABLE #_probe_q; CREATE TABLE #_probe_q ([${word}] int); INSERT INTO #_probe_q VALUES (12345);`,
+          );
+          try {
+            const rows = await shadow.db.query<{ v: unknown }>(`SELECT ${word} AS v FROM #_probe_q`);
+            if (Number(rows[0]?.v) === 12345) resolvedAsCol.push(word);
+          } catch {
+            // 预期语法错误
+          }
+        }
+        expect(createOk).toEqual([]);
+        expect(resolvedAsCol).toEqual([]);
+
+        // 2. precision 未加引号列在计算列中重命名 precision -> prec 闭环验证
+        const m0 = emptyModel('mssql');
+        const s = createSchema(m0, 'dbo');
+        const t = createTable(m0, s, 'metrics');
+        const id = addColumn(m0, t, { id: 'c_id', name: 'id', type: 'int', notNull: true });
+        const cPrec = addColumn(m0, t, { id: 'c_prec', name: 'precision', type: 'int', notNull: true });
+        addColumn(m0, t, {
+          id: 'c_scaled',
+          name: 'scaled',
+          type: 'int',
+          generated: { expr: 'precision + 1', stored: true },
+        });
+        addPrimaryKey(m0, t, [id]);
+        expect(validate(m0)).toEqual([]);
+
+        const m1 = structuredClone(m0);
+        renameColumn(m1, cPrec, 'prec');
+        expect(validate(m1)).toEqual([]);
+        const r = await verify(shadow.db, m0, m1);
+        expect(r.upDiff).toEqual([]);
+        expect(r.downDiff).toEqual([]);
+      } finally {
+        await shadow.close();
+      }
+    }, 120_000);
   });
 });

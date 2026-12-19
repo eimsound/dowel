@@ -141,25 +141,25 @@ export const sqliteTokenize = (s: string): Token[] => {
   return out;
 };
 
-/** SQLite 中不可作为未加引号列名的严格表达式保留关键字（含布尔字面量与当前时间关键字） */
-const SQLITE_EXPR_RESERVED_KEYWORDS: ReadonlySet<string> = new Set(
-  'add all alter and as autoincrement between case check collate commit constraint create current_date current_time current_timestamp default deferrable delete distinct drop else end escape except exists false foreign from group having in index insert intersect into is isnull join limit not notnull null on or order primary references returning select set table then to transaction true union unique update using values when where'.split(
+/** SQLite 表达式中不可作为未加引号列引用的严格保留关键字（不含 end/true/false，这三者在存在同名列时会被 SQLite 解析为列；含 current_date/time/timestamp，SQLite 在表达式中永远将其解析为时间字面量而非列） */
+export const SQLITE_EXPR_RESERVED_KEYWORDS: ReadonlySet<string> = new Set(
+  'add all alter and as autoincrement between case check collate commit constraint create current_date current_time current_timestamp default deferrable delete distinct drop else escape except exists foreign from group having in index insert intersect into is isnull join limit not notnull null on or order primary references returning select set table then to transaction union unique update using values when where'.split(
     ' ',
   ),
 );
 
 const SQLITE_INFIX_OPS = new Set(['like', 'glob', 'regexp', 'match']);
 
-const isSqliteExprEnd = (t: Token | undefined): boolean => {
+const isSqliteExprEnd = (t: Token | undefined, prev2?: Token): boolean => {
   if (!t) return false;
+  if (prev2?.kind === 'ident' && prev2.text === 'collate') return true;
   if (t.kind === 'qident') return true;
   if (t.kind === 'ident') {
     return (
       !SQLITE_EXPR_RESERVED_KEYWORDS.has(t.text) ||
-      t.text === 'true' ||
-      t.text === 'false' ||
       t.text === 'null' ||
-      t.text === 'end' ||
+      t.text === 'isnull' ||
+      t.text === 'notnull' ||
       t.text === 'current_date' ||
       t.text === 'current_time' ||
       t.text === 'current_timestamp'
@@ -168,13 +168,14 @@ const isSqliteExprEnd = (t: Token | undefined): boolean => {
   return t.text === ')' || t.text.startsWith("'") || /^[0-9]$/.test(t.text);
 };
 
-/** 表达式中出现的列引用（跳过未加引号的严格保留关键字、函数名、限定名前缀、`CAST(... AS <type>)` 中的多词类型名、`COLLATE` 后的排序规则名） */
+/** 表达式中出现的列引用（跳过未加引号的严格保留关键字、配对 `CASE ... END` 的闭合 `END`、函数名、限定名前缀、`CAST(... AS <type>)` 中的多词类型名、`COLLATE` 后的排序规则名） */
 export const sqliteColumnRefs = (expr: string): Token[] => {
   const sig = sqliteTokenize(expr).filter(
     (x) => !/^\s+$/.test(x.text) && !x.text.startsWith('--') && !x.text.startsWith('/*'),
   );
   const out: Token[] = [];
   const castDepths: number[] = [];
+  const caseDepths: number[] = [];
   let parenDepth = 0;
 
   for (let i = 0; i < sig.length; i++) {
@@ -186,6 +187,7 @@ export const sqliteColumnRefs = (expr: string): Token[] => {
     if (x.kind === 'other' && x.text === ')') {
       if (castDepths.at(-1) === parenDepth) castDepths.pop();
       parenDepth = Math.max(0, parenDepth - 1);
+      while (caseDepths.length > 0 && caseDepths.at(-1)! > parenDepth) caseDepths.pop();
       continue;
     }
     if (x.kind === 'ident' && x.text === 'collate' && sig[i - 1]?.text !== '.') {
@@ -211,16 +213,27 @@ export const sqliteColumnRefs = (expr: string): Token[] => {
       continue;
     }
     if (x.kind === 'other') continue;
+    const prev = sig[i - 1];
+    const next = sig[i + 1]?.text;
+    if (x.kind === 'ident' && prev?.text !== '.' && next !== '(' && next !== '.') {
+      if (x.text === 'case') {
+        caseDepths.push(parenDepth);
+        continue;
+      }
+      if (x.text === 'end' && caseDepths.at(-1) === parenDepth && isSqliteExprEnd(prev, sig[i - 2])) {
+        caseDepths.pop();
+        continue;
+      }
+    }
     if (x.kind === 'ident' && SQLITE_EXPR_RESERVED_KEYWORDS.has(x.text)) continue;
     if (
       x.kind === 'ident' &&
       SQLITE_INFIX_OPS.has(x.text) &&
-      sig[i - 1]?.text !== '.' &&
-      (isSqliteExprEnd(sig[i - 1]) || (sig[i - 1]?.kind === 'ident' && sig[i - 1]!.text === 'not'))
+      prev?.text !== '.' &&
+      (isSqliteExprEnd(prev, sig[i - 2]) || (prev?.kind === 'ident' && prev.text === 'not'))
     ) {
       continue;
     }
-    const next = sig[i + 1]?.text;
     if (next === '(' || next === '.') continue;
     out.push(x);
   }

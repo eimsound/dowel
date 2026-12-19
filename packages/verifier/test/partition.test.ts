@@ -1318,4 +1318,79 @@ describe.skipIf(!PG_URL)('PG 分区表闭环与往返验证', () => {
     expect(r2d.upDiff).toEqual([]);
     expect(r2d.downDiff).toEqual([]);
   });
+
+  test('B2 回归：脱离分区后删列并改名覆盖（含乱序 JSONB 对象键）真实 PG 18 保留正确列数据且闭环零漂移', async () => {
+    const db = conn();
+
+    const scrambleObjects = (m: E.Model, firstKeys: readonly string[]): E.Model => {
+      const next: E.Model['objects'] = {};
+      const seen = new Set<string>();
+      for (const k of firstKeys) {
+        if (Object.hasOwn(m.objects, k)) {
+          next[k] = structuredClone(m.objects[k]!);
+          seen.add(k);
+        }
+      }
+      for (const k of Object.keys(m.objects)) {
+        if (!seen.has(k)) next[k] = structuredClone(m.objects[k]!);
+      }
+      return { ...structuredClone(m), objects: next };
+    };
+
+    const runScenario = async (mode: 'drop_b_rename_a' | 'drop_a_rename_b') => {
+      const v1 = emptyModel();
+      const s = E.createSchema(v1, 'public', 's1');
+      const p = E.createTable(v1, s, 'events', 'p1');
+      const cId = E.addColumn(v1, p, { id: 'c_id', name: 'id', type: 'integer', notNull: true });
+      E.addColumn(v1, p, { id: 'c_a', name: 'a', type: 'integer' });
+      E.addColumn(v1, p, { id: 'c_b', name: 'b', type: 'integer' });
+      E.setPartitionBy(v1, p, {
+        strategy: 'range',
+        keys: [{ column: cId, expr: null, opclass: null, collation: null }],
+      });
+      const ch = E.createPartition(v1, p, 'events_1', 'FOR VALUES FROM (0) TO (100)', 'ch1');
+
+      const v2 = structuredClone(v1);
+      E.detachPartition(v2, ch);
+      const detCols = E.columnsOf(v2, ch);
+      const detA = detCols.find((c) => c.name === 'a')!;
+      const detB = detCols.find((c) => c.name === 'b')!;
+      if (mode === 'drop_b_rename_a') {
+        E.dropColumn(v2, detB.id);
+        E.renameColumn(v2, detA.id, 'b');
+      } else {
+        E.dropColumn(v2, detA.id);
+        E.renameColumn(v2, detB.id, 'a');
+      }
+
+      // 模拟 PG jsonb 打乱对象键顺序（故意把 c_b 排在 c_a 之前）
+      const fromScrambled = scrambleObjects(v1, ['s1', 'p1', 'c_b', 'c_a', 'c_id', 'ch1']);
+      const toScrambled = scrambleObjects(v2, ['s1', 'p1', 'c_b', 'c_a', 'c_id', 'ch1']);
+      expect(validate(fromScrambled)).toEqual([]);
+      expect(validate(toScrambled)).toEqual([]);
+
+      // 1. 真实数据迁移验证：确保数据不静默错位
+      await resetShadow(db);
+      await runSteps(db, createAll(fromScrambled));
+      await db.query('INSERT INTO public.events (id, a, b) VALUES (1, 111, 222)');
+      const upSteps = plan(fromScrambled, toScrambled);
+      await runSteps(db, upSteps);
+
+      if (mode === 'drop_b_rename_a') {
+        const rows = await db.query<{ id: number; b: number }>('SELECT id, b FROM public.events_1');
+        expect(rows).toEqual([{ id: 1, b: 111 }]);
+      } else {
+        const rows = await db.query<{ id: number; a: number }>('SELECT id, a FROM public.events_1');
+        expect(rows).toEqual([{ id: 1, a: 222 }]);
+      }
+
+      // 2. 完整双向闭环验证零漂移
+      const r = await verify(db, fromScrambled, toScrambled);
+      expect(r.upDiff).toEqual([]);
+      expect(r.downDiff).toEqual([]);
+    };
+
+    await runScenario('drop_b_rename_a');
+    await runScenario('drop_a_rename_b');
+  });
 });

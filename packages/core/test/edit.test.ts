@@ -781,4 +781,221 @@ describe('setGenerated（生成列 / 计算列原地编辑，#189）', () => {
       expect(E.validate(m)).toEqual([]);
     }
   });
+
+  test('B1 回归：未加引号列名（end / true / false / precision / master_bind）与 CASE ... END 嵌套、PG 谓词、MySQL 类型字面量', () => {
+    // 1. SQLite: unquoted end, CASE ... END nesting, rename, self-ref, drop rebuild, and true/false columns
+    {
+      const refs = (expr: string) =>
+        E.getDialect('sqlite')
+          .columnRefs(expr)
+          .map((t) => t.text);
+      expect(refs('end - start')).toEqual(['end', 'start']);
+      expect(refs('CASE WHEN a > 0 THEN 1 ELSE 0 END + end')).toEqual(['a', 'end']);
+      expect(refs('CASE WHEN a > 0 THEN CASE WHEN b > 0 THEN 1 ELSE 2 END ELSE 3 END + end')).toEqual([
+        'a',
+        'b',
+        'end',
+      ]);
+      expect(refs('CASE WHEN end > start THEN end - start ELSE 0 END')).toEqual([
+        'end',
+        'start',
+        'end',
+        'start',
+      ]);
+      expect(refs('CASE end WHEN 1 THEN 10 ELSE end END')).toEqual(['end', 'end']);
+      expect(refs('true + 1')).toEqual(['true']);
+
+      const m = E.emptyModel('sqlite');
+      const s = E.createSchema(m, 'main');
+      const t = E.createTable(m, s, 'ev');
+      const id = E.addColumn(m, t, { id: 'c_id', name: 'id', type: 'INTEGER', notNull: true });
+      E.addPrimaryKey(m, t, [id]);
+      E.addColumn(m, t, { id: 'c_start', name: 'start', type: 'INTEGER' });
+      const cEnd = E.addColumn(m, t, { id: 'c_end', name: 'end', type: 'INTEGER' });
+      const cDur = E.addColumn(m, t, {
+        id: 'c_dur',
+        name: 'dur',
+        type: 'INTEGER',
+        generated: { expr: 'end - start', stored: false },
+      });
+      const cCase = E.addColumn(m, t, {
+        id: 'c_case',
+        name: 'flag',
+        type: 'INTEGER',
+        generated: { expr: 'CASE WHEN start > 0 THEN 1 ELSE 0 END + end', stored: false },
+      });
+      const ck = E.addCheck(m, t, 'end > start');
+      expect(E.validate(m)).toEqual([]);
+
+      // 自引用必须被拒绝
+      expect(() => E.setGenerated(m, cEnd, { expr: 'end + 1', stored: false })).toThrow(/引用自身/);
+
+      // 重命名 end -> finish 改写所有真实列引用但不破坏 CASE ... END
+      const mRen = structuredClone(m);
+      E.renameColumn(mRen, cEnd, 'finish');
+      expect(E.get(mRen, cDur, 'column').generated?.expr).toBe('finish - start');
+      expect(E.get(mRen, cCase, 'column').generated?.expr).toBe(
+        'CASE WHEN start > 0 THEN 1 ELSE 0 END + finish',
+      );
+      expect(E.get(mRen, ck, 'check').expr).toBe('finish > start');
+      expect(E.validate(mRen)).toEqual([]);
+
+      // 删除被 CHECK/生成列引用的 unquoted end 列时必须触发 SQLite 重建表（不能只发 DROP COLUMN）
+      const mDrop = structuredClone(m);
+      E.dropColumn(mDrop, cDur);
+      E.dropColumn(mDrop, cCase);
+      E.dropColumn(mDrop, cEnd);
+      const dropSteps = E.plan(m, mDrop);
+      expect(dropSteps.some((st) => st.kind === 'rebuildTable')).toBe(true);
+
+      // SQLite true/false 未加引号列：自引用检查与改名生效
+      const mBool = E.emptyModel('sqlite');
+      const sb = E.createSchema(mBool, 'main');
+      const tb = E.createTable(mBool, sb, 'flags');
+      E.addColumn(mBool, tb, { id: 'b_a', name: 'a', type: 'INTEGER' });
+      const bTrue = E.addColumn(mBool, tb, { id: 'b_true', name: 'true', type: 'INTEGER' });
+      const bG = E.addColumn(mBool, tb, {
+        id: 'b_g',
+        name: 'g',
+        type: 'INTEGER',
+        generated: { expr: 'true + 1', stored: false },
+      });
+      expect(() => E.setGenerated(mBool, bTrue, { expr: 'true + 1', stored: false })).toThrow(/引用自身/);
+      expect(() => E.setGenerated(mBool, bTrue, { expr: 'a IS TRUE', stored: false })).toThrow(/引用自身/);
+      E.renameColumn(mBool, bTrue, 'is_on');
+      expect(E.get(mBool, bG, 'column').generated?.expr).toBe('is_on + 1');
+    }
+
+    // 2. MySQL: unquoted end / master_bind, CASE ... END nesting, and DATE '2020-01-01' / DATE\'2020-01-01\' readback
+    {
+      const refs = (expr: string) =>
+        E.getDialect('mysql')
+          .columnRefs(expr)
+          .map((t) => t.text);
+      expect(refs('end - start')).toEqual(['end', 'start']);
+      expect(refs('CASE WHEN a > 0 THEN 1 ELSE 0 END + end')).toEqual(['a', 'end']);
+      expect(refs('CASE WHEN a > 0 THEN CASE WHEN b > 0 THEN 1 ELSE 2 END ELSE 3 END + end')).toEqual([
+        'a',
+        'b',
+        'end',
+      ]);
+      expect(refs('CASE WHEN end > start THEN end - start ELSE 0 END')).toEqual([
+        'end',
+        'start',
+        'end',
+        'start',
+      ]);
+      expect(refs('master_bind + master_ssl_verify_server_cert')).toEqual([
+        'master_bind',
+        'master_ssl_verify_server_cert',
+      ]);
+      expect(refs("DATE '2020-01-01'")).toEqual([]);
+      expect(refs("DATE\\'2020-01-01\\'")).toEqual([]);
+      expect(refs("TIME\\'12:34:56\\'")).toEqual([]);
+      expect(refs("TIMESTAMP\\'2020-01-01 12:34:56\\'")).toEqual([]);
+      expect(refs("(DATE\\'2020-01-01\\' + interval `a` day)")).toEqual(['a']);
+      expect(refs("concat(_utf8mb4\\'it\\\\\\'s\\',`a`)")).toEqual(['a']);
+      expect(refs('date + 1')).toEqual(['date']);
+
+      const m = E.emptyModel('mysql');
+      const s = E.createSchema(m, 'default');
+      const t = E.createTable(m, s, 'ev');
+      E.addColumn(m, t, { id: 'c_start', name: 'start', type: 'int' });
+      const cEnd = E.addColumn(m, t, { id: 'c_end', name: 'end', type: 'int' });
+      const cDate = E.addColumn(m, t, { id: 'c_date', name: 'date', type: 'int' });
+      const cDur = E.addColumn(m, t, {
+        id: 'c_dur',
+        name: 'dur',
+        type: 'int',
+        generated: { expr: 'CASE WHEN start > 0 THEN end - start ELSE 0 END + end', stored: true },
+      });
+      E.addColumn(m, t, {
+        id: 'c_dlit',
+        name: 'd_lit',
+        type: 'date',
+        generated: { expr: "DATE\\'2020-01-01\\'", stored: true },
+      });
+      const cDsum = E.addColumn(m, t, {
+        id: 'c_dsum',
+        name: 'd_sum',
+        type: 'int',
+        generated: { expr: 'date + 1', stored: true },
+      });
+      expect(E.validate(m)).toEqual([]);
+      expect(() => E.setGenerated(m, cEnd, { expr: 'end + 1', stored: true })).toThrow(/引用自身/);
+      E.renameColumn(m, cEnd, 'finish');
+      expect(E.get(m, cDur, 'column').generated?.expr).toBe(
+        'CASE WHEN start > 0 THEN `finish` - start ELSE 0 END + `finish`',
+      );
+      E.renameColumn(m, cDate, 'dt_num');
+      expect(E.get(m, cDsum, 'column').generated?.expr).toBe('`dt_num` + 1');
+    }
+
+    // 3. MSSQL: precision / disk / dump / load / securityaudit & CASE ... END nesting
+    {
+      const refs = (expr: string) =>
+        E.getDialect('mssql')
+          .columnRefs(expr)
+          .map((t) => t.text);
+      expect(refs('precision + disk + dump + load + securityaudit')).toEqual([
+        'precision',
+        'disk',
+        'dump',
+        'load',
+        'securityaudit',
+      ]);
+      expect(refs('end - start')).toEqual(['end', 'start']);
+      expect(refs('CASE WHEN a > 0 THEN 1 ELSE 0 END + end')).toEqual(['a', 'end']);
+      expect(refs('CASE WHEN a > 0 THEN CASE WHEN b > 0 THEN 1 ELSE 2 END ELSE 3 END + end')).toEqual([
+        'a',
+        'b',
+        'end',
+      ]);
+
+      const m = E.emptyModel('mssql');
+      const s = E.createSchema(m, 'dbo');
+      const t = E.createTable(m, s, 'metrics');
+      const cPrec = E.addColumn(m, t, { id: 'c_prec', name: 'precision', type: 'int', notNull: true });
+      const cScaled = E.addColumn(m, t, {
+        id: 'c_scaled',
+        name: 'scaled',
+        type: 'int',
+        generated: { expr: 'precision + 1', stored: true },
+      });
+      const cEnd = E.addColumn(m, t, { id: 'c_end', name: 'end', type: 'int', notNull: true });
+      expect(() => E.setGenerated(m, cPrec, { expr: 'precision + 1', stored: true })).toThrow(/引用自身/);
+      expect(() => E.setGenerated(m, cEnd, { expr: 'end + 1', stored: true })).toThrow(/引用自身/);
+      E.renameColumn(m, cPrec, 'prec');
+      expect(E.get(m, cScaled, 'column').generated?.expr).toBe('[prec] + 1');
+      expect(E.validate(m)).toEqual([]);
+    }
+
+    // 4. PG: s IS JSON / x IS DOCUMENT / s IS NORMALIZED with columns named json / document / normalized
+    {
+      const m = E.emptyModel('pg');
+      const s = E.createSchema(m, 'public');
+      const t = E.createTable(m, s, 'docs');
+      E.addColumn(m, t, { id: 'c_s', name: 's', type: 'text', notNull: true });
+      E.addColumn(m, t, { id: 'c_x', name: 'x', type: 'xml', notNull: true });
+      E.addColumn(m, t, {
+        id: 'c_json',
+        name: 'json',
+        type: 'boolean',
+        generated: { expr: '(s IS JSON OBJECT WITH UNIQUE KEYS)', stored: true },
+      });
+      E.addColumn(m, t, {
+        id: 'c_doc',
+        name: 'document',
+        type: 'boolean',
+        generated: { expr: '(x IS DOCUMENT)', stored: true },
+      });
+      E.addColumn(m, t, {
+        id: 'c_norm',
+        name: 'normalized',
+        type: 'boolean',
+        generated: { expr: '(s IS NFC NORMALIZED)', stored: true },
+      });
+      expect(E.validate(m)).toEqual([]);
+    }
+  });
 });

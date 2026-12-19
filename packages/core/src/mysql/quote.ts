@@ -155,6 +155,24 @@ export const mysqlTokenize = (s: string): Token[] => {
       inConditional = false;
       i += 2;
       out.push({ text: '*/', kind: 'other', start, end: i });
+    } else if (ch === '\\' && s[i + 1] === "'") {
+      // MySQL information_schema（GENERATION_EXPRESSION / CHECK_CLAUSE）回读的转义字符串字面量，如 DATE\'2020-01-01\'、_utf8mb4\'it\\\'s\'
+      i += 2;
+      while (i < n) {
+        if (s[i] === '\\') {
+          let bs = 0;
+          while (i + bs < n && s[i + bs] === '\\') bs++;
+          if (s[i + bs] === "'") {
+            i += bs + 1;
+            if (bs % 4 === 1) break;
+          } else {
+            i += bs;
+          }
+        } else {
+          i++;
+        }
+      }
+      out.push({ text: s.slice(start, i), kind: 'other', start, end: i });
     } else if (ch === "'" || ch === '"') {
       const q = ch;
       i++;
@@ -221,11 +239,11 @@ const isTriviaToken = (t: Token): boolean =>
   t.text === '*/';
 
 const isStringLiteralToken = (t: Token | undefined): boolean =>
-  !!t && t.kind === 'other' && (t.text.startsWith("'") || t.text.startsWith('"'));
+  !!t && t.kind === 'other' && (t.text.startsWith("'") || t.text.startsWith('"') || t.text.startsWith("\\'"));
 
-/** MySQL 中不可作为未加引号列名的严格保留关键字（不含 year/day/month/time 等非保留时间/类型词） */
-const MYSQL_EXPR_RESERVED_KEYWORDS: ReadonlySet<string> = new Set(
-  'accessible add all alter analyze and as asc asensitive before between bigint binary blob both by call cascade case change char character check collate column condition constraint continue convert create cross cube cume_dist current_date current_time current_timestamp current_user cursor database databases day_hour day_microsecond day_minute day_second dec decimal declare default delayed delete dense_rank desc describe deterministic distinct distinctrow div double drop dual each else elseif empty enclosed end escaped except exists exit explain false fetch first_value float float4 float8 for force foreign from fulltext function generated get grant group grouping groups having high_priority hour_microsecond hour_minute hour_second if ignore in index infile inner inout insensitive insert int int1 int2 int3 int4 int8 integer intersect interval into io_after_gtids io_before_gtids is iterate join json_table key keys kill lag last_value lateral lead leading leave left like limit linear lines load localtime localtimestamp lock long longblob longtext loop low_priority master_bind master_ssl_verify_server_cert match maxvalue mediumblob mediumint mediumtext middleint minute_microsecond minute_second mod modifies natural not no_write_to_binlog nth_value ntile null numeric of on optimize optimizer_costs option optionally or order out outer outfile over partition percent_rank precision primary procedure purge range rank read reads read_write real recursive references regexp release rename repeat replace require resignal restrict return revoke right rlike row rows row_number schema schemas second_microsecond select sensitive separator set show signal smallint spatial specific sql sqlexception sqlstate sqlwarning sql_big_result sql_calc_found_rows sql_small_result ssl starting stored straight_join system table terminated then tinyblob tinyint tinytext to trailing trigger true undo union unique unlock unsigned update usage use using utc_date utc_time utc_timestamp values varbinary varchar varcharacter varying virtual when where while window with write xor year_month zerofill'.split(
+/** MySQL 8.4 中不可作为未加引号列名的严格保留关键字（不含 end/master_bind/master_ssl_verify_server_cert 与 year/day/month/time 等非保留词） */
+export const MYSQL_EXPR_RESERVED_KEYWORDS: ReadonlySet<string> = new Set(
+  'accessible add all alter analyze and as asc asensitive before between bigint binary blob both by call cascade case change char character check collate column condition constraint continue convert create cross cube cume_dist current_date current_time current_timestamp current_user cursor database databases day_hour day_microsecond day_minute day_second dec decimal declare default delayed delete dense_rank desc describe deterministic distinct distinctrow div double drop dual each else elseif empty enclosed escaped except exists exit explain false fetch first_value float float4 float8 for force foreign from fulltext function generated get grant group grouping groups having high_priority hour_microsecond hour_minute hour_second if ignore in index infile inner inout insensitive insert int int1 int2 int3 int4 int8 integer intersect interval into io_after_gtids io_before_gtids is iterate join json_table key keys kill lag last_value lateral lead leading leave left like limit linear lines load localtime localtimestamp lock long longblob longtext loop low_priority match maxvalue mediumblob mediumint mediumtext middleint minute_microsecond minute_second mod modifies natural not no_write_to_binlog nth_value ntile null numeric of on optimize optimizer_costs option optionally or order out outer outfile over partition percent_rank precision primary procedure purge range rank read reads read_write real recursive references regexp release rename repeat replace require resignal restrict return revoke right rlike row rows row_number schema schemas second_microsecond select sensitive separator set show signal smallint spatial specific sql sqlexception sqlstate sqlwarning sql_big_result sql_calc_found_rows sql_small_result ssl starting stored straight_join system table terminated then tinyblob tinyint tinytext to trailing trigger true undo union unique unlock unsigned update usage use using utc_date utc_time utc_timestamp values varbinary varchar varcharacter varying virtual when where while window with write xor year_month zerofill'.split(
     ' ',
   ),
 );
@@ -278,16 +296,17 @@ const MYSQL_INTERVAL_STOP_WORDS: ReadonlySet<string> = new Set([
   'collate',
 ]);
 
-const isMysqlExprEnd = (t: Token | undefined): boolean => {
+const isMysqlExprEnd = (t: Token | undefined, prev2?: Token): boolean => {
   if (!t) return false;
+  if (prev2?.kind === 'ident' && prev2.text === 'collate') return true;
   if (t.kind === 'qident') return true;
   if (t.kind === 'ident') {
     return (
       !MYSQL_EXPR_RESERVED_KEYWORDS.has(t.text) ||
+      MYSQL_INTERVAL_UNITS.has(t.text) ||
       t.text === 'true' ||
       t.text === 'false' ||
       t.text === 'null' ||
-      t.text === 'end' ||
       t.text === 'current_date' ||
       t.text === 'current_time' ||
       t.text === 'current_timestamp' ||
@@ -329,6 +348,7 @@ export const mysqlColumnRefs = (expr: string): Token[] => {
   const out: Token[] = [];
   const castDepths: number[] = [];
   const convertDepths: number[] = [];
+  const caseDepths: number[] = [];
   const skipIndices = new Set<number>();
   let parenDepth = 0;
 
@@ -343,6 +363,7 @@ export const mysqlColumnRefs = (expr: string): Token[] => {
       if (castDepths.at(-1) === parenDepth) castDepths.pop();
       if (convertDepths.at(-1) === parenDepth) convertDepths.pop();
       parenDepth = Math.max(0, parenDepth - 1);
+      while (caseDepths.length > 0 && caseDepths.at(-1)! > parenDepth) caseDepths.pop();
       continue;
     }
     if (x.kind === 'ident' && x.text === 'collate' && sig[i - 1]?.text !== '.') {
@@ -418,7 +439,9 @@ export const mysqlColumnRefs = (expr: string): Token[] => {
                   cur.text === '<' ||
                   cur.text === '>' ||
                   cur.text === '!')) ||
-              (cur.kind === 'ident' && MYSQL_INTERVAL_STOP_WORDS.has(cur.text))
+              (cur.kind === 'ident' &&
+                MYSQL_INTERVAL_STOP_WORDS.has(cur.text) &&
+                (cur.text !== 'end' || isMysqlExprEnd(sig[j - 1], sig[j - 2])))
             ) {
               break;
             }
@@ -462,9 +485,12 @@ export const mysqlColumnRefs = (expr: string): Token[] => {
       continue;
     }
     if (x.kind === 'other') continue;
-    // 跳过字符集前缀 introducer 与日期时间类型字面量，例如 `_utf8mb4'abc'`、`x'01'`、`b'10'`、`DATE '2020-01-01'`
+    const prev = sig[i - 1];
+    const next = sig[i + 1]?.text;
+    // 跳过字符集前缀 introducer 与日期时间类型字面量，例如 `_utf8mb4'abc'`、`x'01'`、`b'10'`、`DATE '2020-01-01'`、`DATE\'2020-01-01\'`
     if (
       x.kind === 'ident' &&
+      prev?.text !== '.' &&
       (x.text.startsWith('_') ||
         x.text === 'x' ||
         x.text === 'b' ||
@@ -476,12 +502,22 @@ export const mysqlColumnRefs = (expr: string): Token[] => {
     ) {
       continue;
     }
+    if (x.kind === 'ident' && prev?.text !== '.' && next !== '(' && next !== '.') {
+      if (x.text === 'case') {
+        caseDepths.push(parenDepth);
+        continue;
+      }
+      if (x.text === 'end' && caseDepths.at(-1) === parenDepth && isMysqlExprEnd(prev, sig[i - 2])) {
+        caseDepths.pop();
+        continue;
+      }
+    }
     if (
       x.kind === 'ident' &&
       x.text === 'unknown' &&
-      ((sig[i - 1]?.kind === 'ident' && sig[i - 1]!.text === 'is') ||
-        (sig[i - 1]?.kind === 'ident' &&
-          sig[i - 1]!.text === 'not' &&
+      ((prev?.kind === 'ident' && prev.text === 'is') ||
+        (prev?.kind === 'ident' &&
+          prev.text === 'not' &&
           sig[i - 2]?.kind === 'ident' &&
           sig[i - 2]!.text === 'is'))
     ) {
@@ -497,7 +533,6 @@ export const mysqlColumnRefs = (expr: string): Token[] => {
       continue;
     }
     if (x.kind === 'ident' && MYSQL_EXPR_RESERVED_KEYWORDS.has(x.text)) continue;
-    const next = sig[i + 1]?.text;
     if (next === '(' || next === '.') continue;
     out.push(x);
   }

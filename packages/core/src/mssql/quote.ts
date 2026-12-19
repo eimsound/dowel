@@ -203,12 +203,39 @@ export const mssqlTokenize = (s: string): Token[] => {
   return out;
 };
 
-/** T-SQL 中不能作为未加引号列名的严格保留关键字（不含 time/zone/year/day 等非保留词） */
-const MSSQL_EXPR_RESERVED_KEYWORDS: ReadonlySet<string> = new Set(
-  'add all alter and any as asc authorization backup begin between break browse bulk by cascade case check checkpoint close clustered coalesce collate column commit compute constraint contains containstable continue convert create cross current current_date current_time current_timestamp current_user cursor database dbcc deallocate declare default delete deny desc disk distinct distributed double drop dump else end errlvl escape except exec execute exists exit external fetch file fillfactor for foreign freetext freetexttable from full function goto grant group having holdlock identity identity_insert identitycol if in index inner insert intersect into is join key kill left like lineno load merge national nocheck nonclustered not null nullif of off offsets on open opendatasource openquery openrowset openxml option or order outer over percent pivot plan precision primary print proc procedure public raiserror read readtext reconfigure references replication restore restrict return revert revoke right rollback rowcount rowguidcol rule save schema securityaudit select semantickeyphrasetable semanticsimilaritydetailstable semanticsimilaritytable session_user set setuser shutdown some statistics system_user table tablesample textsize then to top tran transaction trigger truncate try_convert tsequal union unique unpivot update updatetext use user values varying view waitfor when where while with writetext'.split(
+/** T-SQL 中不能作为未加引号列名的严格保留关键字（不含 precision/disk/dump/load/securityaudit/end 与 time/zone/year/day 等非保留词） */
+export const MSSQL_EXPR_RESERVED_KEYWORDS: ReadonlySet<string> = new Set(
+  'add all alter and any as asc authorization backup begin between break browse bulk by cascade case check checkpoint close clustered coalesce collate column commit compute constraint contains containstable continue convert create cross current current_date current_time current_timestamp current_user cursor database dbcc deallocate declare default delete deny desc distinct distributed double drop else errlvl escape except exec execute exists exit external fetch file fillfactor for foreign freetext freetexttable from full function goto grant group having holdlock identity identity_insert identitycol if in index inner insert intersect into is join key kill left like lineno merge national nocheck nonclustered not null nullif of off offsets on open opendatasource openquery openrowset openxml option or order outer over percent pivot plan primary print proc procedure public raiserror read readtext reconfigure references replication restore restrict return revert revoke right rollback rowcount rowguidcol rule save schema select semantickeyphrasetable semanticsimilaritydetailstable semanticsimilaritytable session_user set setuser shutdown some statistics system_user table tablesample textsize then to top tran transaction trigger truncate try_convert tsequal union unique unpivot update updatetext use user values varying view waitfor when where while with writetext'.split(
     ' ',
   ),
 );
+
+const isMssqlExprEnd = (t: Token | undefined, prev2?: Token): boolean => {
+  if (!t) return false;
+  if (prev2?.kind === 'ident' && prev2.text === 'collate') return true;
+  if (t.kind === 'qident') return true;
+  if (t.kind === 'ident') {
+    return (
+      !MSSQL_EXPR_RESERVED_KEYWORDS.has(t.text) ||
+      t.text === 'null' ||
+      t.text === 'current_date' ||
+      t.text === 'current_time' ||
+      t.text === 'current_timestamp' ||
+      t.text === 'current_user' ||
+      t.text === 'session_user' ||
+      t.text === 'system_user' ||
+      t.text === 'user'
+    );
+  }
+  return (
+    t.text === ')' ||
+    t.text.startsWith("'") ||
+    t.text.startsWith("N'") ||
+    t.text.startsWith("n'") ||
+    t.text.startsWith('@') ||
+    /^[0-9]$/.test(t.text)
+  );
+};
 
 const DATEPART_FIRST_ARG_FNS = new Set([
   'datepart',
@@ -270,6 +297,7 @@ export const mssqlColumnRefs = (expr: string): Token[] => {
   );
   const out: Token[] = [];
   const castDepths: number[] = [];
+  const caseDepths: number[] = [];
   const skipIndices = new Set<number>();
   let parenDepth = 0;
 
@@ -283,6 +311,7 @@ export const mssqlColumnRefs = (expr: string): Token[] => {
     if (x.kind === 'other' && x.text === ')') {
       if (castDepths.at(-1) === parenDepth) castDepths.pop();
       parenDepth = Math.max(0, parenDepth - 1);
+      while (caseDepths.length > 0 && caseDepths.at(-1)! > parenDepth) caseDepths.pop();
       continue;
     }
     if (x.kind === 'ident' && x.text === 'collate' && sig[i - 1]?.text !== '.') {
@@ -372,12 +401,22 @@ export const mssqlColumnRefs = (expr: string): Token[] => {
       continue;
     }
     if (x.kind === 'other') continue;
-    if (x.kind === 'ident' && MSSQL_EXPR_RESERVED_KEYWORDS.has(x.text)) continue;
-    const prev = sig[i - 1]?.text;
+    const prev = sig[i - 1];
     const next = sig[i + 1]?.text;
+    if (x.kind === 'ident' && prev?.text !== '.' && next !== '(' && next !== '.') {
+      if (x.text === 'case') {
+        caseDepths.push(parenDepth);
+        continue;
+      }
+      if (x.text === 'end' && caseDepths.at(-1) === parenDepth && isMssqlExprEnd(prev, sig[i - 2])) {
+        caseDepths.pop();
+        continue;
+      }
+    }
+    if (x.kind === 'ident' && MSSQL_EXPR_RESERVED_KEYWORDS.has(x.text)) continue;
     // 跳过函数名、schema/table 限定前缀、以及被限定成员（如 NEXT VALUE FOR [s].[seq] 的后半段）
     if (next === '(' || next === '.') continue;
-    if (prev === '.') continue;
+    if (prev?.text === '.') continue;
     out.push(x);
   }
   return out;

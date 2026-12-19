@@ -80,12 +80,28 @@ export const tokenize = (s: string): Token[] => {
 };
 
 /** PG 中不能作为未加引号列名的严格保留关键字（pg_get_keywords() catcode IN ('R', 'T')） */
-const PG_EXPR_RESERVED_KEYWORDS: ReadonlySet<string> = new Set(
+export const PG_EXPR_RESERVED_KEYWORDS: ReadonlySet<string> = new Set(
   (
     'all analyse analyze and any array as asc asymmetric both case cast check collate column constraint create current_catalog current_date current_role current_schema current_time current_timestamp current_user default deferrable desc distinct do else end except false fetch for foreign from grant group having in initially intersect into lateral leading limit localtime localtimestamp not null offset on only or order placing primary references returning select session_user some symmetric system_user table then to trailing true union unique user using variadic when where window with ' +
     'authorization binary collation concurrently cross freeze full ilike inner is isnull join left like natural notnull outer overlaps right similar tablesample verbose'
   ).split(' '),
 );
+
+const PG_JSON_ITEM_TYPES: ReadonlySet<string> = new Set(['value', 'array', 'object', 'scalar']);
+const PG_UNICODE_NORMAL_FORMS: ReadonlySet<string> = new Set(['nfc', 'nfd', 'nfkc', 'nfkd']);
+
+const isAfterIsOrIsNot = (sig: readonly Token[], i: number): boolean => {
+  const p1 = sig[i - 1];
+  if (p1?.kind === 'ident' && p1.text === 'is' && !isPunct(sig[i - 2], '.')) return true;
+  const p2 = sig[i - 2];
+  return (
+    p1?.kind === 'ident' &&
+    p1.text === 'not' &&
+    p2?.kind === 'ident' &&
+    p2.text === 'is' &&
+    !isPunct(sig[i - 3], '.')
+  );
+};
 
 const INTERVAL_FIELDS: ReadonlySet<string> = new Set(['year', 'month', 'day', 'hour', 'minute', 'second']);
 
@@ -291,15 +307,39 @@ export const columnRefs = (expr: string): Token[] => {
     ) {
       continue;
     }
+    if (x.kind === 'ident' && x.text === 'unknown' && isAfterIsOrIsNot(sig, i)) {
+      continue;
+    }
+    // PG 谓词：IS [NOT] JSON [VALUE|ARRAY|OBJECT|SCALAR] [WITH|WITHOUT UNIQUE [KEYS]]
+    if (x.kind === 'ident' && x.text === 'json' && isAfterIsOrIsNot(sig, i)) {
+      if (sig[i + 1]?.kind === 'ident' && PG_JSON_ITEM_TYPES.has(sig[i + 1]!.text)) i++;
+      if (
+        sig[i + 1]?.kind === 'ident' &&
+        (sig[i + 1]!.text === 'with' || sig[i + 1]!.text === 'without') &&
+        sig[i + 2]?.kind === 'ident' &&
+        sig[i + 2]!.text === 'unique'
+      ) {
+        i += 2;
+        if (sig[i + 1]?.kind === 'ident' && sig[i + 1]!.text === 'keys') i++;
+      }
+      continue;
+    }
+    // PG 谓词：IS [NOT] DOCUMENT
+    if (x.kind === 'ident' && x.text === 'document' && isAfterIsOrIsNot(sig, i)) {
+      continue;
+    }
+    // PG 谓词：IS [NOT] [NFC|NFD|NFKC|NFKD] NORMALIZED
+    if (x.kind === 'ident' && x.text === 'normalized' && isAfterIsOrIsNot(sig, i)) {
+      continue;
+    }
     if (
       x.kind === 'ident' &&
-      x.text === 'unknown' &&
-      ((sig[i - 1]?.kind === 'ident' && sig[i - 1]!.text === 'is') ||
-        (sig[i - 1]?.kind === 'ident' &&
-          sig[i - 1]!.text === 'not' &&
-          sig[i - 2]?.kind === 'ident' &&
-          sig[i - 2]!.text === 'is'))
+      PG_UNICODE_NORMAL_FORMS.has(x.text) &&
+      isAfterIsOrIsNot(sig, i) &&
+      sig[i + 1]?.kind === 'ident' &&
+      sig[i + 1]!.text === 'normalized'
     ) {
+      i += 1;
       continue;
     }
     // PG 类型字面量：`<type> '...'`（如 `DATE '2020-01-01'`、`TIMESTAMP WITH TIME ZONE '...'`、`INTERVAL '1' DAY`）

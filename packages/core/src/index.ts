@@ -39,6 +39,7 @@ export * from './pg/capabilities.ts';
 export { PG_CAPABILITIES, pgDialect } from './pg/dialect.ts';
 export {
   canonicalPgRoutineName,
+  PG_EXPR_RESERVED_KEYWORDS,
   type QualifiedTypeRemap,
   remapOpaqueEnumTypeRefs,
   remapOpaqueObjectEnumRefs,

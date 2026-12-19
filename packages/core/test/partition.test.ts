@@ -1222,4 +1222,91 @@ describe('edit mutators & plan Stage 0 review regression', () => {
     expect(dropSubPkIdx).toBeGreaterThanOrEqual(0);
     expect(attachSubIdx).toBeGreaterThan(dropSubPkIdx);
   });
+
+  test('B2 回归：detach + drop b + rename a -> b 与对称用例在 24 种对象键插入顺序下均输出一致且保留正确列数据', () => {
+    const permute = <T>(arr: readonly T[]): T[][] => {
+      if (arr.length <= 1) return [[...arr]];
+      const out: T[][] = [];
+      for (let i = 0; i < arr.length; i++) {
+        const rest = [...arr.slice(0, i), ...arr.slice(i + 1)];
+        for (const p of permute(rest)) out.push([arr[i]!, ...p]);
+      }
+      return out;
+    };
+
+    const reorderModelObjects = (m: Model, orderedKeys: readonly string[]): Model => {
+      const next: Model['objects'] = {};
+      const seen = new Set<string>();
+      for (const k of orderedKeys) {
+        if (Object.hasOwn(m.objects, k)) {
+          next[k] = structuredClone(m.objects[k]!);
+          seen.add(k);
+        }
+      }
+      for (const k of Object.keys(m.objects)) {
+        if (!seen.has(k)) next[k] = structuredClone(m.objects[k]!);
+      }
+      return { ...structuredClone(m), objects: next };
+    };
+
+    const buildDetachScenario = (mode: 'drop_b_rename_a' | 'drop_a_rename_b') => {
+      const { m: from, s } = base();
+      const p = createTable(from, s, 'events', 'p');
+      const cId = addColumn(from, p, { id: 'c_id', name: 'id', type: 'integer', notNull: true });
+      const cA = addColumn(from, p, { id: 'c_a', name: 'a', type: 'integer' });
+      const cB = addColumn(from, p, { id: 'c_b', name: 'b', type: 'integer' });
+      setPartitionBy(from, p, {
+        strategy: 'range',
+        keys: [{ column: cId, expr: null, opclass: null, collation: null }],
+      });
+      const ch = createPartition(from, p, 'events_1', 'FOR VALUES FROM (0) TO (100)', 'ch');
+
+      const to = structuredClone(from);
+      detachPartition(to, ch);
+      const detCols = columnsOf(to, ch);
+      const detA = detCols.find((c) => c.name === 'a')!;
+      const detB = detCols.find((c) => c.name === 'b')!;
+      if (mode === 'drop_b_rename_a') {
+        dropColumn(to, detB.id);
+        renameColumn(to, detA.id, 'b');
+      } else {
+        dropColumn(to, detA.id);
+        renameColumn(to, detB.id, 'a');
+      }
+      expect(validate(from)).toEqual([]);
+      expect(validate(to)).toEqual([]);
+      return { from, to, cA, cB, detA: detA.id, detB: detB.id };
+    };
+
+    for (const mode of ['drop_b_rename_a', 'drop_a_rename_b'] as const) {
+      const { from, to } = buildDetachScenario(mode);
+      const baseKeys = ['p', 'c_id', 'c_a', 'c_b'] as const;
+      const perms = permute(baseKeys);
+      expect(perms).toHaveLength(24);
+
+      const expectedDropSql =
+        mode === 'drop_b_rename_a'
+          ? 'ALTER TABLE public.events_1 DROP COLUMN b'
+          : 'ALTER TABLE public.events_1 DROP COLUMN a';
+      const expectedRenameSql =
+        mode === 'drop_b_rename_a'
+          ? 'ALTER TABLE public.events_1 RENAME COLUMN a TO b'
+          : 'ALTER TABLE public.events_1 RENAME COLUMN b TO a';
+
+      let baselineSqls: string[] | null = null;
+      for (const order of perms) {
+        const fromPerm = reorderModelObjects(from, ['s', ...order, 'ch']);
+        const toPerm = reorderModelObjects(to, ['s', ...order, 'ch']);
+        const steps = plan(fromPerm, toPerm);
+        const sqls = steps.map((st) => st.sql);
+        if (baselineSqls === null) baselineSqls = sqls;
+        else expect(sqls).toEqual(baselineSqls);
+
+        const dropIdx = sqls.indexOf(expectedDropSql);
+        const renameIdx = sqls.indexOf(expectedRenameSql);
+        expect(dropIdx).toBeGreaterThanOrEqual(0);
+        expect(renameIdx).toBeGreaterThan(dropIdx);
+      }
+    }
+  });
 });

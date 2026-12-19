@@ -285,21 +285,20 @@ const findRootTableId = (m: Model, tableId: string): string => {
 };
 
 const sortByPos = (cols: Column[]): Column[] =>
-  cols.sort((a, b) => (a.pos < b.pos ? -1 : a.pos > b.pos ? 1 : 0));
+  cols.sort((a, b) => (a.pos < b.pos ? -1 : a.pos > b.pos ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
 const tableColumns = (m: Model, tableId: string): Column[] => {
   const root = findRootTableId(m, tableId);
   const idx = getActiveModelIndex(m);
   if (idx) {
-    const rootCols = idx.childrenOf(root, 'column');
-    if (root !== tableId && rootCols.length > 0) return rootCols;
-    if (root === tableId) return rootCols;
+    const rootCols = idx.columnsOf(root);
+    if (root === tableId || rootCols.length > 0) return rootCols;
     return sortByPos([...rootCols, ...idx.childrenRef(tableId, 'column')]);
   }
   const rootCols = sortByPos(
     Object.values(m.objects).filter((o): o is Column => o.kind === 'column' && o.parent === root),
   );
-  if (root !== tableId && rootCols.length > 0) return rootCols;
+  if (root === tableId || rootCols.length > 0) return rootCols;
   return sortByPos(
     Object.values(m.objects).filter(
       (o): o is Column => o.kind === 'column' && (o.parent === root || o.parent === tableId),
@@ -556,9 +555,10 @@ const formatRawPartitionBy = (m: Model, table: Pick<Table, 'partitionBy'>): stri
 /**
  * 建立 from 根表列 ID 到 to 根表列 ID 的映射，由 `detectPublishedPartitionChange` 与 `pg/plan.ts`（`detaching`）共享：
  * - 同根表：保留仍在 to 中存活的列 ID；
- * - 子分区脱离（toRoot 在 from 中是子分区，现在成为独立根表）：优先按 detachPartition 的确定性 UUID
- *   `derivedUuid(`${toRoot}:col:${rc.id}`)` 匹配，再按未使用同名列兜底；
- * - 挂载/换绑：按未使用同名列匹配。
+ * - 跨根表（脱离/挂载/换绑）：分两趟匹配——
+ *   第一趟先匹配确定性 ID（直接同 ID，或子分区脱离时 `detachPartition` 生成的 `derivedUuid(\`${toRoot}:col:${rc.id}\`)`），
+ *   同时锁定双方列 ID，防止先遍历到的同名兜底把后遍历到的确定性列抢走（例如 detach + drop b + rename a -> b）；
+ *   第二趟仅在剩余未匹配的 from 列与 to 列之间按同名兜底（两侧均按 `pos` 升序、`id` 升序排列）。
  */
 export const mapPartitionColumnsAcrossRoots = (
   from: Model,
@@ -580,16 +580,27 @@ export const mapPartitionColumnsAcrossRoots = (
 
   const toRootInFrom = from.objects[toRoot];
   const isDetachedToRoot = toRootInFrom?.kind === 'table' && toRootInFrom.partitionOf !== null;
-  const used = new Set<string>();
+  const toById = new Map(toCols.map((c) => [c.id, c]));
+  const usedTo = new Set<string>();
+
+  // 第一趟：优先完成所有确定性 UUID 匹配（同 ID 或 detachPartition 派生 ID）
   for (const fc of fromCols) {
-    let matched: Column | undefined;
-    if (isDetachedToRoot) {
-      const detCandidate = derivedUuid(`${toRoot}:col:${fc.id}`);
-      matched = toCols.find((x) => x.id === detCandidate && !used.has(x.id));
+    let matched = toById.get(fc.id);
+    if (!matched && isDetachedToRoot) {
+      matched = toById.get(derivedUuid(`${toRoot}:col:${fc.id}`));
     }
-    matched ??= toCols.find((x) => x.name === fc.name && !used.has(x.id));
+    if (matched && !usedTo.has(matched.id)) {
+      usedTo.add(matched.id);
+      map.set(fc.id, matched.id);
+    }
+  }
+
+  // 第二趟：仅在剩余未匹配的列之间按同名兜底
+  for (const fc of fromCols) {
+    if (map.has(fc.id)) continue;
+    const matched = toCols.find((x) => x.name === fc.name && !usedTo.has(x.id));
     if (matched) {
-      used.add(matched.id);
+      usedTo.add(matched.id);
       map.set(fc.id, matched.id);
     }
   }
