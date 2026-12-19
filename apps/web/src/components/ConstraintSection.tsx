@@ -40,9 +40,11 @@ import {
   type CheckFormDraft,
   draftFromCheck,
   draftFromForeignKey,
+  draftFromPk,
   draftFromUnique,
   emptyCheckDraft,
   emptyForeignKeyDraft,
+  emptyPkDraft,
   emptyUniqueDraft,
   type FkMatchType,
   type ForeignKeyFormDraft,
@@ -53,7 +55,9 @@ import {
   formatUniqueSummary,
   localizeConstraintValidationError,
   moveForeignKeyPair,
+  movePkDraftColumn,
   moveUniqueColumn,
+  type PkFormDraft,
   reorderPkColumns,
   selectForeignKeyRefTable,
   selectForeignKeyTargetKey,
@@ -62,6 +66,7 @@ import {
   updateForeignKeyPair,
   validateAndBuildCheckPayload,
   validateAndBuildForeignKeyPayload,
+  validateAndBuildPkUpdateArgs,
   validateAndBuildUniquePayload,
 } from '../constraint-editor.ts';
 import {
@@ -132,6 +137,7 @@ export const ConstraintSection = ({
 
   const [prevTableId, setPrevTableId] = useState(table.id);
   const [mode, setMode] = useState<FormMode | null>(null);
+  const [pkDraft, setPkDraft] = useState<PkFormDraft>(() => emptyPkDraft());
   const [uniqueDraft, setUniqueDraft] = useState<UniqueFormDraft>(() => emptyUniqueDraft());
   const [checkDraft, setCheckDraft] = useState<CheckFormDraft>(() => emptyCheckDraft());
   const [fkDraft, setFkDraft] = useState<ForeignKeyFormDraft>(() => emptyForeignKeyDraft());
@@ -146,6 +152,7 @@ export const ConstraintSection = ({
   if (prevTableId !== table.id) {
     setPrevTableId(table.id);
     setMode(null);
+    setPkDraft(emptyPkDraft());
     setUniqueDraft(emptyUniqueDraft());
     setCheckDraft(emptyCheckDraft());
     setFkDraft(emptyForeignKeyDraft());
@@ -154,6 +161,27 @@ export const ConstraintSection = ({
     setFormErr(null);
     setMetaErr(null);
     setPkErr(null);
+  } else if (mode?.kind === 'edit') {
+    // 正在编辑的对象被删除、主键换 ID 或主键列集合在外部被修改（例如列列表取消/勾选主键列）时，立刻清理残留表单状态
+    const pkColsMatch =
+      pk?.id === mode.id &&
+      pk.columns.length === pkDraft.columns.length &&
+      pk.columns.every((c) => pkDraft.columns.includes(c));
+    const stillExists =
+      mode.target === 'pk'
+        ? pkColsMatch
+        : mode.target === 'unique'
+          ? uniques.some((x) => x.id === mode.id)
+          : mode.target === 'check'
+            ? checks.some((x) => x.id === mode.id)
+            : fks.some((x) => x.id === mode.id);
+    if (!stillExists) {
+      setMode(null);
+      setPkDraft(emptyPkDraft());
+      setMetaDraft(emptyKeyMetaDraft());
+      setFormErr(null);
+      setMetaErr(null);
+    }
   }
 
   const nameId = useId();
@@ -198,11 +226,12 @@ export const ConstraintSection = ({
   };
 
   const openEditPk = (targetPk: PrimaryKey) => {
+    setPkDraft(draftFromPk(model, targetPk));
     setMetaDraft(draftFromKeyMeta(targetPk));
     setMetaErr(null);
     setFormErr(null);
     setPkErr(null);
-    basisRef.current = ws.client.basisOf([table.id, targetPk.id]);
+    basisRef.current = ws.client.basisOf([table.id, targetPk.id, ...cols.map((c) => c.id)]);
     setMode({ kind: 'edit', target: 'pk', id: targetPk.id });
   };
 
@@ -239,12 +268,25 @@ export const ConstraintSection = ({
       closeForm();
       return;
     }
+    const pkRes = validateAndBuildPkUpdateArgs(
+      model,
+      table,
+      pk,
+      pkDraft,
+      caps.pkClustered && hasOtherClustered(pk.id),
+    );
+    if (!pkRes.ok) {
+      setFormErr(localizeConstraintValidationError(pkRes, tr));
+      return;
+    }
     const metaRes = buildKeyMetaOps(model, pk, metaDraft);
     if (!metaRes.ok) {
       setMetaErr(localizeKeyRenameError(metaRes.error, tr));
       return;
     }
-    if (dispatchAtomicOps(ws, metaRes.ops, basisRef.current)) closeForm();
+    const defOp = pkRes.args ? { name: 'setPrimaryKey', args: pkRes.args } : null;
+    const ops = buildAtomicEditOps(defOp, metaRes.ops);
+    if (dispatchAtomicOps(ws, ops, basisRef.current)) closeForm();
     else setFormErr(t('insp.constraintErrInvalid'));
   };
 
@@ -443,7 +485,7 @@ export const ConstraintSection = ({
                 {formatPkSummary(model, pk).primary}
               </div>
               <KeyCommentPreview dialect={dialect} kind="primaryKey" comment={pk.comment} />
-              {pk.columns.length > 1 && !locked && (
+              {pk.columns.length > 1 && !locked && editingId !== pk.id && (
                 <ol className="list-none space-y-0.5 p-0 pt-0.5">
                   {pk.columns.map((cid, i) => (
                     <li
@@ -473,7 +515,7 @@ export const ConstraintSection = ({
                 </ol>
               )}
               {pkErr && <p className="hint error m-0">{pkErr}</p>}
-              {caps.pkClustered && !locked && (
+              {caps.pkClustered && !locked && editingId !== pk.id && (
                 <label className="mt-1 inline-flex items-center gap-1.5 font-sans text-xs text-text-2">
                   <input
                     type="checkbox"
@@ -716,7 +758,7 @@ export const ConstraintSection = ({
                     value={k.expr}
                     basisIds={[k.id, ...tableIds]}
                     mono
-                    disabled={locked}
+                    disabled={locked || isEditing}
                     className="inline-edit"
                     onCommit={(v, b) => ws.act('setCheckExpr', { id: k.id, expr: v.trim() }, b)}
                   />
@@ -801,6 +843,61 @@ export const ConstraintSection = ({
               if (formErr) setFormErr(null);
             }}
           />
+          {pkDraft.columns.length > 1 && (
+            <ol className="list-none space-y-0.5 p-0">
+              {pkDraft.columns.map((cid, i) => (
+                <li
+                  key={cid}
+                  className="bg-surface-1 flex items-center gap-1 rounded-xs px-1.5 py-0.5 font-mono text-xs"
+                >
+                  <span className="w-3.5 shrink-0 text-text-3">{i + 1}.</span>
+                  <span className="min-w-0 flex-1 truncate">{colName(cid)}</span>
+                  <IconButton
+                    label={t('insp.pkMoveUp', { name: colName(cid) })}
+                    size="sm"
+                    disabled={i === 0}
+                    onClick={() => {
+                      setPkDraft((prev) => movePkDraftColumn(prev, i, -1));
+                      if (formErr) setFormErr(null);
+                    }}
+                  >
+                    <ArrowUp size={12} aria-hidden="true" />
+                  </IconButton>
+                  <IconButton
+                    label={t('insp.pkMoveDown', { name: colName(cid) })}
+                    size="sm"
+                    disabled={i === pkDraft.columns.length - 1}
+                    onClick={() => {
+                      setPkDraft((prev) => movePkDraftColumn(prev, i, 1));
+                      if (formErr) setFormErr(null);
+                    }}
+                  >
+                    <ArrowDown size={12} aria-hidden="true" />
+                  </IconButton>
+                </li>
+              ))}
+            </ol>
+          )}
+          {caps.pkClustered && (
+            <label className="inline-flex items-center gap-1.5 font-sans text-xs text-text-2">
+              <input
+                type="checkbox"
+                name="pkClusteredEdit"
+                checked={pkDraft.clustered}
+                disabled={!pkDraft.clustered && hasOtherClustered(pk.id)}
+                title={
+                  !pkDraft.clustered && hasOtherClustered(pk.id)
+                    ? t('insp.mssqlClusteredConflict')
+                    : undefined
+                }
+                onChange={(e) => {
+                  setPkDraft((prev) => ({ ...prev, clustered: e.target.checked }));
+                  if (formErr) setFormErr(null);
+                }}
+              />
+              {t('insp.mssqlClustered')}
+            </label>
+          )}
           {formErr && <p className="hint error m-0">{formErr}</p>}
           <div className="flex justify-end gap-1.5">
             <button

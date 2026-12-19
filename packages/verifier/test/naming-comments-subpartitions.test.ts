@@ -400,6 +400,55 @@ describe('Wave 8 (#229) 四方言真实引擎闭环验证', () => {
       expect(r.upDiff).toEqual([]);
       expect(r.downDiff).toEqual([]);
     }, 60_000);
+
+    test('R2-B4 叶子分区与根父表存在同定义索引与 UNIQUE 时，脱离与挂载中间分区均双向 0-diff', async () => {
+      const m0 = emptyModel('pg');
+      const s = createSchema(m0, 'public', 's_pub');
+      const root = createTable(m0, s, 'r2b4_root', 't_root');
+      const cId = addColumn(m0, root, { id: 'c_id', name: 'id', type: 'bigint', notNull: true });
+      const cDay = addColumn(m0, root, { id: 'c_day', name: 'day', type: 'date', notNull: true });
+      const cReg = addColumn(m0, root, { id: 'c_reg', name: 'region', type: 'text', notNull: true });
+      const cCode = addColumn(m0, root, { id: 'c_code', name: 'code', type: 'text', notNull: true });
+      addPrimaryKey(m0, root, [cId, cDay, cReg], 'pk_root');
+      addUnique(m0, root, [cCode, cDay, cReg], false, 'uq_root_code');
+      addIndex(m0, root, [{ column: cCode }], {}, 'ix_root_code');
+      setPartitionBy(m0, root, {
+        strategy: 'range',
+        keys: [{ column: cDay, expr: null, collation: null, opclass: null }],
+      });
+
+      const mid = createPartition(
+        m0,
+        root,
+        'r2b4_mid',
+        "FOR VALUES FROM ('2025-01-01') TO ('2026-01-01')",
+        't_mid',
+      );
+      setPartitionBy(m0, mid, {
+        strategy: 'list',
+        keys: [{ column: cReg, expr: null, collation: null, opclass: null }],
+      });
+      const leaf = createPartition(m0, mid, 'r2b4_leaf', "FOR VALUES IN ('us')", 't_leaf');
+      // 叶子上存在与根父表同定义的本地索引和本地 UNIQUE
+      addIndex(m0, leaf, [{ column: cCode }], { name: 'leaf_custom_ix' }, 'ix_leaf_custom');
+      addUnique(m0, leaf, [cCode, cDay, cReg], false, 'uq_leaf_custom', undefined, {
+        name: 'leaf_custom_uq',
+      });
+      expect(validate(m0)).toEqual([]);
+
+      // 1. 脱离 mid（down 方向会将 mid 重新挂载回 root，测试 ATTACH 时本地索引与 UNIQUE 保留）
+      const m1 = structuredClone(m0);
+      detachPartition(m1, mid);
+      expect(validate(m1)).toEqual([]);
+      const rDetach = await verify(db(), m0, m1);
+      expect(rDetach.upDiff).toEqual([]);
+      expect(rDetach.downDiff).toEqual([]);
+
+      // 2. 反向挂载 mid 回 root（up 方向直接测试挂载子树时的保留）
+      const rAttach = await verify(db(), m1, m0);
+      expect(rAttach.upDiff).toEqual([]);
+      expect(rAttach.downDiff).toEqual([]);
+    }, 60_000);
   });
 
   describe.skipIf(!MYSQL_URL)('MySQL 真实引擎闭环（#229）', () => {

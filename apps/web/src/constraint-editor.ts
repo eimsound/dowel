@@ -287,6 +287,67 @@ export const moveForeignKeyPair = (
   return { ...draft, pairs: next };
 };
 
+export interface PkFormDraft {
+  columns: string[];
+  clustered: boolean;
+}
+
+export const emptyPkDraft = (): PkFormDraft => ({
+  columns: [],
+  clustered: false,
+});
+
+export const draftFromPk = (model: Model, pk: PrimaryKey): PkFormDraft => ({
+  columns: [...pk.columns],
+  clustered: isMssqlPkClustered(model, pk),
+});
+
+export const movePkDraftColumn = (draft: PkFormDraft, index: number, delta: -1 | 1): PkFormDraft => {
+  const target = index + delta;
+  if (index < 0 || target < 0 || index >= draft.columns.length || target >= draft.columns.length) {
+    return draft;
+  }
+  const next = [...draft.columns];
+  const [item] = next.splice(index, 1);
+  next.splice(target, 0, item!);
+  return { ...draft, columns: next };
+};
+
+export const validateAndBuildPkUpdateArgs = (
+  model: Model,
+  table: Table,
+  pk: PrimaryKey,
+  draft: PkFormDraft,
+  hasOtherClustered: boolean,
+): { ok: true; args: Record<string, unknown> | null } | ConstraintValidationError => {
+  const caps = dialectConstraintCapabilities(model.dialect);
+  const currentClustered = isMssqlPkClustered(model, pk);
+  const colsChanged =
+    draft.columns.length !== pk.columns.length || draft.columns.some((c, i) => c !== pk.columns[i]);
+  const clusteredChanged = caps.pkClustered && draft.clustered !== currentClustered;
+  if (!colsChanged && !clusteredChanged) {
+    return { ok: true, args: null };
+  }
+  if (colsChanged) {
+    const blockingFk = findBlockingForeignKeyForPkUpdate(model, pk, draft.columns);
+    if (blockingFk) {
+      return { ok: false, code: 'fk_referenced', detail: blockingFk.name };
+    }
+  }
+  if (clusteredChanged && draft.clustered && hasOtherClustered) {
+    return { ok: false, code: 'clustered_conflict' };
+  }
+  const args: Record<string, unknown> = {
+    id: pk.id,
+    table: table.id,
+    columns: [...draft.columns],
+  };
+  if (clusteredChanged) {
+    args.ext = { mssql: { clustered: draft.clustered } };
+  }
+  return { ok: true, args };
+};
+
 export const reorderPkColumns = (
   model: Model,
   pk: PrimaryKey,

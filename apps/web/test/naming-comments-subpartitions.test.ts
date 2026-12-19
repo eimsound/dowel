@@ -41,15 +41,18 @@ import {
   buildUpdateCheckArgs,
   buildUpdateUniqueArgs,
   draftFromCheck,
+  draftFromPk,
   draftFromUnique,
   emptyCheckDraft,
   emptyForeignKeyDraft,
   emptyUniqueDraft,
+  movePkDraftColumn,
   selectForeignKeyRefTable,
   toggleUniqueColumn,
   updateForeignKeyPair,
   validateAndBuildCheckPayload,
   validateAndBuildForeignKeyPayload,
+  validateAndBuildPkUpdateArgs,
   validateAndBuildUniquePayload,
 } from '../src/constraint-editor.ts';
 import i18n from '../src/i18n.ts';
@@ -785,5 +788,78 @@ describe('Wave 8 (#229): Web 约束/索引命名、注释能力门控与多级�
     expect(ws.client.pending[3]!.name).toBe('batch');
     expect((ws.client.view.objects['fk_new'] as ForeignKey).comment).toBe('new fk note');
     expect(cAmt).toBe('c_amt');
+  });
+
+  test('R2-B2：PK 编辑表单将列重排、MSSQL CLUSTERED、显式改名与注释合并为单个原子 batch，真实 Room 无自冲突', async () => {
+    const m = emptyModel('mssql');
+    const s = createSchema(m, 'dbo', 's1');
+    const tId = createTable(m, s, 'orders', 't1');
+    const cA = addColumn(m, tId, { id: 'c_a', name: 'a', type: 'int', notNull: true });
+    const cB = addColumn(m, tId, { id: 'c_b', name: 'b', type: 'int', notNull: true });
+    const pkId = addPrimaryKey(m, tId, [cA, cB], 'pk1');
+
+    const room = new Room(emptyRoomState(m), memoryStore());
+    const ws = new Workspace('proj-r2b2-pk');
+    const sent: unknown[] = [];
+    const inFlight: Promise<void>[] = [];
+    ws.client.send = (msg) => {
+      sent.push(msg);
+      if (msg.t === 'op') {
+        inFlight.push(
+          room.handle(ws.client.id, 'Alice', msg).then((outs) => {
+            for (const out of outs) {
+              if (out.to === ws.client.id || out.to === '*') ws.client.receive(out.msg);
+            }
+          }),
+        );
+      }
+    };
+    const flush = async () => {
+      await Promise.all(inFlight.splice(0));
+    };
+    ws.client.receive({
+      t: 'snapshot',
+      model: structuredClone(room.model),
+      versions: { ...room.versions },
+      seq: room.seq,
+      lastProcessed: 0,
+    });
+    ws.client.online = true;
+    ws.client.ready = true;
+
+    const table = ws.client.view.objects[tId] as Table;
+    const pk = ws.client.view.objects[pkId] as PrimaryKey;
+    const basis = ws.client.basisOf([tId, pkId, cA, cB]);
+
+    // 在同一个 PK 编辑表单内重排列、切非聚集、改名并加注释
+    const pkDraft = { ...movePkDraftColumn(draftFromPk(ws.client.view, pk), 0, 1), clustered: false };
+    const pkRes = validateAndBuildPkUpdateArgs(ws.client.view, table, pk, pkDraft, false);
+    expect(pkRes.ok).toBe(true);
+    const metaRes = buildKeyMetaOps(ws.client.view, pk, {
+      ...draftFromKeyMeta(pk),
+      name: 'pk_orders_custom',
+      comment: 'reordered nonclustered pk',
+    });
+    expect(metaRes.ok).toBe(true);
+    if (pkRes.ok && metaRes.ok) {
+      const ops = buildAtomicEditOps(
+        pkRes.args ? { name: 'setPrimaryKey', args: pkRes.args } : null,
+        metaRes.ops,
+      );
+      expect(ops.map((o) => o.name)).toEqual(['setPrimaryKey', 'renameKey', 'setComment']);
+      expect(dispatchAtomicOps(ws, ops, basis)).toBe(true);
+    }
+    await flush();
+
+    expect(sent).toHaveLength(1);
+    expect((sent[0] as { op: { name: string } }).op.name).toBe('batch');
+    expect(ws.client.notices).toEqual([]);
+    expect(room.seq).toBe(1);
+    const updatedPk = room.model.objects[pkId] as PrimaryKey;
+    expect(updatedPk.columns).toEqual([cB, cA]);
+    expect(updatedPk.ext?.mssql?.clustered).toBe(false);
+    expect(updatedPk.name).toBe('pk_orders_custom');
+    expect(updatedPk.nameMode).toBe('explicit');
+    expect(updatedPk.comment).toBe('reordered nonclustered pk');
   });
 });

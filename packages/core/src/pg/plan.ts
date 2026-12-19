@@ -1347,6 +1347,65 @@ const planWithIndexes = (
   for (const ix of fromIdx.allRef('index')) {
     if (ix.unique && isRemoved(ix.id)) markRefTableWithGoneKey(ix.parent);
   }
+  // 挂载分区子树时，PG 的 ATTACH PARTITION 会递归把子表及更深后代上与目标祖先等价的本地索引/UNIQUE 并入父索引；
+  // 若目标模型仍要求该后代对象作为独立本地约束/索引保留，则必须在 ATTACH 前先删、ATTACH 后于 P15 重建。
+  const absorbedByAttachingAncestor = (o: Obj): boolean => {
+    if (o.kind !== 'unique' && o.kind !== 'index') return false;
+    if (willAttach.size === 0) return false;
+    let attachRoot: string | null = null;
+    let curId: string | null = o.parent;
+    const seen = new Set<string>();
+    while (curId && !seen.has(curId)) {
+      seen.add(curId);
+      if (willAttach.has(curId)) attachRoot = curId;
+      const t: Obj | undefined = to.objects[curId];
+      if (t?.kind !== 'table') break;
+      curId = t.partitionOf?.parent ?? null;
+    }
+    if (!attachRoot) return false;
+    const newAncs = partitionAncestors(to, attachRoot);
+    if (newAncs.length === 0) return false;
+    for (const anc of newAncs) {
+      if (o.kind === 'unique') {
+        for (const k of [...toIdx.childrenOf(anc.id, 'primaryKey'), ...toIdx.childrenOf(anc.id, 'unique')]) {
+          if (same(k.columns, o.columns)) return true;
+        }
+        for (const k of toIdx.childrenOf(anc.id, 'index')) {
+          if (
+            k.unique &&
+            k.where === null &&
+            k.elements.every((e) => e.column !== null) &&
+            same(
+              k.elements.map((e) => e.column),
+              o.columns,
+            )
+          ) {
+            return true;
+          }
+        }
+      } else {
+        for (const k of toIdx.childrenOf(anc.id, 'index')) {
+          if (k.method === o.method && same(k.elements, o.elements) && same(k.where, o.where)) {
+            return true;
+          }
+        }
+        if (
+          o.method === 'btree' &&
+          o.where === null &&
+          o.elements.every((e) => e.column !== null && !e.desc && !e.nullsFirst && !e.opclass && !e.collation)
+        ) {
+          const cols = o.elements.map((e) => e.column);
+          for (const k of [
+            ...toIdx.childrenOf(anc.id, 'primaryKey'),
+            ...toIdx.childrenOf(anc.id, 'unique'),
+          ]) {
+            if (same(cols, k.columns)) return true;
+          }
+        }
+      }
+    }
+    return false;
+  };
   for (const kind of ['primaryKey', 'unique', 'check', 'index'] as const) {
     for (const o of toIdx.allRef(kind)) {
       if (!inFrom(o.id)) continue;
@@ -1379,7 +1438,8 @@ const planWithIndexes = (
         (typeChanged.size > 0 && usesCols(w, typeChanged)) ||
         (exprs.length > 0 && exprs.some(mentionsRebuiltEnum)) ||
         enumColExprHit ||
-        partParentRenamedKeyCol
+        partParentRenamedKeyCol ||
+        absorbedByAttachingAncestor(o)
       ) {
         rebuild.add(o.id);
         if (o.kind === 'primaryKey' || o.kind === 'unique' || (w.kind === 'index' && w.unique)) {

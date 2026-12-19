@@ -196,7 +196,7 @@ Clicking Verify in shadow database runs two checks. Verification in the migratio
 - Create and edit declarative partitioned tables—including multi-level sub-partitions—in the modeler with `RANGE`, `LIST`, or `HASH` strategies and column or expression partition keys, including operator classes and collations, and configure sub-partitioning directly on child partitions.
 - Add, edit, and remove child partitions and bounds (`FOR VALUES FROM (...) TO (...)`, `FOR VALUES IN (...)`, `FOR VALUES WITH (modulus M, remainder R)`, and at most one `DEFAULT` partition per parent).
 - Attach an existing regular table or compatible standalone partitioned table as a partition (`ATTACH PARTITION`), or detach a partition (along with its nested sub-partition subtree) into an independent table (`DETACH PARTITION`).
-- Because PostgreSQL forbids changing partitioning strategy or keys in place, published partitioned tables (including published sub-partitions) display an incompatibility warning if their strategy or keys are modified. Primary keys and unique constraints on partitioned tables must include all partition key columns, and tables with expression partition keys cannot define primary keys or unique constraints.
+- Because PostgreSQL forbids changing partitioning strategy or keys in place, published partitioned tables (including published sub-partitions) keep the strategy field read-only in the inspector and display an incompatibility warning if their strategy or keys are modified. Primary keys and unique constraints on partitioned tables must include all partition key columns, and tables with expression partition keys cannot define primary keys or unique constraints.
 
 ### General modeling boundaries {#modeling-limits}
 
