@@ -1,4 +1,4 @@
-import { getDialect, type Model, type Schema } from '@dowel/core';
+import { getDialect, type Model, type Schema, supportsObjectComment } from '@dowel/core';
 import { useTranslation } from 'react-i18next';
 
 import { canRenameSchema, isMssqlDboSchema, schemaChildCounts } from '../schema-objects.ts';
@@ -56,7 +56,7 @@ export const SchemaInspector = ({
         {isDbo && <p className="hint m-0">{t('insp.schemaDboImmutable')}</p>}
       </div>
 
-      {dialectSpec.capabilities.comments && (
+      {supportsObjectComment(model.dialect, 'schema') && (
         <Labeled label={t('insp.comment')}>
           <Field
             ws={ws}

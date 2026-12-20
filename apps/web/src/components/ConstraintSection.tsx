@@ -10,6 +10,7 @@ import {
   type Model,
   newId,
   type PrimaryKey,
+  supportsObjectComment,
   type Table,
   type Unique,
 } from '@dowel/core';
@@ -39,9 +40,11 @@ import {
   type CheckFormDraft,
   draftFromCheck,
   draftFromForeignKey,
+  draftFromPk,
   draftFromUnique,
   emptyCheckDraft,
   emptyForeignKeyDraft,
+  emptyPkDraft,
   emptyUniqueDraft,
   type FkMatchType,
   type ForeignKeyFormDraft,
@@ -52,7 +55,9 @@ import {
   formatUniqueSummary,
   localizeConstraintValidationError,
   moveForeignKeyPair,
+  movePkDraftColumn,
   moveUniqueColumn,
+  type PkFormDraft,
   reorderPkColumns,
   selectForeignKeyRefTable,
   selectForeignKeyTargetKey,
@@ -61,10 +66,26 @@ import {
   updateForeignKeyPair,
   validateAndBuildCheckPayload,
   validateAndBuildForeignKeyPayload,
+  validateAndBuildPkUpdateArgs,
   validateAndBuildUniquePayload,
 } from '../constraint-editor.ts';
+import {
+  buildAtomicEditOps,
+  buildCreateWithCommentOps,
+  buildKeyMetaOps,
+  canEditKeyMeta,
+  dispatchAtomicOps,
+  draftFromKeyMeta,
+  emptyKeyMetaDraft,
+  isCheckDefUnchanged,
+  isForeignKeyDefUnchanged,
+  isUniqueDefUnchanged,
+  type KeyMetaDraft,
+  localizeKeyRenameError,
+} from '../key-meta-editor.ts';
 import type { Workspace } from '../workspace.ts';
 import { Field } from './InspectorField.tsx';
+import { KeyCommentPreview, KeyMetaFields, KeyNameModeBadge } from './KeyMetaControls.tsx';
 import { cx, IconButton, Menu } from './ui.tsx';
 
 export interface ConstraintSectionProps {
@@ -86,7 +107,7 @@ export interface ConstraintSectionProps {
 
 type FormMode =
   | { kind: 'add'; target: 'check' | 'unique' | 'fk' }
-  | { kind: 'edit'; target: 'check' | 'unique' | 'fk'; id: string };
+  | { kind: 'edit'; target: 'pk' | 'check' | 'unique' | 'fk'; id: string };
 
 const guardImeEnter = (e: KeyboardEvent<HTMLInputElement>) => {
   if (e.key === 'Enter' && e.nativeEvent.isComposing) {
@@ -116,10 +137,14 @@ export const ConstraintSection = ({
 
   const [prevTableId, setPrevTableId] = useState(table.id);
   const [mode, setMode] = useState<FormMode | null>(null);
+  const [pkDraft, setPkDraft] = useState<PkFormDraft>(() => emptyPkDraft());
   const [uniqueDraft, setUniqueDraft] = useState<UniqueFormDraft>(() => emptyUniqueDraft());
   const [checkDraft, setCheckDraft] = useState<CheckFormDraft>(() => emptyCheckDraft());
   const [fkDraft, setFkDraft] = useState<ForeignKeyFormDraft>(() => emptyForeignKeyDraft());
+  const [metaDraft, setMetaDraft] = useState<KeyMetaDraft>(() => emptyKeyMetaDraft());
+  const [addComment, setAddComment] = useState('');
   const [formErr, setFormErr] = useState<string | null>(null);
+  const [metaErr, setMetaErr] = useState<string | null>(null);
   const [pkErr, setPkErr] = useState<string | null>(null);
   const basisRef = useRef<Versions | undefined>(undefined);
 
@@ -127,14 +152,40 @@ export const ConstraintSection = ({
   if (prevTableId !== table.id) {
     setPrevTableId(table.id);
     setMode(null);
+    setPkDraft(emptyPkDraft());
     setUniqueDraft(emptyUniqueDraft());
     setCheckDraft(emptyCheckDraft());
     setFkDraft(emptyForeignKeyDraft());
+    setMetaDraft(emptyKeyMetaDraft());
+    setAddComment('');
     setFormErr(null);
+    setMetaErr(null);
     setPkErr(null);
+  } else if (mode?.kind === 'edit') {
+    // 正在编辑的对象被删除、主键换 ID 或主键列集合在外部被修改（例如列列表取消/勾选主键列）时，立刻清理残留表单状态
+    const pkColsMatch =
+      pk?.id === mode.id &&
+      pk.columns.length === pkDraft.columns.length &&
+      pk.columns.every((c) => pkDraft.columns.includes(c));
+    const stillExists =
+      mode.target === 'pk'
+        ? pkColsMatch
+        : mode.target === 'unique'
+          ? uniques.some((x) => x.id === mode.id)
+          : mode.target === 'check'
+            ? checks.some((x) => x.id === mode.id)
+            : fks.some((x) => x.id === mode.id);
+    if (!stillExists) {
+      setMode(null);
+      setPkDraft(emptyPkDraft());
+      setMetaDraft(emptyKeyMetaDraft());
+      setFormErr(null);
+      setMetaErr(null);
+    }
   }
 
   const nameId = useId();
+  const addCommentId = useId();
   const checkExprId = useId();
   const fkRefTableId = useId();
   const fkTargetKeyId = useId();
@@ -149,12 +200,18 @@ export const ConstraintSection = ({
 
   const closeForm = () => {
     setMode(null);
+    setMetaDraft(emptyKeyMetaDraft());
+    setAddComment('');
     setFormErr(null);
+    setMetaErr(null);
   };
 
   const openAdd = (target: 'check' | 'unique' | 'fk') => {
     setFormErr(null);
+    setMetaErr(null);
     setPkErr(null);
+    setMetaDraft(emptyKeyMetaDraft());
+    setAddComment('');
     if (target === 'check') {
       setCheckDraft(emptyCheckDraft());
       basisRef.current = ws.client.basisOf(tableIds);
@@ -168,8 +225,20 @@ export const ConstraintSection = ({
     setMode({ kind: 'add', target });
   };
 
+  const openEditPk = (targetPk: PrimaryKey) => {
+    setPkDraft(draftFromPk(model, targetPk));
+    setMetaDraft(draftFromKeyMeta(targetPk));
+    setMetaErr(null);
+    setFormErr(null);
+    setPkErr(null);
+    basisRef.current = ws.client.basisOf([table.id, targetPk.id, ...cols.map((c) => c.id)]);
+    setMode({ kind: 'edit', target: 'pk', id: targetPk.id });
+  };
+
   const openEditUnique = (u: Unique) => {
     setUniqueDraft(draftFromUnique(u));
+    setMetaDraft(draftFromKeyMeta(u));
+    setMetaErr(null);
     setFormErr(null);
     basisRef.current = ws.client.basisOf([table.id, u.id, ...cols.map((c) => c.id)]);
     setMode({ kind: 'edit', target: 'unique', id: u.id });
@@ -177,6 +246,8 @@ export const ConstraintSection = ({
 
   const openEditCheck = (ck: Check) => {
     setCheckDraft(draftFromCheck(ck));
+    setMetaDraft(draftFromKeyMeta(ck));
+    setMetaErr(null);
     setFormErr(null);
     basisRef.current = ws.client.basisOf([ck.id, ...tableIds]);
     setMode({ kind: 'edit', target: 'check', id: ck.id });
@@ -184,9 +255,39 @@ export const ConstraintSection = ({
 
   const openEditFk = (fk: ForeignKey) => {
     setFkDraft(draftFromForeignKey(model, fk));
+    setMetaDraft(draftFromKeyMeta(fk));
+    setMetaErr(null);
     setFormErr(null);
     basisRef.current = ws.client.basisOf([table.id, fk.id, fk.refTable, ...cols.map((c) => c.id)]);
     setMode({ kind: 'edit', target: 'fk', id: fk.id });
+  };
+
+  const handleSubmitPk = () => {
+    if (!activeMode || activeMode.target !== 'pk') return;
+    if (!pk || pk.id !== activeMode.id) {
+      closeForm();
+      return;
+    }
+    const pkRes = validateAndBuildPkUpdateArgs(
+      model,
+      table,
+      pk,
+      pkDraft,
+      caps.pkClustered && hasOtherClustered(pk.id),
+    );
+    if (!pkRes.ok) {
+      setFormErr(localizeConstraintValidationError(pkRes, tr));
+      return;
+    }
+    const metaRes = buildKeyMetaOps(model, pk, metaDraft);
+    if (!metaRes.ok) {
+      setMetaErr(localizeKeyRenameError(metaRes.error, tr));
+      return;
+    }
+    const defOp = pkRes.args ? { name: 'setPrimaryKey', args: pkRes.args } : null;
+    const ops = buildAtomicEditOps(defOp, metaRes.ops);
+    if (dispatchAtomicOps(ws, ops, basisRef.current)) closeForm();
+    else setFormErr(t('insp.constraintErrInvalid'));
   };
 
   const handleReorderPk = (index: number, delta: -1 | 1) => {
@@ -212,11 +313,33 @@ export const ConstraintSection = ({
       setFormErr(localizeConstraintValidationError(res, tr));
       return;
     }
-    const ok =
-      activeMode.kind === 'add'
-        ? ws.act('addCheck', buildAddCheckArgs(newId(), table.id, res), basisRef.current)
-        : ws.act('updateCheck', buildUpdateCheckArgs(activeMode.id, res), basisRef.current);
-    if (ok) closeForm();
+    if (activeMode.kind === 'add') {
+      const id = newId();
+      const ops = buildCreateWithCommentOps(
+        dialect,
+        'check',
+        { name: 'addCheck', args: buildAddCheckArgs(id, table.id, res) },
+        id,
+        addComment,
+      );
+      if (dispatchAtomicOps(ws, ops, basisRef.current)) closeForm();
+      else setFormErr(t('insp.constraintErrInvalid'));
+      return;
+    }
+    const target = checks.find((x) => x.id === activeMode.id);
+    if (!target) {
+      closeForm();
+      return;
+    }
+    const metaRes = buildKeyMetaOps(model, target, metaDraft);
+    if (!metaRes.ok) {
+      setMetaErr(localizeKeyRenameError(metaRes.error, tr));
+      return;
+    }
+    const updateArgs = buildUpdateCheckArgs(activeMode.id, res);
+    const defOp = isCheckDefUnchanged(target, updateArgs) ? null : { name: 'updateCheck', args: updateArgs };
+    const ops = buildAtomicEditOps(defOp, metaRes.ops);
+    if (dispatchAtomicOps(ws, ops, basisRef.current)) closeForm();
     else setFormErr(t('insp.constraintErrInvalid'));
   };
 
@@ -232,11 +355,35 @@ export const ConstraintSection = ({
       setFormErr(localizeConstraintValidationError(res, tr));
       return;
     }
-    const ok =
-      activeMode.kind === 'add'
-        ? ws.act('addUnique', buildAddUniqueArgs(newId(), table.id, res))
-        : ws.act('updateUnique', buildUpdateUniqueArgs(activeMode.id, res), basisRef.current);
-    if (ok) closeForm();
+    if (activeMode.kind === 'add') {
+      const id = newId();
+      const ops = buildCreateWithCommentOps(
+        dialect,
+        'unique',
+        { name: 'addUnique', args: buildAddUniqueArgs(id, table.id, res) },
+        id,
+        addComment,
+      );
+      if (dispatchAtomicOps(ws, ops)) closeForm();
+      else setFormErr(t('insp.constraintErrInvalid'));
+      return;
+    }
+    const target = uniques.find((x) => x.id === activeMode.id);
+    if (!target) {
+      closeForm();
+      return;
+    }
+    const metaRes = buildKeyMetaOps(model, target, metaDraft);
+    if (!metaRes.ok) {
+      setMetaErr(localizeKeyRenameError(metaRes.error, tr));
+      return;
+    }
+    const updateArgs = buildUpdateUniqueArgs(activeMode.id, res);
+    const defOp = isUniqueDefUnchanged(target, updateArgs)
+      ? null
+      : { name: 'updateUnique', args: updateArgs };
+    const ops = buildAtomicEditOps(defOp, metaRes.ops);
+    if (dispatchAtomicOps(ws, ops, basisRef.current)) closeForm();
     else setFormErr(t('insp.constraintErrInvalid'));
   };
 
@@ -247,11 +394,35 @@ export const ConstraintSection = ({
       setFormErr(localizeConstraintValidationError(res, tr));
       return;
     }
-    const ok =
-      activeMode.kind === 'add'
-        ? ws.act('addForeignKey', buildAddForeignKeyArgs(newId(), table.id, res))
-        : ws.act('updateForeignKey', buildUpdateForeignKeyArgs(activeMode.id, res), basisRef.current);
-    if (ok) closeForm();
+    if (activeMode.kind === 'add') {
+      const id = newId();
+      const ops = buildCreateWithCommentOps(
+        dialect,
+        'foreignKey',
+        { name: 'addForeignKey', args: buildAddForeignKeyArgs(id, table.id, res) },
+        id,
+        addComment,
+      );
+      if (dispatchAtomicOps(ws, ops)) closeForm();
+      else setFormErr(t('insp.constraintErrInvalid'));
+      return;
+    }
+    const target = fks.find((x) => x.id === activeMode.id);
+    if (!target) {
+      closeForm();
+      return;
+    }
+    const metaRes = buildKeyMetaOps(model, target, metaDraft);
+    if (!metaRes.ok) {
+      setMetaErr(localizeKeyRenameError(metaRes.error, tr));
+      return;
+    }
+    const updateArgs = buildUpdateForeignKeyArgs(activeMode.id, res);
+    const defOp = isForeignKeyDefUnchanged(target, updateArgs)
+      ? null
+      : { name: 'updateForeignKey', args: updateArgs };
+    const ops = buildAtomicEditOps(defOp, metaRes.ops);
+    if (dispatchAtomicOps(ws, ops, basisRef.current)) closeForm();
     else setFormErr(t('insp.constraintErrInvalid'));
   };
 
@@ -260,6 +431,18 @@ export const ConstraintSection = ({
   const activeTargetKey = fkTargetKeys.find((k) => k.id === fkDraft.targetKeyId);
   const selectableRefTables = allTables.filter((x) => !x.partitionOf);
   const uniqueClusteredConflict = caps.uniqueClustered && hasOtherClustered(editingId ?? '');
+  const editingCheckObj =
+    activeMode?.kind === 'edit' && activeMode.target === 'check'
+      ? checks.find((x) => x.id === activeMode.id)
+      : undefined;
+  const editingUniqueObj =
+    activeMode?.kind === 'edit' && activeMode.target === 'unique'
+      ? uniques.find((x) => x.id === activeMode.id)
+      : undefined;
+  const editingFkObj =
+    activeMode?.kind === 'edit' && activeMode.target === 'fk'
+      ? fks.find((x) => x.id === activeMode.id)
+      : undefined;
 
   return (
     <section className="space-y-1.5 border-t border-border pt-3">
@@ -284,16 +467,25 @@ export const ConstraintSection = ({
 
       <ul className="list-none space-y-0.5 p-0">
         {pk && (
-          <li className="group grid grid-cols-[16px_minmax(0,1fr)_auto_auto_auto] items-start gap-x-1 rounded-sm px-1.5 py-1 hover:bg-surface-hover">
+          <li
+            className={cx(
+              'group grid grid-cols-[16px_minmax(0,1fr)_auto_auto_auto] items-start gap-x-1 rounded-sm px-1.5 py-1 hover:bg-surface-hover',
+              editingId === pk.id && 'bg-surface-active',
+            )}
+          >
             <span className="mt-0.5 text-pk">
               <KeyRound size={14} aria-hidden="true" />
             </span>
             <div className="min-w-0 space-y-1">
-              <div className="truncate font-mono text-sm">{pk.name}</div>
+              <div className="flex min-w-0 items-center gap-1.5">
+                <span className="truncate font-mono text-sm">{pk.name}</span>
+                <KeyNameModeBadge dialect={dialect} kind="primaryKey" nameMode={pk.nameMode} />
+              </div>
               <div className="font-mono text-xs break-words text-text-3">
                 {formatPkSummary(model, pk).primary}
               </div>
-              {pk.columns.length > 1 && !locked && (
+              <KeyCommentPreview dialect={dialect} kind="primaryKey" comment={pk.comment} />
+              {pk.columns.length > 1 && !locked && editingId !== pk.id && (
                 <ol className="list-none space-y-0.5 p-0 pt-0.5">
                   {pk.columns.map((cid, i) => (
                     <li
@@ -323,7 +515,7 @@ export const ConstraintSection = ({
                 </ol>
               )}
               {pkErr && <p className="hint error m-0">{pkErr}</p>}
-              {caps.pkClustered && !locked && (
+              {caps.pkClustered && !locked && editingId !== pk.id && (
                 <label className="mt-1 inline-flex items-center gap-1.5 font-sans text-xs text-text-2">
                   <input
                     type="checkbox"
@@ -349,7 +541,18 @@ export const ConstraintSection = ({
                 </label>
               )}
             </div>
-            <span />
+            {!locked && canEditKeyMeta(dialect, 'primaryKey') ? (
+              <IconButton
+                label={t('insp.editPkLabel', { name: pk.name })}
+                size="sm"
+                className="opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100"
+                onClick={() => openEditPk(pk)}
+              >
+                <Pencil size={14} aria-hidden="true" />
+              </IconButton>
+            ) : (
+              <span />
+            )}
             {clip && !isChild && !locked ? (
               <IconButton
                 label={t('clip.copyItem', { name: pk.name })}
@@ -369,6 +572,7 @@ export const ConstraintSection = ({
                 className="opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100"
                 onClick={() => {
                   setPkErr(null);
+                  if (editingId === pk.id) closeForm();
                   ws.act('dropKey', { id: pk.id });
                 }}
               >
@@ -395,7 +599,10 @@ export const ConstraintSection = ({
                 <Link2 size={14} aria-hidden="true" />
               </span>
               <div className="min-w-0 space-y-0.5">
-                <div className="truncate font-mono text-sm">{f.name}</div>
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <span className="truncate font-mono text-sm">{f.name}</span>
+                  <KeyNameModeBadge dialect={dialect} kind="foreignKey" nameMode={f.nameMode} />
+                </div>
                 <div className="font-mono text-xs break-words text-text-3">{summary.primary}</div>
                 {summary.badges.length > 0 && (
                   <div className="flex flex-wrap gap-1 pt-0.5">
@@ -406,6 +613,7 @@ export const ConstraintSection = ({
                     ))}
                   </div>
                 )}
+                <KeyCommentPreview dialect={dialect} kind="foreignKey" comment={f.comment} />
               </div>
               {!locked ? (
                 <IconButton
@@ -465,7 +673,10 @@ export const ConstraintSection = ({
                 <Fingerprint size={14} aria-hidden="true" />
               </span>
               <div className="min-w-0 space-y-0.5">
-                <div className="truncate font-mono text-sm">{u.name}</div>
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <span className="truncate font-mono text-sm">{u.name}</span>
+                  <KeyNameModeBadge dialect={dialect} kind="unique" nameMode={u.nameMode} />
+                </div>
                 <div className="font-mono text-xs break-words text-text-3">{summary.primary}</div>
                 {summary.badges.length > 0 && (
                   <div className="flex flex-wrap gap-1 pt-0.5">
@@ -476,6 +687,7 @@ export const ConstraintSection = ({
                     ))}
                   </div>
                 )}
+                <KeyCommentPreview dialect={dialect} kind="unique" comment={u.comment} />
               </div>
               {!locked ? (
                 <IconButton
@@ -535,7 +747,10 @@ export const ConstraintSection = ({
                 <CheckIcon size={14} aria-hidden="true" />
               </span>
               <div className="min-w-0 space-y-0.5">
-                <div className="truncate font-mono text-sm">{k.name}</div>
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <span className="truncate font-mono text-sm">{k.name}</span>
+                  <KeyNameModeBadge dialect={dialect} kind="check" nameMode={k.nameMode} />
+                </div>
                 <div className="font-mono text-xs text-text-3">
                   <Field
                     ws={ws}
@@ -543,7 +758,7 @@ export const ConstraintSection = ({
                     value={k.expr}
                     basisIds={[k.id, ...tableIds]}
                     mono
-                    disabled={locked}
+                    disabled={locked || isEditing}
                     className="inline-edit"
                     onCommit={(v, b) => ws.act('setCheckExpr', { id: k.id, expr: v.trim() }, b)}
                   />
@@ -557,6 +772,7 @@ export const ConstraintSection = ({
                     ))}
                   </div>
                 )}
+                <KeyCommentPreview dialect={dialect} kind="check" comment={k.comment} />
               </div>
               {!locked ? (
                 <IconButton
@@ -604,8 +820,104 @@ export const ConstraintSection = ({
 
       {totalCount === 0 && !activeMode && <p className="hint">{t('insp.noConstraints')}</p>}
 
+      {activeMode?.target === 'pk' && pk && (
+        <form
+          key={pk.id}
+          className="space-y-2.5 rounded-sm border border-border bg-surface-2 p-2.5"
+          onSubmit={(e) => {
+            e.preventDefault();
+            handleSubmitPk();
+          }}
+        >
+          <div className="text-xs font-semibold text-text-2">{t('insp.editPk')}</div>
+          <KeyMetaFields
+            key={pk.id}
+            model={model}
+            item={pk}
+            draft={metaDraft}
+            error={metaErr}
+            locked={locked}
+            onChange={(next) => {
+              setMetaDraft(next);
+              if (metaErr) setMetaErr(null);
+              if (formErr) setFormErr(null);
+            }}
+          />
+          {pkDraft.columns.length > 1 && (
+            <ol className="list-none space-y-0.5 p-0">
+              {pkDraft.columns.map((cid, i) => (
+                <li
+                  key={cid}
+                  className="bg-surface-1 flex items-center gap-1 rounded-xs px-1.5 py-0.5 font-mono text-xs"
+                >
+                  <span className="w-3.5 shrink-0 text-text-3">{i + 1}.</span>
+                  <span className="min-w-0 flex-1 truncate">{colName(cid)}</span>
+                  <IconButton
+                    label={t('insp.pkMoveUp', { name: colName(cid) })}
+                    size="sm"
+                    disabled={i === 0}
+                    onClick={() => {
+                      setPkDraft((prev) => movePkDraftColumn(prev, i, -1));
+                      if (formErr) setFormErr(null);
+                    }}
+                  >
+                    <ArrowUp size={12} aria-hidden="true" />
+                  </IconButton>
+                  <IconButton
+                    label={t('insp.pkMoveDown', { name: colName(cid) })}
+                    size="sm"
+                    disabled={i === pkDraft.columns.length - 1}
+                    onClick={() => {
+                      setPkDraft((prev) => movePkDraftColumn(prev, i, 1));
+                      if (formErr) setFormErr(null);
+                    }}
+                  >
+                    <ArrowDown size={12} aria-hidden="true" />
+                  </IconButton>
+                </li>
+              ))}
+            </ol>
+          )}
+          {caps.pkClustered && (
+            <label className="inline-flex items-center gap-1.5 font-sans text-xs text-text-2">
+              <input
+                type="checkbox"
+                name="pkClusteredEdit"
+                checked={pkDraft.clustered}
+                disabled={!pkDraft.clustered && hasOtherClustered(pk.id)}
+                title={
+                  !pkDraft.clustered && hasOtherClustered(pk.id)
+                    ? t('insp.mssqlClusteredConflict')
+                    : undefined
+                }
+                onChange={(e) => {
+                  setPkDraft((prev) => ({ ...prev, clustered: e.target.checked }));
+                  if (formErr) setFormErr(null);
+                }}
+              />
+              {t('insp.mssqlClustered')}
+            </label>
+          )}
+          {formErr && <p className="hint error m-0">{formErr}</p>}
+          <div className="flex justify-end gap-1.5">
+            <button
+              type="button"
+              className="btn ghost"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={closeForm}
+            >
+              {t('dlg.cancel')}
+            </button>
+            <button type="submit" className="btn primary">
+              {t('insp.savePk')}
+            </button>
+          </div>
+        </form>
+      )}
+
       {activeMode?.target === 'check' && (
         <form
+          key={activeMode.kind === 'edit' ? activeMode.id : 'add-check'}
           className="space-y-2.5 rounded-sm border border-border bg-surface-2 p-2.5"
           onSubmit={(e) => {
             e.preventDefault();
@@ -615,6 +927,22 @@ export const ConstraintSection = ({
           <div className="text-xs font-semibold text-text-2">
             {activeMode.kind === 'add' ? t('insp.addCheck') : t('insp.editCheck')}
           </div>
+
+          {activeMode.kind === 'edit' && editingCheckObj && (
+            <KeyMetaFields
+              key={editingCheckObj.id}
+              model={model}
+              item={editingCheckObj}
+              draft={metaDraft}
+              error={metaErr}
+              locked={locked}
+              onChange={(next) => {
+                setMetaDraft(next);
+                if (metaErr) setMetaErr(null);
+                if (formErr) setFormErr(null);
+              }}
+            />
+          )}
 
           {activeMode.kind === 'add' && (
             <div className="field">
@@ -679,6 +1007,24 @@ export const ConstraintSection = ({
             </label>
           )}
 
+          {activeMode.kind === 'add' && supportsObjectComment(dialect, 'check') && (
+            <div className="field">
+              <label htmlFor={addCommentId} className="label">
+                {t('insp.comment')}
+              </label>
+              <input
+                id={addCommentId}
+                name="constraintComment"
+                type="text"
+                className="input"
+                placeholder={t('insp.commentPlaceholder')}
+                value={addComment}
+                onKeyDown={guardImeEnter}
+                onChange={(e) => setAddComment(e.target.value)}
+              />
+            </div>
+          )}
+
           {formErr && <p className="hint error m-0">{formErr}</p>}
 
           <div className="flex justify-end gap-1.5">
@@ -699,6 +1045,7 @@ export const ConstraintSection = ({
 
       {activeMode?.target === 'unique' && (
         <form
+          key={activeMode.kind === 'edit' ? activeMode.id : 'add-unique'}
           className="space-y-2.5 rounded-sm border border-border bg-surface-2 p-2.5"
           onSubmit={(e) => {
             e.preventDefault();
@@ -708,6 +1055,22 @@ export const ConstraintSection = ({
           <div className="text-xs font-semibold text-text-2">
             {activeMode.kind === 'add' ? t('insp.addUnique') : t('insp.editUnique')}
           </div>
+
+          {activeMode.kind === 'edit' && editingUniqueObj && (
+            <KeyMetaFields
+              key={editingUniqueObj.id}
+              model={model}
+              item={editingUniqueObj}
+              draft={metaDraft}
+              error={metaErr}
+              locked={locked}
+              onChange={(next) => {
+                setMetaDraft(next);
+                if (metaErr) setMetaErr(null);
+                if (formErr) setFormErr(null);
+              }}
+            />
+          )}
 
           {activeMode.kind === 'add' && (
             <div className="field">
@@ -851,6 +1214,24 @@ export const ConstraintSection = ({
             </div>
           )}
 
+          {activeMode.kind === 'add' && supportsObjectComment(dialect, 'unique') && (
+            <div className="field">
+              <label htmlFor={addCommentId} className="label">
+                {t('insp.comment')}
+              </label>
+              <input
+                id={addCommentId}
+                name="constraintComment"
+                type="text"
+                className="input"
+                placeholder={t('insp.commentPlaceholder')}
+                value={addComment}
+                onKeyDown={guardImeEnter}
+                onChange={(e) => setAddComment(e.target.value)}
+              />
+            </div>
+          )}
+
           {formErr && <p className="hint error m-0">{formErr}</p>}
 
           <div className="flex justify-end gap-1.5">
@@ -871,6 +1252,7 @@ export const ConstraintSection = ({
 
       {activeMode?.target === 'fk' && (
         <form
+          key={activeMode.kind === 'edit' ? activeMode.id : 'add-fk'}
           className="space-y-2.5 rounded-sm border border-border bg-surface-2 p-2.5"
           onSubmit={(e) => {
             e.preventDefault();
@@ -880,6 +1262,22 @@ export const ConstraintSection = ({
           <div className="text-xs font-semibold text-text-2">
             {activeMode.kind === 'add' ? t('insp.addFk') : t('insp.editFk')}
           </div>
+
+          {activeMode.kind === 'edit' && editingFkObj && (
+            <KeyMetaFields
+              key={editingFkObj.id}
+              model={model}
+              item={editingFkObj}
+              draft={metaDraft}
+              error={metaErr}
+              locked={locked}
+              onChange={(next) => {
+                setMetaDraft(next);
+                if (metaErr) setMetaErr(null);
+                if (formErr) setFormErr(null);
+              }}
+            />
+          )}
 
           {activeMode.kind === 'add' && (
             <div className="field">
@@ -1129,6 +1527,24 @@ export const ConstraintSection = ({
                   {t('insp.constraintInitiallyDeferred')}
                 </label>
               )}
+            </div>
+          )}
+
+          {activeMode.kind === 'add' && supportsObjectComment(dialect, 'foreignKey') && (
+            <div className="field">
+              <label htmlFor={addCommentId} className="label">
+                {t('insp.comment')}
+              </label>
+              <input
+                id={addCommentId}
+                name="constraintComment"
+                type="text"
+                className="input"
+                placeholder={t('insp.commentPlaceholder')}
+                value={addComment}
+                onKeyDown={guardImeEnter}
+                onChange={(e) => setAddComment(e.target.value)}
+              />
             </div>
           )}
 

@@ -443,12 +443,19 @@ export const mssqlDialect: DialectSpec = {
   validateModel: validateMssqlModel,
   refreshDerivedNames: refreshMssqlDerivedNames,
   isNameTaken: (m, space, containerId, name, selfId) => {
+    const self = selfId ? m.objects[selfId] : undefined;
     if (space === 'con') {
       const tbl = m.objects[containerId];
       if (tbl?.kind === 'table') {
+        if (self?.kind === 'check' || self?.kind === 'foreignKey') {
+          return isMssqlObjTaken(m, tbl.parent, name, selfId);
+        }
         return isMssqlObjTaken(m, tbl.parent, name, selfId) || isMssqlIdxTaken(m, tbl.id, name, selfId);
       }
       return false;
+    }
+    if (self?.kind === 'index') {
+      return isMssqlIdxTaken(m, self.parent, name, selfId);
     }
     return isMssqlObjTaken(m, containerId, name, selfId);
   },

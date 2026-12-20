@@ -1,7 +1,7 @@
 // 多方言统一抽象契约（纯函数、无 I/O，前后端共用、浏览器轻量安全）。
 import type { ClipboardDialect } from './clipboard-dialect.ts';
 import type { ModelCompatibilityIssue } from './diagnostics.ts';
-import type { Dialect, Model } from './ir.ts';
+import type { Dialect, Kind, Model } from './ir.ts';
 import type { PlanOptions } from './pg/capabilities.ts';
 import type { Step, Token } from './plan-types.ts';
 
@@ -109,6 +109,51 @@ export type IdentKind =
   | 'extension'
   | 'constraint'
   | 'index';
+
+export type KeyKind = 'primaryKey' | 'unique' | 'check' | 'foreignKey' | 'index';
+
+/**
+ * 判断某方言下的约束或索引是否支持显式自定义命名（`renameKey` / `resetKeyName`）。
+ * 单一事实源：Core（`edit.ts`）与 Web 属性面板共用。
+ * - PG / SQL Server / SQLite：主键、唯一约束、检查约束、外键、索引全部支持显式命名并可无损读回。
+ * - MySQL：主键名固定为 `'PRIMARY'` 不支持显式命名；其余 4 类约束/索引均支持。
+ */
+export const supportsKeyExplicitName = (dialect: Dialect, kind: KeyKind): boolean => {
+  if (dialect === 'mysql' && kind === 'primaryKey') return false;
+  return true;
+};
+
+/**
+ * 判断某方言下的对象种类是否真实支持引擎级对象注释（规划发射 + 快照读回严格 0-diff）。
+ * 单一事实源：Core 与 Web 属性面板共用。
+ * - PG：除 `opaque`（注释内联在 DDL 中）外全部结构化对象均支持 `COMMENT ON`。
+ * - MySQL：仅 `table`、`column`、`index` 支持 `COMMENT`。
+ * - SQL Server：`schema`、`table`、`sequence`、`column`、`primaryKey`、`unique`、`check`、`foreignKey`、`index`
+ *   支持 `MS_Description` 扩展属性；无 `enum`/`extension`，`opaque` 除外。
+ * - SQLite：不支持对象注释。
+ */
+export const supportsObjectComment = (dialect: Dialect, kind: Kind): boolean => {
+  switch (dialect) {
+    case 'pg':
+      return kind !== 'opaque';
+    case 'mysql':
+      return kind === 'table' || kind === 'column' || kind === 'index';
+    case 'mssql':
+      return (
+        kind === 'schema' ||
+        kind === 'table' ||
+        kind === 'sequence' ||
+        kind === 'column' ||
+        kind === 'primaryKey' ||
+        kind === 'unique' ||
+        kind === 'check' ||
+        kind === 'foreignKey' ||
+        kind === 'index'
+      );
+    case 'sqlite':
+      return false;
+  }
+};
 
 export interface DialectSpec {
   readonly id: Dialect;

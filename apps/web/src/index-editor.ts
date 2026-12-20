@@ -345,6 +345,18 @@ export const buildAddIndexArgs = (
   ...(payload.spec.ext ? { ext: payload.spec.ext } : {}),
 });
 
+/** 构造 updateIndex mutator 参数 */
+export const buildUpdateIndexArgs = (id: string, payload: Extract<IndexValidationResult, { ok: true }>) => ({
+  id,
+  elements: payload.spec.elements,
+  unique: payload.spec.unique,
+  method: payload.spec.method,
+  include: payload.spec.include ?? [],
+  where: payload.spec.where ?? null,
+  nullsNotDistinct: payload.spec.nullsNotDistinct ?? false,
+  ext: payload.spec.ext ?? null,
+});
+
 export const validateAndBuildIndexPayload = (
   model: Model,
   table: Table,

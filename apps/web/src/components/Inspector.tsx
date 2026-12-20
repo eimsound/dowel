@@ -7,11 +7,7 @@ import {
   type Column,
   childrenOf,
   columnsOf,
-  rootTableId,
-  deepEqual,
   effectiveColumnsOf,
-  formatPartitionBound,
-  formatPartitionBy,
   getDialect,
   hasOtherMssqlClustered,
   isMssqlIdentityEligibleType,
@@ -27,16 +23,14 @@ import {
   normalizeType,
   parsePartitionBound,
   partitionKeyColumns,
-  type PartitionKey,
-  type PartitionSpec,
-  type PartitionStrategy,
   resolvePartitionBy,
+  rootTableId,
   type Sequence,
   type SequenceOptions,
   splitMysqlTypeModifiers,
   SQLITE_STRICT_TYPES,
+  supportsObjectComment,
   type Table,
-  validatePartitionBoundCode,
   withModelIndex,
 } from '@dowel/core';
 import type { Versions } from '@dowel/sync';
@@ -57,12 +51,10 @@ import {
   Layers,
   List,
   MousePointerClick,
-  Pencil,
   Plus,
   Puzzle,
   Table2,
   Trash2,
-  Unlink,
 } from 'lucide-react';
 import { memo, type ReactNode, useId, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -109,6 +101,7 @@ import type { Workspace } from '../workspace.ts';
 import { isUntypedColumn, shortType, typeLabel } from './Canvas.tsx';
 import {
   ColumnCollationEditor,
+  ColumnCommentEditor,
   ColumnDefaultEditor,
   PgIdentityOptionsEditor,
   PgNotNullNameEditor,
@@ -124,6 +117,7 @@ import { ExtensionInspector } from './ExtensionInspector.tsx';
 import { IndexSection } from './IndexSection.tsx';
 import { Field, Labeled } from './InspectorField.tsx';
 import { Modal } from './Modal.tsx';
+import { PartitionBoundSection, PartitionSection } from './PartitionSection.tsx';
 import { SchemaInspector } from './SchemaInspector.tsx';
 import { Banner, cx, Empty, IconButton, Menu, type MenuItem, Sql } from './ui.tsx';
 
@@ -158,38 +152,6 @@ const Section = ({
   </section>
 );
 
-/** 面板里的新增表单：标题 + 内容 + 取消 / 确认 */
-const AddForm = ({
-  title,
-  children,
-  onCancel,
-  submit,
-}: {
-  title: string;
-  children: ReactNode;
-  onCancel: () => void;
-  submit?: ReactNode;
-}) => {
-  const { t } = useTranslation();
-  return (
-    <div className="space-y-2.5 rounded-sm border border-border bg-surface-2 p-2.5">
-      <div className="text-xs font-semibold text-text-2">{title}</div>
-      {children}
-      <div className="flex justify-end gap-1.5">
-        <button
-          type="button"
-          className="btn ghost"
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={onCancel}
-        >
-          {t('dlg.cancel')}
-        </button>
-        {submit}
-      </div>
-    </div>
-  );
-};
-
 /**
  * 解析类型输入：枚举名（可带 schema、可带 []）→ typeRef；否则规范化成当前方言的写法。
  * PG 的 `serial (integer)` 等显示写法先换回 `serial`，由核心在写入时展开（ADR 0017 决定 6）。
@@ -208,293 +170,6 @@ const parseType = (m: Model, input: string, index?: ModelIndex): { type: string;
     : undefined;
   return e ? { type: arr, typeRef: e.id } : { type: normalizeType(text, m.dialect), typeRef: null };
 };
-
-// ───── 分区边界动态表单状态 ─────
-
-interface BoundDraft {
-  isDefault: boolean;
-  from: string[];
-  to: string[];
-  list: string;
-  modulus: string;
-  remainder: string;
-}
-
-const initBoundDraft = (spec: PartitionSpec, existing?: string): BoundDraft => {
-  const k = Math.max(1, spec.keys.length);
-  const base: BoundDraft = {
-    isDefault: false,
-    from: Array.from({ length: k }, () => ''),
-    to: Array.from({ length: k }, () => ''),
-    list: '',
-    modulus: '4',
-    remainder: '0',
-  };
-  if (!existing) return base;
-  const parsed = parsePartitionBound(existing);
-  if (!parsed) return base;
-  if (parsed.kind === 'default') return { ...base, isDefault: true };
-  if (parsed.kind === 'range') {
-    return {
-      ...base,
-      from: Array.from({ length: k }, (_, i) => parsed.from[i] ?? ''),
-      to: Array.from({ length: k }, (_, i) => parsed.to[i] ?? ''),
-    };
-  }
-  if (parsed.kind === 'list') return { ...base, list: parsed.values.join(', ') };
-  return { ...base, modulus: String(parsed.modulus), remainder: String(parsed.remainder) };
-};
-
-const evaluateBoundDraft = (
-  spec: PartitionSpec,
-  draft: BoundDraft,
-): { bound: string; errorKey: string | null; errorParams?: Record<string, string | number> } => {
-  if (draft.isDefault && spec.strategy !== 'hash') {
-    return { bound: formatPartitionBound({ kind: 'default' }), errorKey: null };
-  }
-  let bound = '';
-  if (spec.strategy === 'range') {
-    const from = draft.from.map((s) => s.trim());
-    const to = draft.to.map((s) => s.trim());
-    if (from.some((v) => !v) || to.some((v) => !v)) return { bound: '', errorKey: null };
-    bound = formatPartitionBound({ kind: 'range', from, to });
-  } else if (spec.strategy === 'list') {
-    const raw = draft.list.trim();
-    if (!raw) return { bound: '', errorKey: null };
-    bound = `FOR VALUES IN (${raw})`;
-  } else {
-    const modText = draft.modulus.trim();
-    const remText = draft.remainder.trim();
-    if (!modText || !remText) return { bound: '', errorKey: null };
-    if (!/^\d+$/.test(modText) || !/^\d+$/.test(remText)) {
-      return { bound: '', errorKey: 'part.boundErr.hash_integer' };
-    }
-    const modulus = Number(modText);
-    const remainder = Number(remText);
-    if (!Number.isSafeInteger(modulus) || !Number.isSafeInteger(remainder)) {
-      return { bound: '', errorKey: 'part.boundErr.hash_integer' };
-    }
-    bound = formatPartitionBound({ kind: 'hash', modulus, remainder });
-  }
-  const err = validatePartitionBoundCode(spec.strategy, bound, spec.keys.length);
-  if (!err) return { bound, errorKey: null };
-  const { code, ...params } = err;
-  return { bound, errorKey: `part.boundErr.${code}`, errorParams: params };
-};
-
-const BoundInputs = ({
-  spec,
-  draft,
-  onChange,
-  hasDefault,
-  isSelfDefault,
-}: {
-  spec: PartitionSpec;
-  draft: BoundDraft;
-  onChange: (next: BoundDraft) => void;
-  hasDefault: boolean;
-  isSelfDefault?: boolean;
-}) => {
-  const { t } = useTranslation();
-  const defaultBlocked = hasDefault && !isSelfDefault;
-  const keyCount = Math.max(1, spec.keys.length);
-
-  return (
-    <div className="space-y-2">
-      {spec.strategy !== 'hash' && (
-        <div className="space-y-1">
-          <label className="check text-sm">
-            <input
-              type="checkbox"
-              checked={draft.isDefault}
-              disabled={defaultBlocked}
-              onChange={(e) => onChange({ ...draft, isDefault: e.target.checked })}
-            />
-            {t('part.defaultPartition')}
-          </label>
-          {defaultBlocked && <p className="hint">{t('part.defaultExists')}</p>}
-        </div>
-      )}
-
-      {!draft.isDefault && spec.strategy === 'range' && (
-        <div className="space-y-2">
-          {Array.from({ length: keyCount }, (_, idx) => {
-            const suffix = keyCount > 1 ? ` #${idx + 1}` : '';
-            const fromVal = draft.from[idx] ?? '';
-            const toVal = draft.to[idx] ?? '';
-            const setFrom = (v: string) => {
-              const next = [...draft.from];
-              next[idx] = v;
-              onChange({ ...draft, from: next });
-            };
-            const setTo = (v: string) => {
-              const next = [...draft.to];
-              next[idx] = v;
-              onChange({ ...draft, to: next });
-            };
-            return (
-              <div key={idx} className="space-y-1.5">
-                <div className="field">
-                  <div className="flex items-center justify-between">
-                    <span className="label">{`${t('part.rangeFrom')}${suffix}`}</span>
-                    <button
-                      type="button"
-                      className="btn ghost sm font-mono text-[11px]"
-                      onClick={() => setFrom('MINVALUE')}
-                    >
-                      MINVALUE
-                    </button>
-                  </div>
-                  <input
-                    aria-label={`${t('part.rangeFrom')}${suffix}`}
-                    className="input font-mono"
-                    spellCheck={false}
-                    placeholder="'2025-01-01'"
-                    value={fromVal}
-                    onChange={(e) => setFrom(e.target.value)}
-                  />
-                </div>
-                <div className="field">
-                  <div className="flex items-center justify-between">
-                    <span className="label">{`${t('part.rangeTo')}${suffix}`}</span>
-                    <button
-                      type="button"
-                      className="btn ghost sm font-mono text-[11px]"
-                      onClick={() => setTo('MAXVALUE')}
-                    >
-                      MAXVALUE
-                    </button>
-                  </div>
-                  <input
-                    aria-label={`${t('part.rangeTo')}${suffix}`}
-                    className="input font-mono"
-                    spellCheck={false}
-                    placeholder="'2026-01-01'"
-                    value={toVal}
-                    onChange={(e) => setTo(e.target.value)}
-                  />
-                </div>
-              </div>
-            );
-          })}
-          <p className="hint">{t('part.rangeHint')}</p>
-        </div>
-      )}
-
-      {!draft.isDefault && spec.strategy === 'list' && (
-        <div className="space-y-1">
-          <label className="field">
-            <span className="label">{t('part.listValues')}</span>
-            <input
-              aria-label={t('part.listValues')}
-              className="input font-mono"
-              spellCheck={false}
-              placeholder={t('part.listPlaceholder')}
-              value={draft.list}
-              onChange={(e) => onChange({ ...draft, list: e.target.value })}
-            />
-          </label>
-          <p className="hint">{t('part.listHint')}</p>
-        </div>
-      )}
-
-      {spec.strategy === 'hash' && (
-        <div className="grid grid-cols-2 gap-2">
-          <label className="field">
-            <span className="label">{t('part.hashModulus')}</span>
-            <input
-              type="number"
-              min={1}
-              step={1}
-              aria-label={t('part.hashModulus')}
-              className="input font-mono"
-              value={draft.modulus}
-              onChange={(e) => onChange({ ...draft, modulus: e.target.value })}
-            />
-          </label>
-          <label className="field">
-            <span className="label">{t('part.hashRemainder')}</span>
-            <input
-              type="number"
-              min={0}
-              step={1}
-              aria-label={t('part.hashRemainder')}
-              className="input font-mono"
-              value={draft.remainder}
-              onChange={(e) => onChange({ ...draft, remainder: e.target.value })}
-            />
-          </label>
-        </div>
-      )}
-    </div>
-  );
-};
-
-/** 筛选列定义、主键与 CHECK 约束均与分区父表兼容、可挂载为子分区的普通表（与 edit.ts attachPartition 对齐） */
-const compatiblePlainTables = (model: Model, parent: Table, index?: ModelIndex): Table[] => {
-  const compute = (): Table[] => {
-    const rootCols = effectiveColumnsOf(model, parent.id);
-    const ancestorIds = new Set<string>();
-    for (let cur: Table | undefined = parent; cur && !ancestorIds.has(cur.id);) {
-      ancestorIds.add(cur.id);
-      cur = cur.partitionOf ? (model.objects[cur.partitionOf.parent] as Table | undefined) : undefined;
-    }
-    const ancPks = all(model, 'primaryKey').filter((k) => ancestorIds.has(k.parent));
-    const ancChecks = all(model, 'check').filter((k) => ancestorIds.has(k.parent));
-    const referencedByExternalFk = new Set(
-      all(model, 'foreignKey')
-        .filter((fk) => fk.refTable !== fk.parent)
-        .map((fk) => fk.refTable),
-    );
-    const ownedColIds = new Set(
-      all(model, 'sequence')
-        .map((s) => s.ownedBy)
-        .filter((x): x is string => x !== null),
-    );
-    return all(model, 'table').filter((cand) => {
-      if (cand.id === parent.id || cand.partitionBy !== null || cand.partitionOf !== null) return false;
-      if (referencedByExternalFk.has(cand.id)) return false;
-      const cols = columnsOf(model, cand.id);
-      if (cols.length !== rootCols.length) return false;
-      if (cols.some((c) => c.identity !== null || ownedColIds.has(c.id))) return false;
-      const colMap = new Map<string, string>();
-      for (const rc of rootCols) {
-        const cc = cols.find((x) => x.name === rc.name);
-        if (!cc) return false;
-        if (
-          cc.type !== rc.type ||
-          cc.typeRef !== rc.typeRef ||
-          cc.collation !== rc.collation ||
-          cc.notNull !== rc.notNull ||
-          !deepEqual(cc.generated, rc.generated) ||
-          !deepEqual(cc.default, rc.default)
-        ) {
-          return false;
-        }
-        colMap.set(cc.id, rc.id);
-      }
-      const candPk = childrenOf(model, cand.id, 'primaryKey')[0];
-      if (candPk && ancPks.length > 0) {
-        const mapped = candPk.columns.map((c) => colMap.get(c) ?? c);
-        if (!ancPks.some((pk) => deepEqual(pk.columns, mapped))) return false;
-      }
-      for (const ck of childrenOf(model, cand.id, 'check')) {
-        if (ancChecks.some((ak) => ak.name === ck.name && (ak.expr !== ck.expr || ck.noInherit)))
-          return false;
-      }
-      return true;
-    });
-  };
-  return index ? withModelIndex(model, compute, index) : compute();
-};
-
-interface KeyDraft {
-  mode: 'column' | 'expr';
-  column: string;
-  expr: string;
-  collation: string;
-  opclass: string;
-}
 
 const isIntegerColumn = (c: Column) =>
   !c.typeRef && (c.type === 'smallint' || c.type === 'integer' || c.type === 'bigint');
@@ -759,9 +434,7 @@ const TableInspector = ({
     model.dialect === 'pg' && project.targetPgMajor !== null && project.targetPgMajor < 17;
 
   const isChild = table.partitionOf !== null;
-  const showPartitionSection =
-    dialectSpec.capabilities.partitioning &&
-    (!isChild || table.partitionBy !== null || partitionKeyGuard !== null);
+  const showPartitionSection = dialectSpec.capabilities.partitioning;
   const cols = isChild
     ? withModelIndex(model, () => effectiveColumnsOf(model, table.id), idx)
     : idx.columnsOf(table.id);
@@ -803,21 +476,15 @@ const TableInspector = ({
     return ids;
   }, [idx, isChild, model, table]);
 
-  const spec = table.partitionBy ? resolvePartitionBy(model, table) : null;
-  const children = idx.partitionsOf(table.id);
   const parentTable = table.partitionOf
     ? (model.objects[table.partitionOf.parent] as Table | undefined)
     : undefined;
   const parentSpec = parentTable?.partitionBy ? resolvePartitionBy(model, parentTable) : null;
-  const hasDefaultChild = children.some((c) => parsePartitionBound(c.partitionOf!.bound)?.kind === 'default');
   const parentHasDefault = parentTable
     ? idx
         .partitionsRef(parentTable.id)
         .some((c) => parsePartitionBound(c.partitionOf!.bound)?.kind === 'default')
     : false;
-  const selfIsDefault = !!(
-    table.partitionOf && parsePartitionBound(table.partitionOf.bound)?.kind === 'default'
-  );
 
   const [openCol, setOpenCol] = useState<string | null>(null);
   const [focusNew, setFocusNew] = useState<string | null>(null);
@@ -845,27 +512,6 @@ const TableInspector = ({
       el.textContent = text;
     });
   };
-
-  // 分区配置与子分区操作状态
-  const [editingStrategy, setEditingStrategy] = useState(false);
-  const [draftStrategy, setDraftStrategy] = useState<PartitionStrategy>('range');
-  const [draftKeys, setDraftKeys] = useState<KeyDraft[]>([]);
-  const [partForm, setPartForm] = useState<'add' | 'attach' | null>(null);
-  const [childName, setChildName] = useState('');
-  const [attachTableId, setAttachTableId] = useState('');
-  const [boundDraft, setBoundDraft] = useState<BoundDraft>(() =>
-    initBoundDraft(spec ?? { strategy: 'range', keys: [] }),
-  );
-  const [editingBoundId, setEditingBoundId] = useState<string | null>(null);
-  const [editBoundDraft, setEditBoundDraft] = useState<BoundDraft>(() =>
-    initBoundDraft(spec ?? parentSpec ?? { strategy: 'range', keys: [] }),
-  );
-
-  const strategyLocked = locked || publishedUnknown || isPublished;
-  const activeEditingStrategy = !strategyLocked && !isChild && editingStrategy;
-  const activePartForm = locked || isChild ? null : partForm;
-  const activeEditingBoundId = locked ? null : editingBoundId;
-  const identityCols = cols.filter((c) => c.identity !== null);
 
   const validateMysqlSafeIdent = (trimmed: string): string | null =>
     trimmed && !MYSQL_SAFE_IDENT_RE.test(trimmed) ? t('insp.mysqlSafeIdentErr') : null;
@@ -951,94 +597,10 @@ const TableInspector = ({
     }
   };
 
-  const openStrategyEditor = () => {
-    const curSpec = spec;
-    setDraftStrategy(curSpec?.strategy ?? 'range');
-    if (curSpec?.keys.length) {
-      setDraftKeys(
-        curSpec.keys.map((k) => ({
-          mode: k.column ? 'column' : 'expr',
-          column: k.column ?? cols[0]?.id ?? '',
-          expr: k.expr ?? '',
-          collation: k.collation ?? '',
-          opclass: k.opclass ?? '',
-        })),
-      );
-    } else {
-      setDraftKeys([{ mode: 'column', column: cols[0]?.id ?? '', expr: '', collation: '', opclass: '' }]);
-    }
-    setEditingStrategy(true);
-  };
-
-  const commitStrategy = () => {
-    const keys: PartitionKey[] = draftKeys.map((k) =>
-      k.mode === 'column'
-        ? {
-            column: k.column,
-            expr: null,
-            collation: k.collation.trim() || null,
-            opclass: k.opclass.trim() || null,
-          }
-        : {
-            column: null,
-            expr: k.expr.trim(),
-            collation: k.collation.trim() || null,
-            opclass: k.opclass.trim() || null,
-          },
-    );
-    const nextSpec: PartitionSpec = { strategy: draftStrategy, keys };
-    if (ws.act('setPartitionBy', { id: table.id, partitionBy: nextSpec })) {
-      setEditingStrategy(false);
-    }
-  };
-
-  const strategyValid =
-    draftKeys.length > 0 &&
-    (draftStrategy !== 'list' || draftKeys.length === 1) &&
-    draftKeys.every((k) => (k.mode === 'column' ? !!k.column : !!k.expr.trim()));
-
-  const openAddPartition = () => {
-    if (!spec) return;
-    let n = children.length + 1;
-    const allTables = idx.allRef('table');
-    while (allTables.some((x) => x.name === `${table.name}_p${n}`)) n++;
-    setChildName(`${table.name}_p${n}`);
-    setBoundDraft(initBoundDraft(spec));
-    setPartForm('add');
-  };
-
-  const openAttachPartition = () => {
-    if (!spec) return;
-    const cands = compatiblePlainTables(model, table, idx);
-    setAttachTableId(cands[0]?.id ?? '');
-    setBoundDraft(initBoundDraft(spec));
-    setPartForm('attach');
-  };
-
-  const openEditBound = (target: Table, activeSpec: PartitionSpec) => {
-    setEditBoundDraft(initBoundDraft(activeSpec, target.partitionOf?.bound));
-    setEditingBoundId(target.id);
-  };
-
-  const attachCandidates = activePartForm === 'attach' ? compatiblePlainTables(model, table, idx) : [];
   const enumNames = useMemo(
     () => (dialectSpec.capabilities.enums ? idx.allRef('enum').map((e) => e.name) : []),
     [dialectSpec.capabilities.enums, idx],
   );
-  const formBoundEval = spec ? evaluateBoundDraft(spec, boundDraft) : { bound: '', errorKey: null };
-  const formBoundStr = formBoundEval.bound;
-  const formBoundError = formBoundEval.errorKey
-    ? t(formBoundEval.errorKey, formBoundEval.errorParams ?? {})
-    : null;
-
-  const activeEditSpec = isChild ? parentSpec : spec;
-  const editBoundEval = activeEditSpec
-    ? evaluateBoundDraft(activeEditSpec, editBoundDraft)
-    : { bound: '', errorKey: null };
-  const editBoundStr = editBoundEval.bound;
-  const editBoundError = editBoundEval.errorKey
-    ? t(editBoundEval.errorKey, editBoundEval.errorParams ?? {})
-    : null;
   const tableSchemaSelectId = useId();
   const tableSchemas = useMemo(
     () => (dialectSpec.capabilities.schemas ? availableSchemas(model) : []),
@@ -1102,7 +664,7 @@ const TableInspector = ({
           </select>
         </div>
       )}
-      {dialectSpec.capabilities.comments && (
+      {supportsObjectComment(model.dialect, 'table') && (
         <Labeled label={t('insp.comment')}>
           <Field
             ws={ws}
@@ -1217,71 +779,16 @@ const TableInspector = ({
       )}
 
       {isChild && table.partitionOf && (
-        <Section
-          title={t('part.bound')}
-          action={
-            !locked &&
-            !table.partitionBy && (
-              <>
-                {parentSpec && (
-                  <IconButton
-                    label={t('part.editBoundLabel', { name: table.name })}
-                    size="sm"
-                    onClick={() => openEditBound(table, parentSpec)}
-                  >
-                    <Pencil size={14} aria-hidden="true" />
-                  </IconButton>
-                )}
-                <IconButton
-                  label={t('part.detachLabel', { name: table.name })}
-                  size="sm"
-                  onClick={() => ws.act('detachPartition', { id: table.id })}
-                >
-                  <Unlink size={14} aria-hidden="true" />
-                </IconButton>
-              </>
-            )
-          }
-        >
-          <div className="rounded-sm border border-border bg-surface px-2.5 py-1.5 font-mono text-xs text-text-2">
-            {table.partitionOf.bound}
-          </div>
-          {table.partitionBy && (
-            <div className="flex flex-wrap items-center gap-1.5 pt-1">
-              <span className="badge">{t('part.subPartitionBadge')}</span>
-              <span className="font-mono text-xs text-text-3">{formatPartitionBy(model, table)}</span>
-            </div>
-          )}
-          {activeEditingBoundId === table.id && !table.partitionBy && parentSpec && (
-            <AddForm
-              title={t('part.editBound')}
-              onCancel={() => setEditingBoundId(null)}
-              submit={
-                <button
-                  type="button"
-                  className="btn primary"
-                  disabled={!editBoundStr || !!editBoundError}
-                  onClick={() => {
-                    if (ws.act('setPartitionBound', { id: table.id, bound: editBoundStr })) {
-                      setEditingBoundId(null);
-                    }
-                  }}
-                >
-                  {t('part.saveBound')}
-                </button>
-              }
-            >
-              <BoundInputs
-                spec={parentSpec}
-                draft={editBoundDraft}
-                onChange={setEditBoundDraft}
-                hasDefault={parentHasDefault}
-                isSelfDefault={selfIsDefault}
-              />
-              {editBoundError && <p className="hint text-danger">{editBoundError}</p>}
-            </AddForm>
-          )}
-        </Section>
+        <PartitionBoundSection
+          key={`bound_${table.id}`}
+          model={model}
+          table={table}
+          parentTable={parentTable}
+          parentSpec={parentSpec}
+          parentHasDefault={parentHasDefault}
+          ws={ws}
+          locked={locked}
+        />
       )}
 
       <Section
@@ -2027,6 +1534,7 @@ const TableInspector = ({
                         )}
                       </div>
                     )}
+                    <ColumnCommentEditor ws={ws} model={model} column={c} readOnly={locked} />
                     {table.partitionBy !== null &&
                       pgBlocksPartitionIdentity &&
                       (isIntegerColumn(c) || c.identity !== null) && (
@@ -2079,462 +1587,21 @@ const TableInspector = ({
       />
 
       {showPartitionSection && (
-        <Section
-          title={t('part.section')}
-          count={table.partitionBy ? children.length : undefined}
-          action={
-            !isChild &&
-            !strategyLocked &&
-            !activeEditingStrategy &&
-            !table.partitionBy && (
-              <button type="button" className="btn ghost sm" onClick={openStrategyEditor}>
-                {t('part.configure')}
-              </button>
-            )
-          }
-        >
-          {partitionKeyGuard !== null && (
-            <Banner kind="warn">
-              {t(
-                partitionKeyGuard === 'partitioning_toggled' ? 'part.guard.toggled' : 'part.guard.keyChanged',
-              )}
-            </Banner>
-          )}
-          {!isChild && !table.partitionBy && !activeEditingStrategy && (
-            <p className="hint">
-              {publishedUnknown && !locked
-                ? t('part.publishedChecking')
-                : isPublished && partitionKeyGuard === null
-                  ? t('part.publishedHint')
-                  : t('part.notPartitioned')}
-            </p>
-          )}
-
-          {table.partitionBy && !activeEditingStrategy && (
-            <div className="space-y-2">
-              <div className="rounded-sm border border-border bg-surface px-2.5 py-2">
-                <div className="flex items-center gap-1.5">
-                  <span className="badge font-mono uppercase">{spec?.strategy ?? 'PARTITION'}</span>
-                  <span className="min-w-0 flex-1 truncate font-mono text-xs text-text-2">
-                    {formatPartitionBy(model, table)}
-                  </span>
-                </div>
-                {!isChild && !strategyLocked && (
-                  <div className="mt-2 flex items-center gap-1.5">
-                    <button type="button" className="btn sm" onClick={openStrategyEditor}>
-                      {t('part.editStrategy')}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn ghost sm"
-                      disabled={children.length > 0}
-                      title={children.length > 0 ? t('part.clearHasChildren') : undefined}
-                      onClick={() => ws.act('setPartitionBy', { id: table.id, partitionBy: null })}
-                    >
-                      {t('part.clearStrategy')}
-                    </button>
-                  </div>
-                )}
-              </div>
-              {!isChild && publishedUnknown && !locked && (
-                <p className="hint">{t('part.publishedChecking')}</p>
-              )}
-              {!isChild && isPublished && partitionKeyGuard === null && (
-                <p className="hint">{t('part.publishedHint')}</p>
-              )}
-              {!isChild && pgBlocksPartitionIdentity && identityCols.length > 0 && (
-                <Banner kind="warn">
-                  {t('part.identityRequiresPg17Banner', {
-                    target: project.targetPgMajor,
-                    columns: identityCols.map((c) => c.name).join(', '),
-                  })}
-                </Banner>
-              )}
-            </div>
-          )}
-
-          {activeEditingStrategy && (
-            <AddForm
-              title={t('part.configure')}
-              onCancel={() => setEditingStrategy(false)}
-              submit={
-                <button
-                  type="button"
-                  className="btn primary"
-                  disabled={!strategyValid}
-                  onClick={commitStrategy}
-                >
-                  {t('part.applyStrategy')}
-                </button>
-              }
-            >
-              {pgBlocksPartitionIdentity && identityCols.length > 0 && (
-                <Banner kind="warn">
-                  {t('part.identityRequiresPg17Banner', {
-                    target: project.targetPgMajor,
-                    columns: identityCols.map((c) => c.name).join(', '),
-                  })}
-                </Banner>
-              )}
-              <label className="field">
-                <span className="label">{t('part.strategy')}</span>
-                <select
-                  name="partitionStrategy"
-                  aria-label={t('part.strategy')}
-                  className="select font-mono"
-                  value={draftStrategy}
-                  onChange={(e) => {
-                    const next = e.target.value as PartitionStrategy;
-                    setDraftStrategy(next);
-                    if (next === 'list' && draftKeys.length > 1) {
-                      setDraftKeys((ks) => ks.slice(0, 1));
-                    }
-                  }}
-                >
-                  <option value="range">RANGE</option>
-                  <option value="list">LIST</option>
-                  <option value="hash">HASH</option>
-                </select>
-              </label>
-
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="label">{t('part.keys')}</span>
-                  {draftStrategy !== 'list' && (
-                    <button
-                      type="button"
-                      className="btn ghost sm"
-                      onClick={() =>
-                        setDraftKeys((ks) => [
-                          ...ks,
-                          {
-                            mode: 'column',
-                            column: cols[0]?.id ?? '',
-                            expr: '',
-                            collation: '',
-                            opclass: '',
-                          },
-                        ])
-                      }
-                    >
-                      <Plus size={12} aria-hidden="true" />
-                      {t('part.addKey')}
-                    </button>
-                  )}
-                </div>
-                {draftStrategy === 'list' && <p className="hint">{t('part.listSingleKey')}</p>}
-
-                {draftKeys.map((k, idx) => (
-                  <div key={idx} className="space-y-1.5 rounded-sm border border-border bg-surface p-2">
-                    <div className="flex items-center gap-1.5">
-                      <select
-                        name={`partitionKeyMode_${idx}`}
-                        aria-label={`${t('part.keyMode')} ${idx + 1}`}
-                        className="select w-24 shrink-0"
-                        value={k.mode}
-                        onChange={(e) => {
-                          const mode = e.target.value as 'column' | 'expr';
-                          setDraftKeys((ks) => ks.map((item, i) => (i === idx ? { ...item, mode } : item)));
-                        }}
-                      >
-                        <option value="column">{t('part.keyColumn')}</option>
-                        <option value="expr">{t('part.keyExpr')}</option>
-                      </select>
-
-                      {k.mode === 'column' ? (
-                        <select
-                          name={`partitionKeyCol_${idx}`}
-                          aria-label={`${t('part.pickColumn')} ${idx + 1}`}
-                          className="select min-w-0 flex-1 font-mono"
-                          value={k.column}
-                          onChange={(e) =>
-                            setDraftKeys((ks) =>
-                              ks.map((item, i) => (i === idx ? { ...item, column: e.target.value } : item)),
-                            )
-                          }
-                        >
-                          <option value="">—</option>
-                          {cols.map((c) => (
-                            <option key={c.id} value={c.id}>
-                              {c.name}
-                            </option>
-                          ))}
-                        </select>
-                      ) : (
-                        <input
-                          aria-label={`${t('part.keyExpr')} ${idx + 1}`}
-                          className="input min-w-0 flex-1 font-mono"
-                          spellCheck={false}
-                          placeholder={t('part.keyExprPlaceholder')}
-                          value={k.expr}
-                          onChange={(e) =>
-                            setDraftKeys((ks) =>
-                              ks.map((item, i) => (i === idx ? { ...item, expr: e.target.value } : item)),
-                            )
-                          }
-                        />
-                      )}
-
-                      {draftKeys.length > 1 && (
-                        <IconButton
-                          label={`${t('part.removeKey')} ${idx + 1}`}
-                          size="sm"
-                          onClick={() => setDraftKeys((ks) => ks.filter((_, i) => i !== idx))}
-                        >
-                          <Trash2 size={14} aria-hidden="true" />
-                        </IconButton>
-                      )}
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-1.5">
-                      <input
-                        aria-label={`${t('part.collation')} ${idx + 1}`}
-                        className="input font-mono text-xs"
-                        spellCheck={false}
-                        placeholder={t('part.collation')}
-                        value={k.collation}
-                        onChange={(e) =>
-                          setDraftKeys((ks) =>
-                            ks.map((item, i) => (i === idx ? { ...item, collation: e.target.value } : item)),
-                          )
-                        }
-                      />
-                      <input
-                        aria-label={`${t('part.opclass')} ${idx + 1}`}
-                        className="input font-mono text-xs"
-                        spellCheck={false}
-                        placeholder={t('part.opclass')}
-                        value={k.opclass}
-                        onChange={(e) =>
-                          setDraftKeys((ks) =>
-                            ks.map((item, i) => (i === idx ? { ...item, opclass: e.target.value } : item)),
-                          )
-                        }
-                      />
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </AddForm>
-          )}
-
-          {table.partitionBy && (
-            <div className="space-y-2 pt-1">
-              <div className="flex items-center gap-1.5">
-                <span className="label">{t('part.children')}</span>
-                <span className="count">{children.length}</span>
-                {!locked && !isChild && spec && (
-                  <span className="ml-auto flex items-center gap-1">
-                    <button type="button" className="btn ghost sm" onClick={openAddPartition}>
-                      <Plus size={12} aria-hidden="true" />
-                      {t('part.addChild')}
-                    </button>
-                    <button type="button" className="btn ghost sm" onClick={openAttachPartition}>
-                      {t('part.attachTable')}
-                    </button>
-                  </span>
-                )}
-              </div>
-
-              {children.length > 0 && (
-                <ul className="list-none space-y-1 p-0">
-                  {children.map((ch) => {
-                    const isSubPart = ch.partitionBy !== null;
-                    const chIsDefault = parsePartitionBound(ch.partitionOf!.bound)?.kind === 'default';
-                    return (
-                      <li key={ch.id} className="rounded-sm border border-border bg-surface px-2 py-1.5">
-                        <div className="flex items-center gap-1.5">
-                          <Layers size={13} aria-hidden="true" className="shrink-0 text-text-3" />
-                          <button
-                            type="button"
-                            className="min-w-0 flex-1 truncate text-left font-mono text-sm hover:underline"
-                            disabled={false}
-                            onClick={() => onSelect(ch.id)}
-                          >
-                            {ch.name}
-                          </button>
-                          {isSubPart && <span className="badge shrink-0">{t('part.subPartitionBadge')}</span>}
-                          {!locked && (
-                            <span className="flex shrink-0 items-center gap-0.5">
-                              {!isChild && spec && !isSubPart && (
-                                <IconButton
-                                  label={t('part.editBoundLabel', { name: ch.name })}
-                                  size="sm"
-                                  onClick={() => openEditBound(ch, spec)}
-                                >
-                                  <Pencil size={13} aria-hidden="true" />
-                                </IconButton>
-                              )}
-                              {!isChild && !isSubPart && (
-                                <IconButton
-                                  label={t('part.detachLabel', { name: ch.name })}
-                                  size="sm"
-                                  onClick={() => ws.act('detachPartition', { id: ch.id })}
-                                >
-                                  <Unlink size={13} aria-hidden="true" />
-                                </IconButton>
-                              )}
-                              <IconButton
-                                label={t('part.deleteLabel', { name: ch.name })}
-                                size="sm"
-                                className="hover:!text-danger"
-                                onClick={() => ws.act('dropTable', { id: ch.id })}
-                              >
-                                <Trash2 size={13} aria-hidden="true" />
-                              </IconButton>
-                            </span>
-                          )}
-                        </div>
-                        <div className="mt-0.5 pl-5 font-mono text-xs text-text-3">
-                          {ch.partitionOf!.bound}
-                        </div>
-
-                        {!isChild && activeEditingBoundId === ch.id && spec && (
-                          <div className="mt-2">
-                            <AddForm
-                              title={t('part.editBound')}
-                              onCancel={() => setEditingBoundId(null)}
-                              submit={
-                                <button
-                                  type="button"
-                                  className="btn primary"
-                                  disabled={!editBoundStr || !!editBoundError}
-                                  onClick={() => {
-                                    if (ws.act('setPartitionBound', { id: ch.id, bound: editBoundStr })) {
-                                      setEditingBoundId(null);
-                                    }
-                                  }}
-                                >
-                                  {t('part.saveBound')}
-                                </button>
-                              }
-                            >
-                              <BoundInputs
-                                spec={spec}
-                                draft={editBoundDraft}
-                                onChange={setEditBoundDraft}
-                                hasDefault={hasDefaultChild}
-                                isSelfDefault={chIsDefault}
-                              />
-                              {editBoundError && <p className="hint text-danger">{editBoundError}</p>}
-                            </AddForm>
-                          </div>
-                        )}
-                      </li>
-                    );
-                  })}
-                </ul>
-              )}
-              {children.length === 0 && activePartForm === null && (
-                <p className="hint">{t('part.noChildren')}</p>
-              )}
-
-              {activePartForm === 'add' && spec && (
-                <AddForm
-                  title={t('part.addChild')}
-                  onCancel={() => setPartForm(null)}
-                  submit={
-                    <button
-                      type="button"
-                      className="btn primary"
-                      disabled={!childName.trim() || !formBoundStr || !!formBoundError}
-                      onClick={() => {
-                        if (
-                          ws.act('createPartition', {
-                            id: newId(),
-                            parent: table.id,
-                            name: childName.trim(),
-                            bound: formBoundStr,
-                          })
-                        ) {
-                          setPartForm(null);
-                        }
-                      }}
-                    >
-                      {t('part.addChild')}
-                    </button>
-                  }
-                >
-                  <label className="field">
-                    <span className="label">{t('part.childName')}</span>
-                    <input
-                      aria-label={t('part.childName')}
-                      className="input font-mono"
-                      spellCheck={false}
-                      autoFocus
-                      value={childName}
-                      onChange={(e) => setChildName(e.target.value)}
-                    />
-                  </label>
-                  <BoundInputs
-                    spec={spec}
-                    draft={boundDraft}
-                    onChange={setBoundDraft}
-                    hasDefault={hasDefaultChild}
-                  />
-                  {formBoundError && <p className="hint text-danger">{formBoundError}</p>}
-                </AddForm>
-              )}
-
-              {activePartForm === 'attach' && spec && (
-                <AddForm
-                  title={t('part.attachTable')}
-                  onCancel={() => setPartForm(null)}
-                  submit={
-                    <button
-                      type="button"
-                      className="btn primary"
-                      disabled={!attachTableId || !formBoundStr || !!formBoundError}
-                      onClick={() => {
-                        if (
-                          ws.act('attachPartition', {
-                            parent: table.id,
-                            child: attachTableId,
-                            bound: formBoundStr,
-                          })
-                        ) {
-                          setPartForm(null);
-                        }
-                      }}
-                    >
-                      {t('part.attachSubmit')}
-                    </button>
-                  }
-                >
-                  {attachCandidates.length === 0 ? (
-                    <p className="hint">{t('part.attachNone')}</p>
-                  ) : (
-                    <>
-                      <label className="field">
-                        <span className="label">{t('part.attachPickTable')}</span>
-                        <select
-                          name="attachPartitionTable"
-                          aria-label={t('part.attachPickTable')}
-                          className="select font-mono"
-                          value={attachTableId}
-                          onChange={(e) => setAttachTableId(e.target.value)}
-                        >
-                          {attachCandidates.map((cand) => (
-                            <option key={cand.id} value={cand.id}>
-                              {cand.name}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-                      <BoundInputs
-                        spec={spec}
-                        draft={boundDraft}
-                        onChange={setBoundDraft}
-                        hasDefault={hasDefaultChild}
-                      />
-                      {formBoundError && <p className="hint text-danger">{formBoundError}</p>}
-                    </>
-                  )}
-                </AddForm>
-              )}
-            </div>
-          )}
-        </Section>
+        <PartitionSection
+          key={`part_${table.id}`}
+          model={model}
+          modelIndex={idx}
+          table={table}
+          cols={cols}
+          ws={ws}
+          locked={locked}
+          publishedUnknown={publishedUnknown}
+          isPublished={isPublished}
+          partitionKeyGuard={partitionKeyGuard}
+          pgBlocksPartitionIdentity={pgBlocksPartitionIdentity}
+          targetPgMajor={project.targetPgMajor}
+          onSelect={onSelect}
+        />
       )}
 
       {!isChild && sections && sections.length > 0 && onSetSections && (
@@ -2793,7 +1860,7 @@ const SequenceInspector = ({
           {!canMoveSeq && <p className="hint m-0">{t('insp.sequenceMoveOwnedLocked')}</p>}
         </div>
       )}
-      {dialectSpec.capabilities.comments && (
+      {supportsObjectComment(model.dialect, 'sequence') && (
         <Labeled label={t('insp.comment')}>
           <Field
             ws={ws}

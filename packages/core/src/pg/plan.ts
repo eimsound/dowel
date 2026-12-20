@@ -600,6 +600,14 @@ const planWithIndexes = (
     attachColMap.set(tId, map);
   }
 
+  // 跨根父表换绑（从 rootA 改挂到 rootB）：记录 fromRootColId → toRootColId，供多级子分区及后代复用
+  const rebindColMap = new Map<string, Map<string, string>>();
+  for (const tId of rebinding) {
+    if (rootTableId(from, tId) !== rootTableId(to, tId)) {
+      rebindColMap.set(tId, mapPartitionColumnsAcrossRoots(from, to, tId));
+    }
+  }
+
   // 枚举要重建（删值或重排值）：旧类型改临时名 → 建新类型 → 列转到新类型 → 删旧类型，OID 会变
   const enumRebuild = new Set<string>();
   for (const o of common) {
@@ -702,7 +710,11 @@ const planWithIndexes = (
   const migrateExpr = (expr: string, table: string): string => {
     let e = hasGlobalRename ? remapQualifiedInExpr(expr, exprRemap) : expr;
     // 两阶段：先换成占位名，再换成目标名（处理互换）
-    const rs = colRenames.get(table) ?? colRenames.get(rootTableId(from, table)) ?? [];
+    const rs =
+      colRenames.get(table) ??
+      (inTo(table) ? colRenames.get(rootTableId(to, table)) : undefined) ??
+      colRenames.get(rootTableId(from, table)) ??
+      [];
     rs.forEach(([a], i) => {
       e = renameInExpr(e, a, `__dowel_ph_${i}__`);
     });
@@ -711,12 +723,32 @@ const planWithIndexes = (
     });
     return e;
   };
-  const remapIdsForTable = (tableId: string): Map<string, string> | undefined =>
-    attachColMap.get(tableId) ?? detachRootToNewCol.get(tableId);
+  const remapIdsForTable = (tableId: string): Map<string, string> | undefined => {
+    const lookupChain = (m: Model, startId: string): Map<string, string> | undefined => {
+      let curId: string | null = startId;
+      const seen = new Set<string>();
+      while (curId && !seen.has(curId)) {
+        seen.add(curId);
+        const direct = attachColMap.get(curId) ?? detachRootToNewCol.get(curId) ?? rebindColMap.get(curId);
+        if (direct) return direct;
+        const t: Obj | undefined = m.objects[curId];
+        if (t?.kind !== 'table') break;
+        curId = t.partitionOf?.parent ?? null;
+      }
+      return undefined;
+    };
+    return lookupChain(from, tableId) ?? lookupChain(to, tableId);
+  };
   const tableNeedsMigration = (tableId: string): boolean => {
     if (hasGlobalRename) return true;
-    if (attachColMap.has(tableId) || detachRootToNewCol.has(tableId)) return true;
-    if (colRenames.has(tableId) || colRenames.has(rootTableId(from, tableId))) return true;
+    if (remapIdsForTable(tableId)) return true;
+    if (
+      colRenames.has(tableId) ||
+      colRenames.has(rootTableId(from, tableId)) ||
+      (inTo(tableId) && colRenames.has(rootTableId(to, tableId)))
+    ) {
+      return true;
+    }
     return false;
   };
   const migrated = <T extends Obj>(w: T): T => {
@@ -822,11 +854,11 @@ const planWithIndexes = (
           const toKeyCols = new Set(partitionKeyColumns(to, o).all);
           const fromRoot = rootTableId(from, w.id);
           const toRoot = rootTableId(to, o.id);
+          const rm = remapIdsForTable(o.id);
           const mapFromColToTo = (fromColId: string): string | null => {
             const mapped =
-              attachColMap.get(o.id)?.get(fromColId) ??
+              rm?.get(fromColId) ??
               attachColMap.get(fromRoot)?.get(fromColId) ??
-              detachRootToNewCol.get(o.id)?.get(fromColId) ??
               detachRootToNewCol.get(toRoot)?.get(fromColId);
             if (mapped && inTo(mapped)) return mapped;
             if (!isRemoved(fromColId)) return fromColId;
@@ -1315,6 +1347,71 @@ const planWithIndexes = (
   for (const ix of fromIdx.allRef('index')) {
     if (ix.unique && isRemoved(ix.id)) markRefTableWithGoneKey(ix.parent);
   }
+  // 挂载分区子树时，PG 的 ATTACH PARTITION 会递归把子表及更深后代上与目标祖先等价的本地索引/PK/UNIQUE 并入父索引（且不区分排序方向 desc/nullsFirst）；
+  // 若目标模型仍要求该后代对象作为独立本地约束/索引保留，则必须在 ATTACH 前先删、ATTACH 后于 P15 重建。
+  const normAttachElem = (e: Index['elements'][number]) => [e.column, e.expr, e.opclass, e.collation];
+  const absorbedByAttachingAncestor = (o: Obj): boolean => {
+    if (o.kind !== 'primaryKey' && o.kind !== 'unique' && o.kind !== 'index') return false;
+    if (willAttach.size === 0) return false;
+    let attachRoot: string | null = null;
+    let curId: string | null = o.parent;
+    const seen = new Set<string>();
+    while (curId && !seen.has(curId)) {
+      seen.add(curId);
+      if (willAttach.has(curId)) attachRoot = curId;
+      const t: Obj | undefined = to.objects[curId];
+      if (t?.kind !== 'table') break;
+      curId = t.partitionOf?.parent ?? null;
+    }
+    if (!attachRoot) return false;
+    const newAncs = partitionAncestors(to, attachRoot);
+    if (newAncs.length === 0) return false;
+    for (const anc of newAncs) {
+      if (o.kind === 'primaryKey' || o.kind === 'unique') {
+        for (const k of [...toIdx.childrenOf(anc.id, 'primaryKey'), ...toIdx.childrenOf(anc.id, 'unique')]) {
+          if (same(k.columns, o.columns)) return true;
+        }
+        for (const k of toIdx.childrenOf(anc.id, 'index')) {
+          if (
+            k.method === 'btree' &&
+            k.where === null &&
+            k.elements.every((e) => e.column !== null && !e.opclass && !e.collation) &&
+            same(
+              k.elements.map((e) => e.column),
+              o.columns,
+            )
+          ) {
+            return true;
+          }
+        }
+      } else {
+        const oElems = o.elements.map(normAttachElem);
+        for (const k of toIdx.childrenOf(anc.id, 'index')) {
+          if (
+            k.method === o.method &&
+            same(k.elements.map(normAttachElem), oElems) &&
+            same(k.where, o.where)
+          ) {
+            return true;
+          }
+        }
+        if (
+          o.method === 'btree' &&
+          o.where === null &&
+          o.elements.every((e) => e.column !== null && !e.opclass && !e.collation)
+        ) {
+          const cols = o.elements.map((e) => e.column);
+          for (const k of [
+            ...toIdx.childrenOf(anc.id, 'primaryKey'),
+            ...toIdx.childrenOf(anc.id, 'unique'),
+          ]) {
+            if (same(cols, k.columns)) return true;
+          }
+        }
+      }
+    }
+    return false;
+  };
   for (const kind of ['primaryKey', 'unique', 'check', 'index'] as const) {
     for (const o of toIdx.allRef(kind)) {
       if (!inFrom(o.id)) continue;
@@ -1347,7 +1444,8 @@ const planWithIndexes = (
         (typeChanged.size > 0 && usesCols(w, typeChanged)) ||
         (exprs.length > 0 && exprs.some(mentionsRebuiltEnum)) ||
         enumColExprHit ||
-        partParentRenamedKeyCol
+        partParentRenamedKeyCol ||
+        absorbedByAttachingAncestor(o)
       ) {
         rebuild.add(o.id);
         if (o.kind === 'primaryKey' || o.kind === 'unique' || (w.kind === 'index' && w.unique)) {
@@ -2816,7 +2914,7 @@ const planWithIndexes = (
         o.kind === 'table' &&
         o.partitionBy &&
         m.kind === 'table' &&
-        same(partitionBySql(cur, m, from), partitionBySql(to, o))
+        same(partitionBySql(to, m, from), partitionBySql(to, o))
       ) {
         c.partitionBy = clone(o.partitionBy);
       }
@@ -3003,7 +3101,7 @@ const planWithIndexes = (
     cur.objects[o.id] = fresh(o);
     const columns = columnsOf(to, o.id);
     if (o.partitionOf) {
-      const partSql = partitionBySql(cur, o);
+      const partSql = partitionBySql(cur, o, to);
       const part = partSql ? ` PARTITION BY ${partSql}` : '';
       // 标准分区子表（含入口归一化后的存量旧格式）：直接使用 CREATE TABLE ... PARTITION OF 继承父表列与约束
       emit(
@@ -3013,7 +3111,7 @@ const planWithIndexes = (
       );
     } else {
       for (const c of columns) cur.objects[c.id] = fresh(c);
-      const partSql = partitionBySql(cur, o);
+      const partSql = partitionBySql(cur, o, to);
       const part = partSql ? ` PARTITION BY ${partSql}` : '';
       const body = columns.length ? `\n  ${columns.map((c) => columnDef(c, o)).join(',\n  ')}\n` : '';
       emit('createTable', o.id, `CREATE TABLE ${T(o.id)} (${body})${part}`);

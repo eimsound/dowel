@@ -12,7 +12,7 @@ import {
   tableSupportsForeignKeyRef,
   uniqueSupportsForeignKeyRef,
 } from './constraint-validation.ts';
-import type { IdentKind } from './dialect.ts';
+import { type IdentKind, supportsKeyExplicitName } from './dialect.ts';
 import { EditError } from './errors.ts';
 import {
   checkColumnGeneratedTransitionError,
@@ -3167,6 +3167,9 @@ export const renameKey = (m: Model, id: string, name: string) => {
     o.kind === 'index'
   ))
     throw new EditError('不是约束或索引');
+  if (!supportsKeyExplicitName(m.dialect, o.kind)) {
+    throw new EditError('MySQL 主键名固定为 PRIMARY，不支持自定义命名');
+  }
   normalizePartitionFamily(m, o.parent);
   assertIdent(m, name, o.kind === 'index' ? 'index' : 'constraint');
   const rel = m.dialect === 'sqlite' ? o.kind === 'index' : o.kind !== 'check' && o.kind !== 'foreignKey';
@@ -3180,7 +3183,16 @@ export const renameKey = (m: Model, id: string, name: string) => {
 /** 把名字恢复为自动推导 */
 export const resetKeyName = (m: Model, id: string) => {
   const o = get(m, id);
-  if ('nameMode' in o && o.kind !== 'sequence') {
+  if (
+    o.kind === 'primaryKey' ||
+    o.kind === 'unique' ||
+    o.kind === 'foreignKey' ||
+    o.kind === 'check' ||
+    o.kind === 'index'
+  ) {
+    if (!supportsKeyExplicitName(m.dialect, o.kind)) {
+      throw new EditError('MySQL 主键名固定为 PRIMARY，不支持重置命名');
+    }
     normalizePartitionFamily(m, o.parent);
     o.nameMode = 'derived';
     o.name = ''; // 清空当前名字，按推导规则重新取最小空位（稳定推导名只在输入变化或显式重置时重算）

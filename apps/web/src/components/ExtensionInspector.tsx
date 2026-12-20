@@ -1,4 +1,4 @@
-import { type Extension, getDialect, type Model, newId } from '@dowel/core';
+import { type Extension, type Model, newId, supportsObjectComment } from '@dowel/core';
 import { useId, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -19,7 +19,6 @@ export const ExtensionInspector = ({
   readOnly: boolean;
 }) => {
   const { t } = useTranslation();
-  const dialectSpec = getDialect(model.dialect);
   const schemaName = model.objects[extension.parent]?.name ?? extension.parent;
 
   return (
@@ -46,7 +45,7 @@ export const ExtensionInspector = ({
         </div>
       </div>
 
-      {dialectSpec.capabilities.comments && (
+      {supportsObjectComment(model.dialect, 'extension') && (
         <Labeled label={t('insp.comment')}>
           <Field
             ws={ws}

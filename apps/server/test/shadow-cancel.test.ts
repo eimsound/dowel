@@ -566,7 +566,9 @@ describe('MSSQL 影子库句柄与适配器：close() 取消活跃 Request 并�
       query: async (q: string) => {
         if (q.includes('sp_getapplock')) return { recordset: [{ rc: 0 }] };
         if (q.includes('DB_NAME()')) return { recordset: [{ dbName: 'app_dowel' }] };
-        if (q.includes('sys.extended_properties')) return { recordset: [{ v: SHADOW_MARK }] };
+        if (q.includes('sys.extended_properties') && q.includes('class = 0')) {
+          return { recordset: [{ v: SHADOW_MARK }] };
+        }
         return { recordset: [] };
       },
       batch: async (q: string) => {
