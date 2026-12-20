@@ -1347,10 +1347,11 @@ const planWithIndexes = (
   for (const ix of fromIdx.allRef('index')) {
     if (ix.unique && isRemoved(ix.id)) markRefTableWithGoneKey(ix.parent);
   }
-  // 挂载分区子树时，PG 的 ATTACH PARTITION 会递归把子表及更深后代上与目标祖先等价的本地索引/UNIQUE 并入父索引；
+  // 挂载分区子树时，PG 的 ATTACH PARTITION 会递归把子表及更深后代上与目标祖先等价的本地索引/PK/UNIQUE 并入父索引（且不区分排序方向 desc/nullsFirst）；
   // 若目标模型仍要求该后代对象作为独立本地约束/索引保留，则必须在 ATTACH 前先删、ATTACH 后于 P15 重建。
+  const normAttachElem = (e: Index['elements'][number]) => [e.column, e.expr, e.opclass, e.collation];
   const absorbedByAttachingAncestor = (o: Obj): boolean => {
-    if (o.kind !== 'unique' && o.kind !== 'index') return false;
+    if (o.kind !== 'primaryKey' && o.kind !== 'unique' && o.kind !== 'index') return false;
     if (willAttach.size === 0) return false;
     let attachRoot: string | null = null;
     let curId: string | null = o.parent;
@@ -1366,15 +1367,15 @@ const planWithIndexes = (
     const newAncs = partitionAncestors(to, attachRoot);
     if (newAncs.length === 0) return false;
     for (const anc of newAncs) {
-      if (o.kind === 'unique') {
+      if (o.kind === 'primaryKey' || o.kind === 'unique') {
         for (const k of [...toIdx.childrenOf(anc.id, 'primaryKey'), ...toIdx.childrenOf(anc.id, 'unique')]) {
           if (same(k.columns, o.columns)) return true;
         }
         for (const k of toIdx.childrenOf(anc.id, 'index')) {
           if (
-            k.unique &&
+            k.method === 'btree' &&
             k.where === null &&
-            k.elements.every((e) => e.column !== null) &&
+            k.elements.every((e) => e.column !== null && !e.opclass && !e.collation) &&
             same(
               k.elements.map((e) => e.column),
               o.columns,
@@ -1384,15 +1385,20 @@ const planWithIndexes = (
           }
         }
       } else {
+        const oElems = o.elements.map(normAttachElem);
         for (const k of toIdx.childrenOf(anc.id, 'index')) {
-          if (k.method === o.method && same(k.elements, o.elements) && same(k.where, o.where)) {
+          if (
+            k.method === o.method &&
+            same(k.elements.map(normAttachElem), oElems) &&
+            same(k.where, o.where)
+          ) {
             return true;
           }
         }
         if (
           o.method === 'btree' &&
           o.where === null &&
-          o.elements.every((e) => e.column !== null && !e.desc && !e.nullsFirst && !e.opclass && !e.collation)
+          o.elements.every((e) => e.column !== null && !e.opclass && !e.collation)
         ) {
           const cols = o.elements.map((e) => e.column);
           for (const k of [

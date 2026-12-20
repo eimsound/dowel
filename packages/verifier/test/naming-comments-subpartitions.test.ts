@@ -449,6 +449,108 @@ describe('Wave 8 (#229) 四方言真实引擎闭环验证', () => {
       expect(rAttach.upDiff).toEqual([]);
       expect(rAttach.downDiff).toEqual([]);
     }, 60_000);
+
+    test('R3-B1 (DESC vs ASC): 根表 INDEX (code) 与叶子 INDEX (code DESC / NULLS FIRST) 在脱离/挂载后代子树时双向 0-diff', async () => {
+      const m0 = emptyModel('pg');
+      const s = createSchema(m0, 'public', 's_pub');
+      const root = createTable(m0, s, 'r3_desc_root', 't_root');
+      const cId = addColumn(m0, root, { id: 'c_id', name: 'id', type: 'bigint', notNull: true });
+      const cDay = addColumn(m0, root, { id: 'c_day', name: 'day', type: 'date', notNull: true });
+      const cReg = addColumn(m0, root, { id: 'c_reg', name: 'region', type: 'text', notNull: true });
+      const cTen = addColumn(m0, root, { id: 'c_ten', name: 'tenant', type: 'integer', notNull: true });
+      const cCode = addColumn(m0, root, { id: 'c_code', name: 'code', type: 'text', notNull: true });
+      addPrimaryKey(m0, root, [cId, cDay, cReg, cTen], 'pk_root');
+      addIndex(m0, root, [{ column: cCode }], {}, 'ix_root_code_asc');
+      setPartitionBy(m0, root, {
+        strategy: 'range',
+        keys: [{ column: cDay, expr: null, collation: null, opclass: null }],
+      });
+
+      const mid = createPartition(
+        m0,
+        root,
+        'r3_desc_mid',
+        "FOR VALUES FROM ('2025-01-01') TO ('2026-01-01')",
+        't_mid',
+      );
+      setPartitionBy(m0, mid, {
+        strategy: 'list',
+        keys: [{ column: cReg, expr: null, collation: null, opclass: null }],
+      });
+      const sub = createPartition(m0, mid, 'r3_desc_sub', "FOR VALUES IN ('us')", 't_sub');
+      setPartitionBy(m0, sub, {
+        strategy: 'hash',
+        keys: [{ column: cTen, expr: null, collation: null, opclass: null }],
+      });
+      const leaf = createPartition(
+        m0,
+        sub,
+        'r3_desc_leaf',
+        'FOR VALUES WITH (modulus 2, remainder 0)',
+        't_leaf',
+      );
+      addIndex(
+        m0,
+        leaf,
+        [{ column: cCode, desc: true, nullsFirst: false }],
+        { name: 'leaf_code_desc_ix' },
+        'ix_leaf_desc',
+      );
+      expect(validate(m0)).toEqual([]);
+
+      const m1 = structuredClone(m0);
+      detachPartition(m1, sub);
+      expect(validate(m1)).toEqual([]);
+
+      const rDetach = await verify(db(), m0, m1);
+      expect(rDetach.upDiff).toEqual([]);
+      expect(rDetach.downDiff).toEqual([]);
+
+      const rAttach = await verify(db(), m1, m0);
+      expect(rAttach.upDiff).toEqual([]);
+      expect(rAttach.downDiff).toEqual([]);
+    }, 60_000);
+
+    test('R3-B1 (祖先 UNIQUE vs 叶子本地 PRIMARY KEY): 脱离/挂载中间分区时本地 PK 不被祖先 UNIQUE 吸收，双向 0-diff', async () => {
+      const m0 = emptyModel('pg');
+      const s = createSchema(m0, 'public', 's_pub');
+      const root = createTable(m0, s, 'r3_pk_root', 't_root');
+      const cDay = addColumn(m0, root, { id: 'c_day', name: 'day', type: 'date', notNull: true });
+      const cReg = addColumn(m0, root, { id: 'c_reg', name: 'region', type: 'text', notNull: true });
+      const cCode = addColumn(m0, root, { id: 'c_code', name: 'code', type: 'text', notNull: true });
+      addUnique(m0, root, [cCode, cDay, cReg], false, 'uq_root_code');
+      setPartitionBy(m0, root, {
+        strategy: 'range',
+        keys: [{ column: cDay, expr: null, collation: null, opclass: null }],
+      });
+
+      const mid = createPartition(
+        m0,
+        root,
+        'r3_pk_mid',
+        "FOR VALUES FROM ('2025-01-01') TO ('2026-01-01')",
+        't_mid',
+      );
+      setPartitionBy(m0, mid, {
+        strategy: 'list',
+        keys: [{ column: cReg, expr: null, collation: null, opclass: null }],
+      });
+      const leaf = createPartition(m0, mid, 'r3_pk_leaf', "FOR VALUES IN ('us')", 't_leaf');
+      addPrimaryKey(m0, leaf, [cCode, cDay, cReg], 'pk_leaf_local');
+      expect(validate(m0)).toEqual([]);
+
+      const m1 = structuredClone(m0);
+      detachPartition(m1, mid);
+      expect(validate(m1)).toEqual([]);
+
+      const rDetach = await verify(db(), m0, m1);
+      expect(rDetach.upDiff).toEqual([]);
+      expect(rDetach.downDiff).toEqual([]);
+
+      const rAttach = await verify(db(), m1, m0);
+      expect(rAttach.upDiff).toEqual([]);
+      expect(rAttach.downDiff).toEqual([]);
+    }, 60_000);
   });
 
   describe.skipIf(!MYSQL_URL)('MySQL 真实引擎闭环（#229）', () => {
