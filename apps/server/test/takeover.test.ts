@@ -13,7 +13,7 @@ import type {
 } from '@dowel/api';
 import { addColumn, all, type Model, newId, plan, renameColumn } from '@dowel/core';
 import { type Db, ensureHistory, recordVersion, stepsChecksum, toScriptSteps } from '@dowel/engines';
-import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from 'vitest';
 
 import { connect, createTestDb, PG_URL } from '../../../test/pg.ts';
 import { versionExecutedAnywhere } from '../src/chain.ts';
@@ -62,10 +62,11 @@ interface Inst {
   ) => Promise<{ status: number; data: Body; events: (WizardEvent & ExecEvent)[] }>;
 }
 
-const instances: Inst[] = [];
+const suiteInstances: Inst[] = [];
+const testInstances: Inst[] = [];
 const targets: Awaited<ReturnType<typeof createTestDb>>[] = [];
 
-const newInstance = async (name: string): Promise<Inst> => {
+const newInstance = async (name: string, opts?: { shared?: boolean }): Promise<Inst> => {
   const db = await openPlatformDb(':memory:');
   const created = createApp(db, {
     loginLimiter: new LoginLimiter({ limit: 10_000, ipLimit: 10_000 }),
@@ -114,7 +115,7 @@ const newInstance = async (name: string): Promise<Inst> => {
   // 项目管理员要能在这个组建项目
   await inst.call('POST', '/api/groups/g/members', { username: 'pa' });
   inst.instanceId = (await readSettings(db)).instanceId;
-  instances.push(inst);
+  (opts?.shared ? suiteInstances : testInstances).push(inst);
   return inst;
 };
 
@@ -225,14 +226,38 @@ const columns = async (db: Db) =>
     )
   ).map((r) => r.c);
 
-/** 关掉到目前为止建的实例和目标库（两个 describe 各调一次，幂等） */
-const drain = async () => {
-  for (let i = instances.pop(); i; i = instances.pop()) {
-    await i.created.rooms.flush();
-    await i.created.shadows.close();
-    await i.db.close();
+const closeInst = async (i: Inst) => {
+  await i.created.rooms.flush();
+  i.created.rooms.close();
+  await i.created.shadows.close();
+  await i.db.close();
+};
+
+/** 每个用例结束后释放本用例创建的临时实例、目标库与共享实例缓存的影子库连接，避免跨用例累积连接 */
+const drainTest = async () => {
+  for (let i = testInstances.pop(); i; i = testInstances.pop()) await closeInst(i);
+  for (const i of suiteInstances) await i.created.shadows.forgetAll();
+  if (targets.length && PG_URL) {
+    const adminConn = connect(PG_URL);
+    try {
+      for (let t = targets.pop(); t; t = targets.pop()) {
+        await adminConn.db
+          .exec(`DROP DATABASE IF EXISTS "${new URL(t.url).pathname.slice(1)}_dowel" WITH (FORCE)`)
+          .catch(() => {});
+        await t.close();
+      }
+    } finally {
+      await adminConn.close();
+    }
+  } else {
+    for (let t = targets.pop(); t; t = targets.pop()) await t.close();
   }
-  for (let t = targets.pop(); t; t = targets.pop()) await t.close();
+};
+
+/** 关掉到目前为止建的所有实例和目标库（两个 describe 各调一次，幂等） */
+const drain = async () => {
+  await drainTest();
+  for (let i = suiteInstances.pop(); i; i = suiteInstances.pop()) await closeInst(i);
 };
 
 describe.skipIf(!PG_URL)('接手与认领（P4c）', () => {
@@ -240,11 +265,12 @@ describe.skipIf(!PG_URL)('接手与认领（P4c）', () => {
   let B: Inst;
 
   beforeAll(async () => {
-    A = await newInstance('A');
-    B = await newInstance('B');
+    A = await newInstance('A', { shared: true });
+    B = await newInstance('B', { shared: true });
     expect(A.instanceId).not.toBe(B.instanceId);
   });
 
+  afterEach(drainTest);
   afterAll(drain);
 
   test('验收：A 发布 v1~v3 并执行 → B 接手：模型与对象 ID 完全相同 → B 改列名发布 v4 是 RENAME → B 执行成功；认领之后 A 被拒绝，只读的检查照常', async () => {
@@ -1839,8 +1865,9 @@ describe.skipIf(!PG_URL)('接手与认领（P4c）', () => {
 describe.skipIf(!PG_URL)('只预演不执行（dry run）', () => {
   let A: Inst;
   beforeAll(async () => {
-    A = await newInstance('R');
+    A = await newInstance('R', { shared: true });
   });
+  afterEach(drainTest);
   afterAll(drain);
 
   const dry = async (pid: string, eid: string, action: 'execute' | 'rollback', to?: string) => {

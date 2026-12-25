@@ -15,7 +15,7 @@ import type {
 } from '@dowel/api';
 import { addColumn, all, dropColumn, type Model, renameColumn } from '@dowel/core';
 import { ExecutorError } from '@dowel/executor';
-import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from 'vitest';
 
 import { connect, createTestDb, PG_URL } from '../../../test/pg.ts';
 import { versionExecutedAnywhere } from '../src/chain.ts';
@@ -214,6 +214,10 @@ describe.skipIf(!PG_URL)('漂移的两个出口与标记为已执行', () => {
     viewer = await login('viewer');
     const g = await call('POST', '/api/groups', { slug: 'g', name: '组' });
     groupId = g.data.id as string;
+  });
+
+  afterEach(async () => {
+    await created.shadows.forgetAll();
   });
 
   afterAll(async () => {
@@ -986,6 +990,11 @@ describe.skipIf(!PG_URL)('多副本跨进程漂移写回与预演锁保护（真
     const g = await callOn(appA, 'POST', '/api/groups', { slug: 'ha-g', name: '多副本组' });
     expect(g.status).toBe(201);
     groupId = g.data.id as string;
+  });
+
+  afterEach(async () => {
+    await appA.shadows.forgetAll();
+    await appB.shadows.forgetAll();
   });
 
   afterAll(async () => {

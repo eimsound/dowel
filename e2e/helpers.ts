@@ -115,9 +115,20 @@ export const createProject = async (page: Page, name: string) => {
 
 /** 全局导航侧边栏里的页面入口（当前项目的页面；窄屏或收起时先展开） */
 export const gotoPage = async (page: Page, name: string) => {
-  const openBtn = page.getByRole('button', { name: /^(打开导航栏|展开导航栏)/ });
-  if (await openBtn.isVisible()) await openBtn.click();
-  await page.getByRole('navigation', { name: '实例与项目' }).getByRole('link', { name }).click();
+  const nav = page.getByRole('navigation', { name: '实例与项目' });
+  const isNarrow = (page.viewportSize()?.width ?? 1024) < 1024;
+  if (isNarrow) {
+    // 窄屏（< 1024）：等 React 的 matchMedia 切换为抽屉态，避免 setViewportSize 后误点即将卸载的宽屏侧边栏
+    const openBtn = page.getByRole('button', { name: '打开导航栏' });
+    const drawer = page.getByRole('dialog', { name: '全局导航' });
+    await expect(openBtn.or(drawer)).toBeVisible();
+    if (await openBtn.isVisible()) await openBtn.click();
+  } else {
+    const expandBtn = page.getByRole('button', { name: /^展开导航栏/ });
+    await expect(nav.or(expandBtn)).toBeVisible();
+    if (await expandBtn.isVisible()) await expandBtn.click();
+  }
+  await nav.getByRole('link', { name }).click();
 };
 
 /** 打开模型页（对象树出现说明已经连上工作区） */
