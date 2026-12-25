@@ -27,11 +27,14 @@ export const startPg = async (): Promise<{ url: string; stop: () => Promise<void
   }
   // 用 postgres 账号：导入的 schema（如 pagila）里常有 OWNER TO postgres
   // 启动非持久化调优参数（仅用于临时测试容器；不影响外部 DOWEL_TEST_PG）
+  // 提高 max_connections：Vitest 多 worker 并行共享此容器（平台库连接池 + 锁池 + LISTEN + 目标库 + 同实例影子库）
   const c = await new PostgreSqlContainer(PG_IMAGE)
     .withUsername('postgres')
     .withPassword('dowel-test-secret')
     .withCommand([
       'postgres',
+      '-c',
+      'max_connections=300',
       '-c',
       'fsync=off',
       '-c',

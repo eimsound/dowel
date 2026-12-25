@@ -19,7 +19,7 @@ import type {
 import { addColumn, addIndex, addUnique, all, type Model, newId, plan } from '@dowel/core';
 import { stepsChecksum, toScriptSteps } from '@dowel/engines';
 import type { TargetState } from '@dowel/executor';
-import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from 'vitest';
 
 import { connect, createTestDb, PG_URL } from '../../../test/pg.ts';
 import { versionExecutedAnywhere } from '../src/chain.ts';
@@ -177,6 +177,11 @@ describe.each([
     const g = await call('POST', '/api/groups', { slug: 'g', name: '组' });
     expect(g.status).toBe(201);
     groupId = g.data.id as string;
+  });
+
+  afterEach(async () => {
+    if (skip) return;
+    await created.shadows.forgetAll();
   });
 
   afterAll(async () => {

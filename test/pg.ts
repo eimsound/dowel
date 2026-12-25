@@ -12,8 +12,13 @@ export const dbUrl = (name: string) => {
   return u.toString();
 };
 
-export const connect = (url: string) => {
-  const sql = postgres(url, { max: 1, onnotice: () => {}, prepare: false });
+export const connect = (url: string, opts?: { idleTimeout?: number }) => {
+  const sql = postgres(url, {
+    max: 1,
+    onnotice: () => {},
+    prepare: false,
+    ...(opts?.idleTimeout !== undefined ? { idle_timeout: opts.idleTimeout } : {}),
+  });
   return { db: fromPostgres(sql), close: () => sql.end({ timeout: 5 }) };
 };
 
@@ -26,7 +31,8 @@ export const createTestDb = async (
   await admin.db.exec(`CREATE DATABASE ${name}`);
   await admin.close();
   const url = dbUrl(name);
-  const c = connect(url);
+  // 辅助连接空闲 5 秒后自动回收，避免同一测试文件里跨用例累积数十条空闲连接
+  const c = connect(url, { idleTimeout: 5 });
   return {
     url,
     db: c.db,

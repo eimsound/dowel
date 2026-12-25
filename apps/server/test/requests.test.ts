@@ -14,7 +14,7 @@ import type {
 } from '@dowel/api';
 import { addColumn, all, emptyModel, type Model, newId, plan } from '@dowel/core';
 import { stepsChecksum, toScriptSteps } from '@dowel/engines';
-import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from 'vitest';
 
 import { connect, createTestDb, PG_URL } from '../../../test/pg.ts';
 import { EventBus } from '../src/bus.ts';
@@ -100,6 +100,10 @@ beforeAll(async () => {
     expect(
       (await call('POST', '/api/groups/dba/members', { username: u, role: 'member' }, 'admin')).status,
     ).toBe(200);
+});
+
+afterEach(async () => {
+  await created.shadows.forgetAll();
 });
 
 afterAll(async () => {

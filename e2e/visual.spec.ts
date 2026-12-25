@@ -118,6 +118,7 @@ for (const scheme of ['light', 'dark'] as const) {
 
     // 窄屏（900 宽）：侧面板是抽屉，默认收起，打开后覆盖在内容上
     await page.setViewportSize({ width: 900, height: 900 });
+    await expect(page.getByRole('button', { name: '打开导航栏' })).toBeVisible();
     await gotoPage(page, '模型');
     await page.getByRole('status').filter({ hasText: '已同步' }).waitFor();
     await expect(statusBar).toContainText(/表达式已规范化|处待规范化/);
@@ -127,6 +128,7 @@ for (const scheme of ['light', 'dark'] as const) {
     await page.mouse.move(0, 0);
     await expect(page).toHaveScreenshot(`narrow-${scheme}.png`, { maxDiffPixelRatio: 0.02 });
     await page.setViewportSize({ width: 1440, height: 900 });
+    await expect(page.getByRole('complementary', { name: '全局导航' })).toBeVisible();
     await adminView.emulateMedia({ colorScheme: 'light' });
 
     if (!SHOOT) return;
@@ -255,10 +257,12 @@ for (const scheme of ['light', 'dark'] as const) {
     // 窄屏抽屉（900 宽）
     await page.keyboard.press('Escape');
     await page.setViewportSize({ width: 900, height: 900 });
+    await expect(page.getByRole('button', { name: '打开导航栏' })).toBeVisible();
     await gotoPage(page, '模型');
     await page.getByRole('button', { name: '打开侧面板' }).click();
     await expect(page.getByRole('navigation', { name: '对象' })).toBeVisible();
     await shot('app-narrow-drawer-light');
     await page.setViewportSize({ width: 1440, height: 900 });
+    await expect(page.getByRole('complementary', { name: '全局导航' })).toBeVisible();
   });
 }
