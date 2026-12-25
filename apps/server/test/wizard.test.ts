@@ -175,12 +175,11 @@ describe.runIf(ADMIN)('新建项目向导', () => {
 
     pdb = await openPlatformDb(':memory:');
     // 主实例把限速放宽（下面有专门的用例用独立实例测限速）
-    const { app, injectWebSocket, rooms, shadows } = createApp(pdb, {
+    const { app, wss, rooms, shadows } = createApp(pdb, {
       connectionLimiter: new KeyedLimiter({ limit: 10_000, windowMs: 60_000 }),
     });
     appRooms = rooms;
-    const server = serve({ fetch: app.fetch, port: 0 });
-    injectWebSocket(server);
+    const server = serve({ fetch: app.fetch, port: 0, websocket: { server: wss } });
     await new Promise((r) => server.once('listening', r));
     base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     stop = async () => {

@@ -173,8 +173,7 @@ describe('优雅停机（#19）', () => {
       // 调长 pollIntervalMs 以便验证 webhook_jobs 在 webhooks.close 之前稳定入队落盘
       webhooks: { pollIntervalMs: 60_000, retryBaseMs: 60_000 },
     });
-    const { app, injectWebSocket, wss, bus, ha, rooms, shadows, refresher, drift, exec, requests, webhooks } =
-      created;
+    const { app, wss, bus, ha, rooms, shadows, refresher, drift, exec, requests, webhooks } = created;
 
     // 准备真实业务数据：用户、组、项目、版本、环境、组级 Webhook、一条 executing 的执行申请
     const admin = await makeUser(db, 'admin', { name: '管理员', role: 'admin' });
@@ -234,8 +233,7 @@ describe('优雅停机（#19）', () => {
     await bus.start();
     await requests.start(0);
 
-    const server = serve({ fetch: app.fetch, port: 0 });
-    injectWebSocket(server);
+    const server = serve({ fetch: app.fetch, port: 0, websocket: { server: wss } });
     await new Promise((r) => server.once('listening', r));
     const port = (server.address() as AddressInfo).port;
     const base = `http://127.0.0.1:${port}`;
@@ -406,8 +404,7 @@ describe('优雅停机（#19）', () => {
       loginLimiter: new LoginLimiter({ limit: 10_000, ipLimit: 10_000 }),
       connectionLimiter: new KeyedLimiter({ limit: 10_000, windowMs: 60_000 }),
     });
-    const { app, injectWebSocket, wss, bus, ha, rooms, shadows, refresher, drift, exec, requests, webhooks } =
-      created;
+    const { app, wss, bus, ha, rooms, shadows, refresher, drift, exec, requests, webhooks } = created;
 
     await makeUser(db, 'ws_sse_admin', { name: '管理员', role: 'admin' });
     await db.query("insert into groups (id, slug, name) values ('g1', 'g1', '组1')");
@@ -415,8 +412,7 @@ describe('优雅停机（#19）', () => {
     await bus.start();
     await requests.start(0);
 
-    const server = serve({ fetch: app.fetch, port: 0 });
-    injectWebSocket(server);
+    const server = serve({ fetch: app.fetch, port: 0, websocket: { server: wss } });
     await new Promise((r) => server.once('listening', r));
     const port = (server.address() as AddressInfo).port;
     const base = `http://127.0.0.1:${port}`;

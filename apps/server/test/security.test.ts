@@ -18,11 +18,10 @@ const sockets = new Set<WebSocket>();
 beforeAll(async () => {
   db = await openPlatformDb(':memory:');
   // 测试里通过 X-Forwarded-For 切换客户端 IP，所以显式开启 trustProxy
-  const { app, injectWebSocket, rooms, shadows } = createApp(db, {
+  const { app, wss, rooms, shadows } = createApp(db, {
     security: { trustProxy: true, publicUrl: null },
   });
-  const server = serve({ fetch: app.fetch, port: 0 });
-  injectWebSocket(server);
+  const server = serve({ fetch: app.fetch, port: 0, websocket: { server: wss } });
   await new Promise((r) => server.once('listening', r));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   closeServer = async () => {

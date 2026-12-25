@@ -65,9 +65,8 @@ describe.runIf(ADMIN)('真实 PG 实例', () => {
     await other.close();
 
     pdb = await openPlatformDb(':memory:');
-    const { app, injectWebSocket, rooms, shadows } = createApp(pdb);
-    const server = serve({ fetch: app.fetch, port: 0 });
-    injectWebSocket(server);
+    const { app, wss, rooms, shadows } = createApp(pdb);
+    const server = serve({ fetch: app.fetch, port: 0, websocket: { server: wss } });
     await new Promise((r) => server.once('listening', r));
     base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     stop = async () => {

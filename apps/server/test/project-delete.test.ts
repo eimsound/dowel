@@ -55,8 +55,7 @@ describe.each([
     // 发布必须经影子库验证（ADR 0017）：这里只要一个已发布版本，用影子库替身
     stubPassingShadow(created.shadows);
     app = created;
-    const server = serve({ fetch: created.app.fetch, port: 0 });
-    created.injectWebSocket(server);
+    const server = serve({ fetch: created.app.fetch, port: 0, websocket: { server: created.wss } });
     await new Promise((r) => server.once('listening', r));
     base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     stop = async () => {

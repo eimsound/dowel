@@ -38,11 +38,10 @@ if (bootstrap.created) {
   }
 }
 
-const { app, injectWebSocket, wss, bus, ha, rooms, shadows, refresher, drift, exec, requests, webhooks } =
-  createApp(db, {
-    initialAdminPasswordFile: bootstrap.initialAdminPasswordFile,
-    bootstrapUsername: bootstrap.bootstrapUsername,
-  });
+const { app, wss, bus, ha, rooms, shadows, refresher, drift, exec, requests, webhooks } = createApp(db, {
+  initialAdminPasswordFile: bootstrap.initialAdminPasswordFile,
+  bootstrapUsername: bootstrap.bootstrapUsername,
+});
 
 // 前端构建产物（pnpm build 生成）：静态文件直接返回，其余路径交给前端路由
 const web = process.env.DOWEL_WEB ?? fileURLToPath(new URL('../../web/dist', import.meta.url));
@@ -61,10 +60,9 @@ await requests.start();
 // 组级 Webhook：显式启动后台定时轮询兜底，并立即拾取重启或崩溃遗留的持久化任务
 webhooks.start();
 
-const server = serve({ fetch: app.fetch, port }, (info) => {
+const server = serve({ fetch: app.fetch, port, websocket: { server: wss } }, (info) => {
   console.log(`Dowel 已启动：http://localhost:${info.port}`);
 });
-injectWebSocket(server);
 
 // 定时漂移检查：DOWEL_DRIFT_INTERVAL_MINUTES（分钟，默认 60；0 关闭）
 const driftMinutes = process.env.DOWEL_DRIFT_INTERVAL_MINUTES;
