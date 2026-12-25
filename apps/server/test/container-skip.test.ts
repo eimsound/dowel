@@ -214,6 +214,8 @@ describe('测试容器跳过标记与连接串规范化', () => {
     expect(mocks.pgCommand).toHaveBeenCalledWith([
       'postgres',
       '-c',
+      'max_connections=300',
+      '-c',
       'fsync=off',
       '-c',
       'synchronous_commit=off',
