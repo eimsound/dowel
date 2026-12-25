@@ -87,7 +87,6 @@ let app: ReturnType<typeof createApp>['app'];
 let stop: () => Promise<void>;
 let base = '';
 let server: ReturnType<typeof serve>;
-let injectWebSocket: ReturnType<typeof createApp>['injectWebSocket'];
 
 const P = () => `/api/projects/${currentCtx.pid}`;
 let currentCtx: Ctx;
@@ -969,13 +968,11 @@ beforeAll(async () => {
     mailer: async () => {},
   });
   app = created.app;
-  injectWebSocket = created.injectWebSocket;
   stop = async () => {
     await created.rooms.flush();
     await created.shadows.close();
   };
-  server = serve({ fetch: app.fetch, port: 0 });
-  injectWebSocket(server);
+  server = serve({ fetch: app.fetch, port: 0, websocket: { server: created.wss } });
   await new Promise((r) => server.once('listening', r));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 

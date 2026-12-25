@@ -29,8 +29,7 @@ beforeAll(async () => {
     limits: { httpBodyBytes: HTTP_LIMIT, wsMessageBytes: WS_LIMIT },
   });
   rooms = created.rooms;
-  const server = serve({ fetch: created.app.fetch, port: 0 });
-  created.injectWebSocket(server);
+  const server = serve({ fetch: created.app.fetch, port: 0, websocket: { server: created.wss } });
   await new Promise((r) => server.once('listening', r));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   closeServer = async () => {

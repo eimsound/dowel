@@ -765,8 +765,12 @@ describe.each([
       expect(r.data).toMatchObject({ code: 'forbidden' });
     }
 
-    const server = serve({ fetch: created.app.fetch, port: 0, hostname: '127.0.0.1' });
-    created.injectWebSocket(server);
+    const server = serve({
+      fetch: created.app.fetch,
+      port: 0,
+      hostname: '127.0.0.1',
+      websocket: { server: created.wss },
+    });
     try {
       await new Promise((r) => server.once('listening', r));
       const wsUrl = `ws://127.0.0.1:${(server.address() as AddressInfo).port}/api/projects/${pid}/sync`;

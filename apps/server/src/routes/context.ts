@@ -1,6 +1,7 @@
 // 路由模块共享的上下文、请求体解析和项目权限检查。
 import type { Model } from '@dowel/core';
 import type { Db } from '@dowel/engines';
+import type { upgradeWebSocket } from '@hono/node-server';
 import type { Context, MiddlewareHandler } from 'hono';
 import { HTTPException } from 'hono/http-exception';
 import type { z } from 'zod';
@@ -115,7 +116,7 @@ export interface AppContext {
     expectedSeq?: number,
     opts?: { canonical?: boolean | 'ifClean' },
   ) => Promise<void>;
-  upgradeWebSocket: ReturnType<typeof import('@hono/node-ws').createNodeWebSocket>['upgradeWebSocket'];
+  upgradeWebSocket: typeof upgradeWebSocket;
 }
 
 export const PASSWORD_CHANGE_REQUIRED_CODE = 'password_change_required';

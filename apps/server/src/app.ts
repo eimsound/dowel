@@ -4,9 +4,10 @@ import type { ApiErrorBody } from '@dowel/api';
 import { type Model, PlanError } from '@dowel/core';
 import { HistoryError, ScopeError } from '@dowel/engines';
 import { ExecutorError } from '@dowel/executor';
-import { createNodeWebSocket } from '@hono/node-ws';
+import { upgradeWebSocket } from '@hono/node-server';
 import { Hono } from 'hono';
 import { HTTPException } from 'hono/http-exception';
+import { WebSocketServer } from 'ws';
 
 import { assertUrlAllowed } from './allowlist.ts';
 import { EventBus, type EventBusOptions } from './bus.ts';
@@ -181,14 +182,13 @@ export const createApp = (db: PlatformDb, options: AppOptions = {}) => {
     else await refresher.runWithReset(branch, model, run, { onlyIfClean: opts?.canonical === 'ifClean' });
   };
   const limits: MessageLimits = { ...DEFAULT_MESSAGE_LIMITS, ...options.limits };
-  const nodeWs = createNodeWebSocket({ app });
-  const { upgradeWebSocket, wss } = nodeWs;
-  // @hono/node-ws 不透传 WebSocketServer 选项；ws 在每次升级时读 wss.options.maxPayload（含分片累计与解压后的大小），
-  // 超限以 1009 关闭连接，消息不会进入 onMessage / JSON.parse（Issue #150；ws 默认是 100 MiB）
-  wss.options.maxPayload = limits.wsMessageBytes;
-  // ws 服务端默认就不开压缩；显式固定，避免依赖升级后默认值变化带来解压放大
-  wss.options.perMessageDeflate = false;
-  const injectWebSocket: typeof nodeWs.injectWebSocket = (server) => nodeWs.injectWebSocket(server);
+  // ws 在每次升级时读 maxPayload（含分片累计与解压后的大小），超限以 1009 关闭连接，消息不会进入 onMessage / JSON.parse（Issue #150；ws 默认是 100 MiB）；
+  // 显式关闭 perMessageDeflate，避免依赖升级后默认值变化带来解压放大
+  const wss = new WebSocketServer({
+    noServer: true,
+    maxPayload: limits.wsMessageBytes,
+    perMessageDeflate: false,
+  });
   const security: SecurityConfig = { ...securityConfigFromEnv(), ...options.security };
 
   // 执行 / 漂移检查：环境锁在单进程互斥之上叠加 PG 平台库 advisory lock 跨副本互斥
@@ -286,7 +286,6 @@ export const createApp = (db: PlatformDb, options: AppOptions = {}) => {
 
   return {
     app,
-    injectWebSocket,
     wss,
     bus,
     ha,

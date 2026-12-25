@@ -269,12 +269,11 @@ describe.each([
     if (skip) return;
     if (platform === 'pg') platformDb = await createTestDb('groups');
     db = await openPlatformDb(platformDb?.url ?? ':memory:');
-    const { app, injectWebSocket, rooms, shadows } = createApp(db);
+    const { app, wss, rooms, shadows } = createApp(db);
     // 发布必须经影子库验证（ADR 0017）：这里只要已发布版本，用影子库替身
     stubPassingShadow(shadows);
     appRooms = rooms;
-    const server = serve({ fetch: app.fetch, port: 0 });
-    injectWebSocket(server);
+    const server = serve({ fetch: app.fetch, port: 0, websocket: { server: wss } });
     await new Promise((r) => server.once('listening', r));
     base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     close = async () => {

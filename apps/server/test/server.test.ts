@@ -21,10 +21,9 @@ let appShadows: ReturnType<typeof createApp>['shadows'];
 const sockets = new Set<WebSocket>();
 
 const start = async () => {
-  const { app, injectWebSocket, rooms, shadows } = createApp(db);
+  const { app, wss, rooms, shadows } = createApp(db);
   appShadows = shadows;
-  const server = serve({ fetch: app.fetch, port: 0 });
-  injectWebSocket(server);
+  const server = serve({ fetch: app.fetch, port: 0, websocket: { server: wss } });
   await new Promise((r) => server.once('listening', r));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   close = async () => {
