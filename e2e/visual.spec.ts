@@ -128,8 +128,7 @@ for (const scheme of ['light', 'dark'] as const) {
     await page.mouse.move(0, 0);
     await expect(page).toHaveScreenshot(`narrow-${scheme}.png`, { maxDiffPixelRatio: 0.02 });
     await page.setViewportSize({ width: 1440, height: 900 });
-    await expect(page.getByRole('button', { name: '打开导航栏' })).toBeHidden();
-    await expect(page.getByRole('navigation', { name: '实例与项目' })).toBeVisible();
+    await expect(page.getByRole('complementary', { name: '全局导航' })).toBeVisible();
     await adminView.emulateMedia({ colorScheme: 'light' });
 
     if (!SHOOT) return;
@@ -264,7 +263,6 @@ for (const scheme of ['light', 'dark'] as const) {
     await expect(page.getByRole('navigation', { name: '对象' })).toBeVisible();
     await shot('app-narrow-drawer-light');
     await page.setViewportSize({ width: 1440, height: 900 });
-    await expect(page.getByRole('button', { name: '打开导航栏' })).toBeHidden();
-    await expect(page.getByRole('navigation', { name: '实例与项目' })).toBeVisible();
+    await expect(page.getByRole('complementary', { name: '全局导航' })).toBeVisible();
   });
 }

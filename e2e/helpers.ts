@@ -124,8 +124,10 @@ export const gotoPage = async (page: Page, name: string) => {
     await expect(openBtn.or(drawer)).toBeVisible();
     if (await openBtn.isVisible()) await openBtn.click();
   } else {
+    // 宽屏（>= 1024）：等 React 退出窄屏抽屉态（role="dialog"），切回桌面侧边栏（role="complementary"）或收起态展开按钮
+    const sidebar = page.getByRole('complementary', { name: '全局导航' });
     const expandBtn = page.getByRole('button', { name: /^展开导航栏/ });
-    await expect(nav.or(expandBtn)).toBeVisible();
+    await expect(sidebar.or(expandBtn)).toBeVisible();
     if (await expandBtn.isVisible()) await expandBtn.click();
   }
   await nav.getByRole('link', { name }).click();

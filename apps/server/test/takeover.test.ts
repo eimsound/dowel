@@ -226,38 +226,78 @@ const columns = async (db: Db) =>
     )
   ).map((r) => r.c);
 
-const closeInst = async (i: Inst) => {
-  await i.created.rooms.flush();
-  i.created.rooms.close();
-  await i.created.shadows.close();
-  await i.db.close();
+const runCleanup = async (steps: (() => unknown)[]) => {
+  let firstError: unknown;
+  let hasError = false;
+  for (const step of steps) {
+    try {
+      await step();
+    } catch (err) {
+      if (!hasError) {
+        firstError = err;
+        hasError = true;
+      }
+    }
+  }
+  if (hasError) throw firstError;
 };
+
+const closeInst = (i: Inst) =>
+  runCleanup([
+    () => i.created.drift.stop(),
+    () => i.created.requests.stop(),
+    () => i.created.refresher.stop(),
+    () => i.created.requests.drain(),
+    () => i.created.refresher.drain(),
+    () => i.created.webhooks.close(),
+    () => i.created.rooms.flush(),
+    () => i.created.rooms.close(),
+    () => i.created.shadows.close(),
+    () => i.created.bus.close(),
+    () => i.created.ha.stop(),
+    () => i.db.close(),
+  ]);
 
 /** 每个用例结束后释放本用例创建的临时实例、目标库与共享实例缓存的影子库连接，避免跨用例累积连接 */
 const drainTest = async () => {
-  for (let i = testInstances.pop(); i; i = testInstances.pop()) await closeInst(i);
-  for (const i of suiteInstances) await i.created.shadows.forgetAll();
-  if (targets.length && PG_URL) {
-    const adminConn = connect(PG_URL);
-    try {
-      for (let t = targets.pop(); t; t = targets.pop()) {
-        await adminConn.db
-          .exec(`DROP DATABASE IF EXISTS "${new URL(t.url).pathname.slice(1)}_dowel" WITH (FORCE)`)
-          .catch(() => {});
-        await t.close();
+  const steps: (() => unknown)[] = [];
+  for (let i = testInstances.pop(); i; i = testInstances.pop()) steps.push(() => closeInst(i));
+  for (const i of suiteInstances) steps.push(() => i.created.shadows.forgetAll());
+  const pendingTargets = targets.splice(0, targets.length).reverse();
+  if (pendingTargets.length) {
+    if (PG_URL) {
+      let adminConn: ReturnType<typeof connect> | undefined;
+      steps.push(() => {
+        adminConn = connect(PG_URL);
+      });
+      for (const t of pendingTargets) {
+        steps.push(async () => {
+          if (adminConn) {
+            await adminConn.db
+              .exec(`DROP DATABASE IF EXISTS "${new URL(t.url).pathname.slice(1)}_dowel" WITH (FORCE)`)
+              .catch(() => {});
+          }
+        });
+        steps.push(() => t.close());
       }
-    } finally {
-      await adminConn.close();
+      steps.push(() => adminConn?.close());
+    } else {
+      for (const t of pendingTargets) steps.push(() => t.close());
     }
-  } else {
-    for (let t = targets.pop(); t; t = targets.pop()) await t.close();
   }
+  await runCleanup(steps);
 };
 
 /** 关掉到目前为止建的所有实例和目标库（两个 describe 各调一次，幂等） */
 const drain = async () => {
-  await drainTest();
-  for (let i = suiteInstances.pop(); i; i = suiteInstances.pop()) await closeInst(i);
+  await runCleanup([
+    () => drainTest(),
+    () => {
+      const steps: (() => unknown)[] = [];
+      for (let i = suiteInstances.pop(); i; i = suiteInstances.pop()) steps.push(() => closeInst(i));
+      return runCleanup(steps);
+    },
+  ]);
 };
 
 describe.skipIf(!PG_URL)('接手与认领（P4c）', () => {
