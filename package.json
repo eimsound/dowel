@@ -36,7 +36,7 @@
     "@testcontainers/postgresql": "^12.2.2",
     "@types/mssql": "^12.3.2",
     "@types/node": "^26.6.12",
-    "fast-check": "^4.11.0",
+    "fast-check": "^5.0.1",
     "mssql": "12.8.4",
     "mysql2": "^3.26.6",
     "oauth2-mock-server": "^9.4.0",
